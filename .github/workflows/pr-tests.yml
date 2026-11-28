@@ -21,6 +21,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: File size
         run: scripts/file-size.sh
