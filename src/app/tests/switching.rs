@@ -511,8 +511,11 @@ fn moving_a_floating_window_to_another_workspace_parks_and_transfers_ownership()
     );
 }
 
+/// Dock or Cmd-Tab focused a new window while this app's only tile is parked on
+/// workspace 2. The view follows that workspace. The new window is not tiled
+/// onto the workspace that was showing.
 #[test]
-fn focusing_an_unmanaged_window_of_a_multi_window_app_does_not_switch_workspaces() {
+fn focusing_an_unowned_window_follows_the_apps_hidden_workspace() {
     let main_window = window(10);
     let secondary_window = window(11);
     let parked_frame = main_parked_frame(frame(50));
@@ -530,12 +533,12 @@ fn focusing_an_unmanaged_window_of_a_multi_window_app_does_not_switch_workspaces
 
     let status = runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
 
-    assert_eq!(status.active, vec![WorkspaceId::ONE, WorkspaceId::SIX]);
-    assert_eq!(
+    assert_eq!(status.active, vec![hidden, WorkspaceId::SIX]);
+    assert_eq!(runtime.workspaces.workspace_of(&main_window), Some(hidden));
+    assert_ne!(
         runtime.workspaces.workspace_of(&secondary_window),
         Some(WorkspaceId::ONE)
     );
-    assert_eq!(runtime.workspaces.workspace_of(&main_window), Some(hidden));
 }
 
 #[test]

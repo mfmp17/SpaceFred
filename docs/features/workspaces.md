@@ -418,6 +418,7 @@ on the same letter.
   clicks). Unit (FakeBackend), `src/app/tests/activation.rs`:
   `activating_an_app_on_another_workspace_switches_instead_of_splitting`,
   `an_unowned_focus_follows_the_apps_hidden_workspace`,
+  `focusing_an_unowned_window_follows_the_apps_hidden_workspace` (`switching.rs`),
   `a_new_window_of_the_frontmost_app_stays_on_the_current_workspace` and
   `a_fresh_park_stays_put_until_it_settles` (Dock / Cmd-Tab switches to the app's workspace
   instead of tiling its window into the current one; Cmd-N stays; a park still settling does not
