@@ -47,7 +47,14 @@ pub mod swipe;
 mod termination;
 #[cfg(target_os = "macos")]
 mod updater;
+#[cfg(target_os = "macos")]
 pub use updater::build_version;
+
+/// Cargo's package version. The release stamp is compiled into the macOS updater.
+#[cfg(not(target_os = "macos"))]
+pub fn build_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod url_handler;
