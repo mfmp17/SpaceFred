@@ -1,0 +1,33 @@
+name: PR tests
+
+# The macOS job in ci.yml runs only for version tags and manual dispatch.
+# Public repositories get macOS minutes at no charge, so pull requests run
+# the package tests here, plus the file-size and clippy checks from scripts/check.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS tests
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: File size
+        run: scripts/file-size.sh
+      - name: Test
+        run: cargo test --locked -p spaceman
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
