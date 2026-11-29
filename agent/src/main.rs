@@ -19,6 +19,7 @@ mod onboarding;
 mod panes;
 mod playground;
 mod rules;
+mod switcher;
 mod updates;
 mod view;
 mod window_overlay;
@@ -61,7 +62,12 @@ pub struct Ui {
     window: Option<rune::AppHandle<Ui>>,
     hud_driver: Option<hud::HudDriver>,
     window_overlay: Option<window_overlay::WindowOverlayDriver>,
+    switcher_driver: Option<switcher::SwitcherDriver>,
     pub hud_preview: Option<hud::HudPreview>,
+    /// The window overlay's Playground stage.
+    pub overlay_preview: Option<window_overlay::OverlayPreview>,
+    /// The Desk Switcher's Playground stage.
+    pub switcher_preview: Option<switcher::SwitcherPreview>,
     frame_remembered: bool,
     pub tour: Option<onboarding::Tour>,
     pub drag: Option<map::Drag>,
@@ -113,7 +119,10 @@ impl Ui {
             window: None,
             hud_driver: None,
             window_overlay: None,
+            switcher_driver: None,
             hud_preview: None,
+            overlay_preview: None,
+            switcher_preview: None,
             frame_remembered: false,
             tour: None,
             drag: None,
@@ -180,6 +189,15 @@ impl Ui {
         self.tour = Some(onboarding::Tour::manual(self));
     }
 
+    /// A pane change the user asked for (a sidebar click, a `⌘` digit, a link to another pane).
+    /// It lands in one frame: the old pane is gone and the new one is drawn whole and settled,
+    /// with no cross-dissolve and none of its controls' entrances (keycaps rolling in,
+    /// segmented controls and rows fading up). Changes made inside a pane keep their motion.
+    pub fn switch_pane(&mut self, pane: Pane, tx: &mut Tx) {
+        tx.instant();
+        self.select_pane(pane);
+    }
+
     pub fn select_pane(&mut self, pane: Pane) {
         self.pane = pane;
         self.menu = None;
@@ -205,6 +223,8 @@ impl Ui {
     pub fn open_target(&mut self, target: spaceman::deep_link::OpenTarget) {
         onboarding::dismiss(self);
         self.hud_preview = None;
+        self.overlay_preview = None;
+        self.switcher_preview = None;
         let pane = match target.pane {
             Some(deep_pane) => match Pane::from_deep_link(deep_pane) {
                 Some(pane) if pane.visible(self.doc.labs()) => pane,
@@ -490,7 +510,11 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     changed |= panes::workspaces::poll_displays(ui, clock);
     changed |= map::poll_default_floats(ui, clock);
     changed |= ui.activity.poll(
-        ui.pane == Pane::Activity && ui.tour.is_none() && ui.hud_preview.is_none(),
+        ui.pane == Pane::Activity
+            && ui.tour.is_none()
+            && ui.hud_preview.is_none()
+            && ui.overlay_preview.is_none()
+            && ui.switcher_preview.is_none(),
         ui.fixture,
     );
     let Some(bridge) = ui.bridge.clone() else {
@@ -507,7 +531,22 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
             changed |= onboarding::poll(ui, tx);
         }
     }
-    if let Some(hud_event) = news.hud
+    if let Some(switcher_state) = news.switcher
+        && let Some(driver) = &ui.switcher_driver
+    {
+        if switcher_state.open
+            && let Some(hud) = &ui.hud_driver
+        {
+            hud.dismiss();
+        }
+        driver.apply(switcher_state);
+    }
+    let switcher_open = ui
+        .switcher_driver
+        .as_ref()
+        .is_some_and(switcher::SwitcherDriver::is_open);
+    if !switcher_open
+        && let Some(hud_event) = news.hud
         && let Some(driver) = &ui.hud_driver
     {
         driver.trigger(hud_event);
@@ -534,7 +573,7 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn on_key(ui: &mut Ui, event: &KeyEvent, _tx: &mut Tx) -> bool {
+fn on_key(ui: &mut Ui, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.key == rune::Key::Escape {
         if ui.sheet.is_some() && ui.tour.is_none() {
             ui.close_sheet();
@@ -564,7 +603,7 @@ fn on_key(ui: &mut Ui, event: &KeyEvent, _tx: &mut Tx) -> bool {
         && let rune::Key::Command(digit) = event.key
         && let Some(pane) = Pane::from_shortcut(digit, ui.doc.labs())
     {
-        ui.select_pane(pane);
+        ui.switch_pane(pane, tx);
         return true;
     }
     false
@@ -592,9 +631,10 @@ fn on_reopen(ui: &mut Ui, _has_visible_windows: bool, _tx: &mut Tx) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn on_open_url(ui: &mut Ui, link: &str, _tx: &mut Tx) {
+fn on_open_url(ui: &mut Ui, link: &str, tx: &mut Tx) {
     match spaceman::deep_link::parse_url(link) {
         Ok(parsed) => {
+            tx.instant();
             ui.open_target(parsed.resolve());
             if let Some(window) = &ui.window {
                 host::bring_window_forward(window);
@@ -671,6 +711,7 @@ pub(crate) fn live_app(
     let initial_hud = doc.hud();
     let initial_style = doc.hud_style();
     let initial_position = doc.hud_position();
+    let initial_command_tab = doc.labs().command_tab;
     let hud_bridge = bridge.clone();
     let mut app = base_app()
         .init(move || Ui::load_live(doc, bridge, initial_tour, accessibility, initial_target))
@@ -681,6 +722,16 @@ pub(crate) fn live_app(
         overlay_bridge.send(UiAction::WindowOverlay(command));
     });
     let overlay = window_overlay::install(&mut app, &send);
+    let switcher_bridge = hud_bridge.clone();
+    let switcher_send: switcher::CommandSink = Arc::new(move |action| match action {
+        switcher::SwitcherAction::Hover(selection) => {
+            switcher_bridge.send(UiAction::SwitcherHover(selection));
+        }
+        switcher::SwitcherAction::Commit(selection) => {
+            switcher_bridge.send(UiAction::SwitcherCommit(selection));
+        }
+    });
+    let switcher_driver = switcher::install(&mut app, initial_command_tab, &switcher_send);
     let hud_sink = Arc::new(hud::LiveHudSink::new(hud_bridge, app.handle()));
     let hud_driver = hud::install(
         &mut app,
@@ -692,6 +743,7 @@ pub(crate) fn live_app(
     app.handle().update_if(move |ui, _| {
         ui.hud_driver = Some(hud_driver);
         ui.window_overlay = Some(overlay);
+        ui.switcher_driver = Some(switcher_driver);
         false
     });
     app
@@ -705,6 +757,13 @@ fn preview_mode() -> bool {
 }
 
 fn main() {
+    // The ⌘Tab switcher Lab's watchdog: no app, no window, only a wait for the agent to end.
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some(spaceman::macos::symbolic_hotkeys::WATCHDOG_FLAG)
+    {
+        spaceman::macos::symbolic_hotkeys::run_watchdog();
+        return;
+    }
     if preview_mode() {
         base_app().run();
         return;

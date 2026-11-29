@@ -45,6 +45,12 @@ Spaceman is an experimental public preview, not a broadly qualified release.
 - `secondary` selects the first non-main display; display ordering and duplicate names may surprise.
 - Global shortcuts may collide with other applications or fail on keyboard layouts that cannot
   produce required characters.
+- While any app holds Secure Input, macOS skips every shortcut without Control or Command, so the
+  default Option shortcuts pause until it ends. Spaceman says so when you press Option then, and
+  `spaceman doctor` counts it. macOS sometimes names the wrong app (often the frontmost one, or
+  `loginwindow`) when a background app holds it; locking and unlocking the screen clears a stuck
+  hold. A `ctrl+alt`, `cmd+alt`, or `ctrl+alt+cmd` modifier is not affected
+  ([Configuration › Shortcuts](configuration.md#shortcuts)).
 - Settings covers Accessibility, Launch at login, Workspace HUD, placement rules for an app's every
   window or for the windows a `title_contains` filter picks out, overrides for the built-in
   floats, workspace display assignments, keyboard shortcuts, and Activity diagnostics; exact

@@ -500,3 +500,146 @@ fn every_anomaly_kind_has_prose_meaning_distinct_from_its_label() {
         assert!(kind.meaning().contains(' '), "expected prose for {kind:?}");
     }
 }
+
+fn secure_input(
+    t: u64,
+    state: SecureInputState,
+    app: &str,
+    duration_ms: Option<u64>,
+) -> JournalLine {
+    JournalLine {
+        t,
+        event: JournalEvent::SecureInput {
+            state,
+            pid: Some(812),
+            app: Some(app.into()),
+            duration_ms,
+        },
+    }
+}
+
+#[test]
+fn secure_input_and_tap_events_round_trip_without_window_details() {
+    let line = secure_input(5, SecureInputState::Blocked, "1Password", None);
+    let encoded = serde_json::to_string(&line).unwrap();
+    assert_eq!(
+        encoded,
+        r#"{"t":5,"kind":"secure_input","state":"blocked","pid":812,"app":"1Password"}"#
+    );
+    assert_eq!(serde_json::from_str::<JournalLine>(&encoded).unwrap(), line);
+    let tap = JournalLine {
+        t: 6,
+        event: JournalEvent::EventTapDisabled {
+            reason: TapDisabledReason::Timeout,
+        },
+    };
+    let encoded = serde_json::to_string(&tap).unwrap();
+    assert_eq!(
+        encoded,
+        r#"{"t":6,"kind":"event_tap_disabled","reason":"timeout"}"#
+    );
+    assert_eq!(serde_json::from_str::<JournalLine>(&encoded).unwrap(), tap);
+}
+
+#[test]
+fn doctor_reports_secure_input_counts_and_live_state() {
+    let base = 1_000_000;
+    let lines = vec![
+        secure_input(base, SecureInputState::Begin, "1Password", Some(1_500)),
+        secure_input(base + 200, SecureInputState::Blocked, "1Password", None),
+        secure_input(
+            base + 60_000,
+            SecureInputState::End,
+            "1Password",
+            Some(61_500),
+        ),
+        secure_input(base + 70_000, SecureInputState::Blocked, "OpenCode", None),
+        secure_input(base + 80_000, SecureInputState::Blocked, "1Password", None),
+        JournalLine {
+            t: base + 90_000,
+            event: JournalEvent::EventTapDisabled {
+                reason: TapDisabledReason::Timeout,
+            },
+        },
+    ];
+    let quiet = summarize(&lines, 0, base + 100_000, 0);
+    assert!(quiet.contains("\nInput & Shortcuts:\n"), "{quiet}");
+    assert!(
+        quiet.contains("  secure_input_blocked: 3 (1Password (2), OpenCode (1))\n"),
+        "{quiet}"
+    );
+    assert!(
+        quiet.contains("  secure_input_held: 1x 1.5s or longer, longest 1m (1Password (1))\n"),
+        "{quiet}"
+    );
+    assert!(quiet.contains("  event_tap_timeout: 1\n"), "{quiet}");
+    assert!(
+        !quiet.contains("secure_input: "),
+        "no live state without one"
+    );
+
+    let live = LiveInput {
+        secure_input: "active (pid 812, 1Password)".into(),
+        modifier_immune: Some(false),
+        paused_bindings: 2,
+        command_tab: "active (watchdog pid 9102)".into(),
+    };
+    let report = summarize_with_input(&lines, 0, base + 100_000, 0, &live);
+    assert!(
+        report.contains("  secure_input: active (pid 812, 1Password)\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains("  modifier_secure_input_immune: false ("),
+        "{report}"
+    );
+    assert!(
+        report.contains("  bindings_paused_by_secure_input: 2 "),
+        "{report}"
+    );
+    assert!(
+        report.contains("  symbolic_cmd_tab_override: active (watchdog pid 9102)\n"),
+        "{report}"
+    );
+}
+
+#[test]
+fn doctor_shows_live_input_with_an_empty_journal_and_hides_the_section_otherwise() {
+    assert_eq!(
+        summarize(&[], 0, 10, 0),
+        "No journal events in this period."
+    );
+    let live = LiveInput {
+        secure_input: "off".into(),
+        modifier_immune: Some(true),
+        paused_bindings: 0,
+        command_tab: "off".into(),
+    };
+    let report = summarize_with_input(&[], 0, 10, 0, &live);
+    assert!(report.contains("  secure_input: off\n"), "{report}");
+    assert!(
+        report.contains("  symbolic_cmd_tab_override: off\n"),
+        "{report}"
+    );
+    assert!(
+        report.contains("  modifier_secure_input_immune: true ("),
+        "{report}"
+    );
+    assert!(report.contains("  secure_input_blocked: 0\n"), "{report}");
+    assert!(report.ends_with("  event_tap_timeout: 0"), "{report}");
+}
+
+#[test]
+fn an_unended_secure_input_episode_counts_as_still_held() {
+    let lines = vec![secure_input(
+        1_000,
+        SecureInputState::Begin,
+        "Ghostty",
+        Some(1_500),
+    )];
+    let report = summarize(&lines, 0, 31_000, 0);
+    assert!(
+        report.contains("longest 31s, still held (Ghostty (1))"),
+        "{report}"
+    );
+}

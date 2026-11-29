@@ -38,6 +38,8 @@ pub(super) struct Probe {
     pub(super) focus_follows_mouse: Option<bool>,
     /// `[labs] window_overlay` read for `config_stamp`, when that config loaded.
     pub(super) window_overlay: Option<bool>,
+    /// `[labs] command_tab` read for `config_stamp`, when that config loaded.
+    pub(super) command_tab: Option<bool>,
     /// `settings.pause_on_builtin_display` read for `config_stamp`, when that config loaded.
     pub(super) pause_on_builtin_display: Option<bool>,
 }
@@ -51,6 +53,7 @@ pub(super) struct ConfigRead {
     pub(super) menu_bar_icon: MenuBarIcon,
     pub(super) focus_follows_mouse: bool,
     pub(super) window_overlay: bool,
+    pub(super) command_tab: bool,
     pub(super) pause_on_builtin_display: bool,
 }
 
@@ -63,6 +66,7 @@ impl ConfigRead {
             menu_bar_icon: config.menu_bar_icon(),
             focus_follows_mouse: config.labs().focus_follows_mouse,
             window_overlay: config.labs().window_overlay,
+            command_tab: config.labs().command_tab,
             pause_on_builtin_display: config.pause_on_builtin_display(),
         })
     }
@@ -110,6 +114,7 @@ impl ProbeState {
         let menu_bar_icon = read.as_ref().map(|read| read.menu_bar_icon);
         let focus_follows_mouse = read.as_ref().map(|read| read.focus_follows_mouse);
         let window_overlay = read.as_ref().map(|read| read.window_overlay);
+        let command_tab = read.as_ref().map(|read| read.command_tab);
         let pause_on_builtin_display = read.as_ref().map(|read| read.pause_on_builtin_display);
         self.config = Some((config_stamp, read));
         let login_due = forced
@@ -134,6 +139,7 @@ impl ProbeState {
             menu_bar_icon,
             focus_follows_mouse,
             window_overlay,
+            command_tab,
             pause_on_builtin_display,
         })
     }
@@ -277,6 +283,7 @@ mod tests {
         assert_eq!(probe.menu_bar_icon, Some(MenuBarIcon::Full));
         assert_eq!(probe.focus_follows_mouse, Some(false));
         assert_eq!(probe.window_overlay, Some(false));
+        assert_eq!(probe.command_tab, Some(false));
         assert_eq!(probe.pause_on_builtin_display, Some(false));
     }
 
@@ -288,6 +295,7 @@ mod tests {
             menu_bar_icon: MenuBarIcon::Full,
             focus_follows_mouse: false,
             window_overlay: false,
+            command_tab: false,
             pause_on_builtin_display: false,
         }
     }

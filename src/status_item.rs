@@ -17,8 +17,10 @@ use crate::{
     login_item,
 };
 
+mod secure_input;
 mod workspaces;
 
+pub use secure_input::set_secure_input;
 pub(crate) use workspaces::{DisplayWorkspaces, MenuWorkspace};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,6 +65,11 @@ objc2::define_class!(
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: &NSObject) {
             drop(self.ivars().actions.send(Action::OpenSettings));
+        }
+
+        #[unsafe(method(openShortcuts:))]
+        fn open_shortcuts(&self, _sender: &NSObject) {
+            drop(self.ivars().actions.send(secure_input::open_shortcuts()));
         }
 
         /// Checks and opens Settings, whose sidebar shows the check's progress.
@@ -112,6 +119,8 @@ struct Controller {
     target: Retained<Target>,
     button: Retained<NSStatusBarButton>,
     status: Retained<NSMenuItem>,
+    /// Secure Input is pausing shortcuts: who holds it, and a way to a modifier it can't pause.
+    secure_input: [Retained<NSMenuItem>; 2],
     setup: Retained<NSMenuItem>,
     setup_separator: Retained<NSMenuItem>,
     automatic: Retained<NSMenuItem>,
@@ -137,6 +146,10 @@ pub fn install(sender: Sender<Action>) -> Result<(), String> {
     status.setEnabled(false);
     status.setHidden(true);
     menu.addItem(&status);
+    let secure_input = secure_input::items(&target, marker);
+    for item in &secure_input {
+        menu.addItem(item);
+    }
     menu.addItem(&NSMenuItem::separatorItem(marker));
     let setup = action_item("Setup Tour…", &target, sel!(openSetup:), "", marker);
     setup.setHidden(true);
@@ -196,6 +209,7 @@ pub fn install(sender: Sender<Action>) -> Result<(), String> {
             target,
             button,
             status,
+            secure_input,
             setup,
             setup_separator,
             automatic,

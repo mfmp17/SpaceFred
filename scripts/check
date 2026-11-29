@@ -10,6 +10,7 @@ step fmt; cargo fmt --all -- --check
 step file size; scripts/file-size.sh
 step folder shape; scripts/folder-shape.sh
 step release metadata; scripts/validate-release.sh --metadata-only
+step installer; python3 scripts/tests/install_app.py
 step clippy; cargo clippy --locked --workspace --all-targets -- -D warnings
 step test; cargo test --locked --workspace --all-targets
 step audit
@@ -18,6 +19,6 @@ step ca roots; cargo build --locked --workspace --bins && scripts/check-ca-roots
 step replay; cargo run --locked -- replay fixtures/ghostty-tab-replacement.json
 step config; cargo run --locked -- config-check config.example.toml
 if [ "${1:-}" != "--no-web" ]; then
-  step website; (cd website && bun install --frozen-lockfile && bun audit && bun run build)
+  step website; (cd website && bun install --frozen-lockfile && bun audit && bun run build && bun test)
 fi
 step diff; git diff --check

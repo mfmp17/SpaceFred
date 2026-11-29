@@ -44,8 +44,13 @@ full-screen applications" off in Trackpad settings so only Spaceman moves.
 Every shortcut above can be rebound, unbound, or replaced in the config file's `[shortcuts]` table;
 see [Configuration › Shortcuts](configuration.md#shortcuts). The table lists the built-in defaults.
 Settings › Shortcuts shows each shortcut's current chord: click its keys and press a new chord to
-rebind it (`esc` cancels, `⌫` clears it), or pick a Base modifier (`⌥`, `⌃⌥`, or `⌃⌥⌘`) to move
-the built-in shortcuts at once. Switch to space 1–10 is its own section there: each space has a
+rebind it (`esc` cancels, `⌫` clears it), pick a Base modifier (`⌥`, `⌃⌥`, or `⌃⌥⌘`) to move
+the built-in shortcuts at once (the Modifier header shows whether the chosen modifier pauses or
+stays active during macOS Secure Input), or toggle **Keep app visible on Option-click** (on by default,
+`[shortcuts] option_click_keep_visible`) so clicking another app's window while holding `⌥` focuses
+it without hiding the current app (or hiding other apps on `⌥⌘`-click) while leaving in-app
+Option-clicks, menu bar items, open menus, the Dock, Control Center, and desktop clicks untouched.
+Switch to space 1–10 is its own section there: each space has a
 recorder, any chord or none, saved to `config.toml`, with **Reset to Defaults** putting them back
 on Control+number. While the base modifier is Option (the default), those ten stay on Control
 instead of following Option, so Option+number can still type a character. Another base modifier
@@ -92,10 +97,15 @@ the resulting normal layout. Keyboard resize (including `resize width|height`), 
 reordering require leaving Fullscreen Layout first. Pointer dragging and resizing are ignored while the mode is active. Floating windows are
 not expanded. Removing or moving away the workspace's final tiled window exits Fullscreen Layout.
 
-`Option+Shift+Space` floats the focused window: it leaves the tiles, keeps its exact frame and
-focus, and the remaining tiles re-fill the space it held. Floating is per window and follows that
-window's workspace, so it parks and restores with a switch, survives an agent restart, and comes
-back floating after the window is minimized or its app hidden; it clears when the window closes.
+`Option+Shift+Space` floats the focused window: it leaves the tiles, keeps focus, and the
+remaining tiles re-fill the space it held. A first float lifts it to a card centered on the
+display's work area, at 72% of its width and 78% of its height, capped at 1280 × 860 points, and
+never wider or taller than the tile it left (a narrow column stays narrow). A window that floated
+before returns to the frame it last floated at, moved onto the display if its work area changed. An
+app that clamps its own size keeps the position it accepted and stays floating. Floating is per
+window and follows that window's workspace, so it parks and restores with a switch, survives an
+agent restart, and comes back floating after the window is minimized or its app hidden; it clears
+when the window closes.
 In a native tab group, selecting another tab keeps the group floating where it was.
 A floating window moves, resizes, and moves between workspaces like any other window. Dragging a
 floating window to another display leaves it with its workspace unless
@@ -199,26 +209,79 @@ saved across agent restarts.
 ## Window Overlay (Lab)
 
 With `[labs] window_overlay = true` (see [Configuration › Labs](configuration.md#labs)), holding
-`Option+Shift` on its own for a moment shows a card over every visible window on every display, while
-tiling is on. With another base modifier (`[shortcuts] modifier`) it is that modifier and Shift.
+`Option+Shift` on its own for a moment (150 ms, or 320 ms within two seconds of a key press or
+shortcut) dims one window and shows a card on it, while tiling is on. With another base modifier
+(`[shortcuts] modifier`) it is that modifier and Shift.
 
-Each card shows the window's app and buttons that act on that window, whether or not it has focus:
+The window is the one under the pointer. With the pointer on no window, such as the wallpaper or
+the menu bar, it is the window with keyboard focus. Every other window stays as it is: nothing is
+outlined, and no other window gets a card. Moving the pointer onto another window moves the dim and
+the card to it. While the pointer is on the card, or a press that began on the card is still held,
+the card keeps its window.
 
-| Button | Action |
+The dim is a dark wash over the window, out to its rounded corners, that stops where a floating
+window covers it. The card sits on the part of the window you can see, whole inside the display,
+and shows the window's app. With the pointer on a control, a hint beside the app's name says what a
+click there would do (`Send to 2` with the icons of the apps already there, `Pin to every
+workspace`); otherwise the card says nothing more. The controls act on that window, whether or not
+it has focus:
+
+| Control | Action |
 | --- | --- |
-| `Float` / `Tile` | Float the tile in place, or tile the float again |
-| `Pin` | Pin the window on every workspace (floating it first), or unpin it |
-| `FS` | Turn Fullscreen Layout on or off for the window's workspace, with this window in front (tiles only) |
+| `1`…`0`, `A`-`Z` | Send the window to that workspace. Only the workspaces worth sending to get a chip: the one each display shows, every workspace that holds windows, and the window's own, which is the bright chip |
+| `+` | Send the window to this display's next empty workspace |
+| `Display 2` | The label on another display's workspaces, which sit in a group of their own. Displays are numbered as in Settings › Workspaces: `1` is the main display, `2` the secondary, then any others left to right |
+| Float | Float the tile in place, or tile the float again (bright while the window floats) |
+| Pin | Pin the window on every workspace (floating it first), or unpin it (bright while pinned) |
+| Fullscreen | Turn Fullscreen Layout on or off for the window's workspace, with this window in front (tiles only; bright while on) |
 | `←` `↑` `↓` `→` | Swap the tile with the tile next to it on that side, as `Option+Shift+H/J/K/L` does |
-| `1`…`0`, `A`-`Z` | Send the window to that workspace; its own workspace is highlighted, and a dot marks workspaces holding windows |
 
-The cards follow each change while the keys stay held, so you can float a window and then pin it, or
-swap a tile twice. A click on a card never brings Spaceman forward, moves focus or moves the pointer;
-outside the cards, clicks reach the windows below. Letting go of either key hides the cards. Pressing
-any other key, such as `Option+Shift+1`, hides them too, and they stay hidden until the keys are let
-go, so the overlay never flashes for a shortcut. Holding the keys with a mouse button down (a drag)
-or with Command or Control also shows nothing. Cards carry the app's name and icon, never a window
-title.
+Float, Pin and Fullscreen are icon buttons. On a window narrower than the card's row of controls,
+the row wraps onto more lines.
+
+The card and the dim follow each change while the keys stay held, so you can float a window and
+then pin it. A click on the card never brings Spaceman forward, moves focus or moves the pointer;
+outside the card, clicks reach the windows below. Letting go of either key hides the overlay.
+Pressing any other key, such as `Option+Shift+1`, hides it too, and it stays hidden until the keys
+are let go, so the overlay never flashes for a shortcut. Holding the keys with a mouse button down
+(a drag) or with Command or Control also shows nothing. The card carries the app's name and icon,
+never a window title. With Reduce Motion on, the overlay fades in place.
+
+## ⌘Tab Switcher (Lab)
+
+With `[labs] command_tab = true` (see [Configuration › Labs](configuration.md#labs)) and tiling on,
+`⌘Tab` and `⌘⇧Tab` are Spaceman's instead of the Dock's, and go to windows on every workspace,
+most recently used first. A quick `⌘Tab` (`⌘` let go within 120 ms) goes straight to the window you
+used before this one, on whatever workspace it is, in one step and without showing anything.
+Holding `⌘` longer, or pressing `Tab` again, opens the switcher; letting go of `⌘` goes to the
+selected window. While it is open:
+
+| Key | Action |
+| --- | --- |
+| `Tab` / `⇧Tab` | Next or previous window, most recent first |
+| backtick | Only the current workspace's windows, or every window again |
+| `←` `→` or `H` `L` | The previous or next workspace (an empty one switches with no window to focus) |
+| `↑` `↓` or `K` `J` | The previous or next window on the selected workspace |
+| `1`-`9` | That workspace |
+| `M` | Bring the selected window to the current workspace and focus it there |
+| `Q` / `⇧H` | Quit or hide the selected window's app |
+| `Esc` | Close without switching |
+
+The centered obsidian Desk Switcher panel shows every workspace as a miniature desk card (grouped
+into `Display 1`, `Display 2`, … rows when multiple displays hold windows), with app icons in
+each tile's real layout geometry, a stacked deck for multi-window Fullscreen Layout workspaces,
+and floating / Scratchpad window chips tucked beneath their desk card. A focus ring springs to the
+selected tile, chip or workspace as you press keys or move the pointer; clicking any tile, chip or
+workspace switches straight to it without stealing focus, and the Workspace HUD hands off cleanly
+once the switcher closes. The panel shows only app icons and app names, never window titles, and
+fades in place under Reduce Motion.
+
+`⌘Tab` keeps working while another app holds Secure Input (a password field), since macOS
+delivers `⌘` chords then; the keys in the table other than `Tab` need Secure Input off. The keys
+are read by position on an ANSI keyboard. Native `⌘Tab` is back the moment tiling pauses,
+Settings › Shortcuts records a chord, the setup tour practices its shortcuts, or Spaceman quits or
+crashes; `spaceman ctl restore-command-tab` brings it back by hand, and `spaceman doctor` reports
+`symbolic_cmd_tab_override`.
 
 ## Menu
 
@@ -281,6 +344,8 @@ spaceman ctl debug
 spaceman ctl switch 2
 spaceman ctl switch next
 spaceman ctl switch prev
+spaceman ctl switch-target 2 --window 4021
+spaceman ctl switch-target 2 --slot 7
 spaceman ctl back-and-forth
 spaceman ctl move-workspace
 spaceman ctl move-workspace prev
@@ -311,6 +376,7 @@ spaceman ctl pause
 spaceman ctl resume
 spaceman ctl retile
 spaceman ctl wrong
+spaceman ctl restore-command-tab
 spaceman ctl restart
 spaceman ctl quit
 spaceman open spaceman://settings/workspaces
@@ -330,7 +396,14 @@ and shows it on every workspace of its display, or unpins it (no built-in shortc
 `[labs] workspace_steps = true` and have no built-in shortcut: `switch` steps through the focused
 display's visible and occupied workspaces as a swipe does, and `move` sends the focused window to the
 next or previous enabled workspace of its display, empty ones included; both stop at either end
-(see [Configuration › Labs](configuration.md#labs)). `resize width|height POINTS` resizes the focused window to that width or
+(see [Configuration › Labs](configuration.md#labs)). `switch-target WORKSPACE` switches to a workspace and
+focuses one exact window on it in the same step, without focusing the workspace's remembered window
+on the way: `--window ID` names a tile or float by the `window_id` `ctl debug` lists, `--slot ID`
+names a tile by its slot; with neither it switches as `switch` does from the menu (no repeat-press
+cycling). A workspace already on screen only takes focus, and a failed switch leaves the workspace's
+remembered window as it was. It is the commit the `⌘Tab` switcher Lab uses. `restore-command-tab` turns
+the Dock's `⌘Tab` and `⌘⇧Tab` back on, whatever turned them off, and keeps the `⌘Tab` switcher Lab off
+until it is switched again; with no agent running, `spaceman` does it itself. `resize width|height POINTS` resizes the focused window to that width or
 height (its own frame, gaps excluded) by moving its boundary at the nearest split along that axis;
 the split's other tiles give or take the difference in proportion, never below 50 points. `balance`
 equalizes the focused tile's immediate split while respecting nested minimum sizes; it does not
@@ -359,8 +432,15 @@ loaded state, exit restorations, remembered placements recalled or left unclaime
 (windows the user moved to another workspace by hand within 120 seconds of Spaceman placing them, by
 placement source: active workspace, recall, or rule), the times `ctl wrong` was run, and every
 model/screen disagreement that lasted at least three seconds, grouped by kind with counts, total and
-longest durations, and the applications involved. It ends with the last known per-workspace
-arrangement. It reads files directly and works while the agent is stopped. The journaled kinds are:
+longest durations, and the applications involved. Its **Input & Shortcuts** section reads Secure
+Input live (`secure_input: off`, or `active (pid 812, 1Password)` with the app macOS reports
+holding it) and whether `[shortcuts] modifier` keeps working through it
+(`modifier_secure_input_immune`, true for `ctrl` or `cmd` modifiers), then counts `secure_input_blocked`
+(an Option press Secure Input kept from a shortcut, once per hold), `secure_input_held` (holds of
+1.5 seconds or longer, the longest, and the apps), and `event_tap_timeout` (macOS turned off the
+key tap because Spaceman answered slowly; Spaceman turns it back on). It ends with the last known
+per-workspace arrangement. It reads files directly and works while the agent is stopped. The
+journaled anomaly kinds are:
 
 | Kind | Meaning |
 | --- | --- |

@@ -119,6 +119,7 @@ monitor = "main"
 #
 # [shortcuts]
 # defaults = true
+# option_click_keep_visible = true
 #
 # [shortcuts.bindings]
 # "alt+shift+ctrl+left" = "focus left"
@@ -161,9 +162,12 @@ monitor = "main"
 # its picker to Settings › General.
 # focus_follows_mouse = true focuses the tile the pointer comes to rest on,
 # without a click; floats, the Scratchpad and the menu bar are never hovered.
-# window_overlay = true shows a card over every visible window while Option+Shift
-# is held on its own: float, pin, Fullscreen Layout, swap and send-to-workspace
-# buttons that act on that window without focusing it.
+# window_overlay = true dims the window under the pointer while Option+Shift is
+# held on its own and shows a card on it: float, pin, Fullscreen Layout, swap and
+# send-to-workspace buttons that act on that window without focusing it.
+# command_tab = true gives Command+Tab to Spaceman while tiling runs: a quick press
+# goes to the previous window on any workspace; native Command+Tab comes back the
+# moment Spaceman pauses, quits or crashes (spaceman ctl restore-command-tab, too).
 #
 # [labs]
 # scratchpad = false
@@ -181,3 +185,4 @@ monitor = "main"
 # menu_bar_icon_style = false
 # focus_follows_mouse = false
 # window_overlay = false
+# command_tab = false

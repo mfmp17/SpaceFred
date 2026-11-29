@@ -86,7 +86,7 @@ fn compare_dispatch(
     let mut dispatched = fixture();
     let mut expected = fixture();
     let expected_result = direct(&mut expected);
-    let Some(WorkerResult::Status { result, debug }) =
+    let Some(WorkerResult::Status { result, debug, .. }) =
         dispatched.execute(command, &AtomicBool::new(false))
     else {
         panic!("an action or gesture must return status, including on failure")
@@ -383,6 +383,44 @@ fn switch_two() -> WorkerCommand {
     WorkerCommand::Action(WorkerAction::SwitchWorkspace(WorkspaceId::TWO), outputs())
 }
 
+#[test]
+fn queued_input_cancels_only_background_work_in_flight() {
+    let (mut dispatch, _receiver) = lifecycle_rig();
+    let cancelled = AtomicBool::new(false);
+    let preempts = |dispatch: &WorkerDispatch, queued_before| {
+        cancelled.store(false, Ordering::Release);
+        dispatch.preempt_for_input(queued_before, &cancelled);
+        cancelled.load(Ordering::Acquire)
+    };
+
+    // Nothing in flight: nothing to cancel.
+    assert!(!preempts(&dispatch, false));
+
+    // A shortcut pressed during a background retile stops it rather than
+    // waiting out its Accessibility reads.
+    assert!(dispatch.send(retile()));
+    assert!(preempts(&dispatch, false));
+    // The retile that binds a Space slide's windows before held input runs
+    // with that input queued; newer input leaves it be (#770).
+    assert!(!preempts(&dispatch, true));
+    dispatch.finish_command();
+
+    // A drag preview yields too.
+    let preview = WorkerCommand::Gesture(FinalGesture::drop(window(10), (50, 50)), true, outputs());
+    assert!(dispatch.send(preview));
+    assert!(preempts(&dispatch, false));
+    dispatch.finish_command();
+
+    // An explicit command, such as a workspace switch, always finishes.
+    assert!(dispatch.send(switch_two()));
+    assert!(!preempts(&dispatch, false));
+    dispatch.finish_command();
+
+    // So does a restoration.
+    assert!(dispatch.send_restore());
+    assert!(!preempts(&dispatch, false));
+}
+
 /// Every transition of the worker lifecycle, from every state it can leave.
 #[test]
 fn worker_lifecycle_transitions_cover_every_legal_state() {
@@ -538,6 +576,20 @@ fn worker_lifecycle_transitions_cover_every_legal_state() {
         }
     );
 
+    // Cancelling an in-flight restoration waits for its result without retrying,
+    // while cancelling a pending/retry-due restoration returns to Idle immediately.
+    dispatch.cancel_restore();
+    assert_eq!(dispatch.lifecycle(), CancellingRestore);
+    assert!(dispatch.is_busy() && dispatch.is_cancelling_restore());
+    assert!(!dispatch.is_restoring() && dispatch.is_restoring_or_pending());
+    dispatch.finish_restore();
+    assert_eq!(dispatch.lifecycle(), Idle);
+
+    dispatch.request_restore(Restore);
+    dispatch.defer_restore_retry();
+    dispatch.cancel_restore();
+    assert_eq!(dispatch.lifecycle(), Idle);
+
     dispatch.reset_disconnected();
     assert_eq!(dispatch.lifecycle(), Idle);
 
@@ -620,6 +672,7 @@ fn worker_lifecycle_queries_match_each_state() {
         ),
         (RestoreRetryDue(Restore), false, false, true, true),
         (RestorePending(Undo), false, false, false, true),
+        (CancellingRestore, true, false, false, true),
     ];
     for (state, busy, interruptible, restoring, owed) in cases {
         let (mut dispatch, _receiver) = lifecycle_rig();
@@ -673,6 +726,10 @@ fn drive_to(dispatch: &mut WorkerDispatch, state: WorkerLifecycle) {
             assert!(dispatch.send(retile()));
             dispatch.request_restore(kind);
             dispatch.finish_command();
+        }
+        CancellingRestore => {
+            dispatch.request_restore(RestoreKind::Restore);
+            dispatch.cancel_restore();
         }
     }
 }

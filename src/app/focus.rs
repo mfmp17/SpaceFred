@@ -104,6 +104,8 @@ pub(super) struct FocusTracker {
     /// Where mouse follows focus last put the pointer. Focus follows mouse never
     /// counts the pointer resting there as a hover, so the two cannot feed each other.
     last_warp: Option<(i32, i32)>,
+    /// Managed windows by accepted focus, across workspaces: the Desk Switcher's order.
+    mru: crate::window_mru::WindowMru,
 }
 
 impl FocusRequest {
@@ -450,6 +452,14 @@ impl FocusTracker {
 
     pub(super) const fn history(&self) -> WorkspaceHistory {
         self.history
+    }
+
+    pub(super) const fn mru(&self) -> &crate::window_mru::WindowMru {
+        &self.mru
+    }
+
+    pub(super) const fn mru_mut(&mut self) -> &mut crate::window_mru::WindowMru {
+        &mut self.mru
     }
 
     /// Remembers that the workspace took focus. The first record after a launch

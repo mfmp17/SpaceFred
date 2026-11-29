@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import vm from "node:vm";
 import { render } from "../dist-ssr/prerender.js";
+import { COMPARISONS, renderComparison } from "../src/compare.ts";
 import { PRERENDER_TARGETS, parseTargetString, renderBounceHtml } from "../src/deepLinks.ts";
 
 const root = resolve(import.meta.dirname, "..");
@@ -44,6 +45,11 @@ for (const route of PRERENDER_TARGETS) {
   const pageHtml = renderBounceHtml(target);
   assertValidInlineScript(pageHtml, route);
   writeFileSync(join(dir, "index.html"), pageHtml);
+}
+
+// The comparison pages, served at /spaceman/<slug> from <slug>.html.
+for (const comparison of COMPARISONS) {
+  writeFileSync(join(root, "dist", `${comparison.slug}.html`), renderComparison(comparison));
 }
 
 rmSync(join(root, "dist-ssr"), { recursive: true, force: true });

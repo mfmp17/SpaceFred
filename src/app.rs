@@ -16,7 +16,7 @@ use crate::{
     config::Config,
     control::{self, Command as ControlCommand, Request as ControlRequest},
     deep_link::OpenTarget,
-    hotkeys::{DeliveryWatch, HotkeyPlan, Hotkeys},
+    hotkeys::{HotkeyPlan, HotkeyWake, Hotkeys},
     live, login_item, macos, permission_guide, status_item,
     swipe::{Fingers, Swipe},
     termination, url_handler,
@@ -63,6 +63,7 @@ mod scratchpad;
 mod space_transition;
 mod stale_parked;
 mod state_writer;
+mod switcher;
 mod switching;
 mod window_overlay;
 mod worker;
@@ -74,6 +75,10 @@ pub use bridge::{
     UiHudTile, UiHudToast, UiHudWorkspace, UiLaunchAtLogin, UiNews, UiUpdateStatus,
     UiWindowOverlayNews, hud_preview_rect,
 };
+pub use switcher::{
+    UiSwitcherDisplay, UiSwitcherFloat, UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherState,
+    UiSwitcherTile, UiSwitcherWindow, UiSwitcherWorkspace,
+};
 pub use window_overlay::{
     UiWindowOverlay, UiWindowOverlayDisplay, UiWindowOverlayWindow, UiWindowOverlayWorkspace,
     WindowOverlayCommand,
@@ -84,6 +89,8 @@ pub struct HostCallbacks {
     pub open_target: Box<dyn FnMut(OpenTarget) -> Result<(), String>>,
     pub open_setup: Box<dyn FnMut() -> Result<(), String>>,
     pub save_hud: Box<dyn FnMut(bool) -> Result<(), String>>,
+    /// Signals the main run loop's fast-path `CFRunLoopSource` when a global hotkey fires.
+    pub wake_main_loop: Arc<dyn Fn() + Send + Sync>,
 }
 
 use app_loop::AppLoopInit;
@@ -240,8 +247,19 @@ pub(crate) enum Action {
     Worker(WorkerAction),
     /// Carbon delivered the hotkey with this ID.
     Hotkey(u32),
-    /// The keyboard tap saw an Option key press (virtual key, Carbon modifiers).
-    OptionKeyDown(u32, u32),
+    /// What the passive key tap heard: an Option chord, Option going down (heard even under
+    /// Secure Event Input), or macOS turning the tap off.
+    Key(crate::macos::KeyEvent),
+    /// Carbon delivered `⌘Tab` (`backward`: `⌘⇧Tab`) for the `⌘Tab` switcher Lab.
+    CommandTab {
+        backward: bool,
+    },
+    /// What the `⌘Tab` switcher's scoped key tap heard while the switcher showed.
+    SwitcherTap(crate::macos::switcher_tap::SwitcherTapEvent),
+    /// Pointer hovered a tile, floating chip or workspace card in the open Desk Switcher.
+    SwitcherHover(UiSwitcherSelection),
+    /// Pointer clicked a tile, floating chip or workspace card in the open Desk Switcher.
+    SwitcherCommit(UiSwitcherSelection),
     ToggleAutomatic,
     /// The first-run setup tour finished, so its hold on tiling ends.
     FinishSetup,
@@ -274,6 +292,19 @@ pub(crate) enum Action {
 pub(crate) enum WorkerAction {
     Retile,
     SwitchWorkspace(WorkspaceId),
+    /// The Desk Switcher's commit: show `workspace` and focus exactly `target` on it in one
+    /// worker turn, so no other window of it takes focus on the way; no target focuses the
+    /// workspace's entry window as a switch does.
+    SwitchTarget {
+        workspace: WorkspaceId,
+        target: Option<crate::window_mru::SwitchWindowTarget>,
+    },
+    /// The `⌘Tab` switcher's `M`: move `target` from `workspace` to `to` and focus it there.
+    SwitcherBring {
+        workspace: WorkspaceId,
+        target: crate::window_mru::SwitchWindowTarget,
+        to: WorkspaceId,
+    },
     /// Pointer-initiated workspace selection from the status menu or Workspace HUD:
     /// switches and focuses without triggering mouse-follows-focus warping.
     SelectWorkspace(WorkspaceId),
@@ -338,6 +369,17 @@ impl WorkerAction {
             Self::Retile => "retile queued".into(),
             Self::SwitchWorkspace(workspace) | Self::SelectWorkspace(workspace) => {
                 format!("switch to workspace {workspace} queued")
+            }
+            Self::SwitchTarget {
+                workspace,
+                target: Some(target),
+            } => format!("switch to {target} on workspace {workspace} queued"),
+            Self::SwitchTarget {
+                workspace,
+                target: None,
+            } => format!("switch to workspace {workspace} queued"),
+            Self::SwitcherBring { target, to, .. } => {
+                format!("bring {target} to workspace {to} queued")
             }
             Self::WorkspaceBackAndForth => "workspace back-and-forth queued".into(),
             Self::MoveWorkspaceToDisplay(_) => "move workspace to display queued".into(),
@@ -465,6 +507,8 @@ enum WorkerResult {
     Status {
         result: Result<CycleStatus, String>,
         debug: Box<RuntimeDebug>,
+        /// The Desk Switcher's view after the command, failed ones included.
+        switcher: Box<UiSwitcherSnapshot>,
     },
     Restored {
         failed: usize,
@@ -492,6 +536,7 @@ pub struct PreparedAgent {
     menu_bar_icon: crate::config::MenuBarIcon,
     focus_follows_mouse: bool,
     window_overlay: bool,
+    command_tab: bool,
     pause_on_builtin_display: bool,
     controls: Receiver<ControlRequest>,
     control_server: control::Server,
@@ -514,6 +559,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     let menu_bar_icon = config.menu_bar_icon();
     let focus_follows_mouse = config.labs().focus_follows_mouse;
     let window_overlay = config.labs().window_overlay;
+    let command_tab = config.labs().command_tab;
     let pause_on_builtin_display = config.pause_on_builtin_display();
     let shortcuts = config.shortcuts().clone();
     let mut configured_workspaces = Workspaces::default();
@@ -536,6 +582,12 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     let (actions_sender, actions) = channel();
     let (control_requests, controls) = channel();
     let control_server = control::listen(control_requests)?;
+    // Only the one agent holding the lock: a ⌘Tab an earlier agent left off comes back on,
+    // whatever the Lab says.
+    macos::symbolic_hotkeys::install_panic_hook();
+    if let Some(line) = macos::symbolic_hotkeys::recover_at_startup() {
+        log_event!("{line}");
+    }
     let signal_actions = actions_sender.clone();
     ctrlc::set_handler(move || {
         // Receiver disconnection means the main loop has already exited.
@@ -568,6 +620,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
             menu_bar_icon,
             focus_follows_mouse,
             window_overlay,
+            command_tab,
             pause_on_builtin_display,
             controls,
             control_server,
@@ -620,10 +673,12 @@ impl PreparedAgent {
         let trusted = macos::accessibility_trusted();
         status_item::set_accessibility(trusted);
         let events = macos::WindowEventMonitor::new();
+        let hotkey_wake = Arc::clone(&callbacks.wake_main_loop);
         let mut agent = MainThreadAgent::new(
             AppLoopInit {
                 actions: self.actions,
                 actions_sender: self.actions_sender,
+                hotkey_wake: Arc::clone(&hotkey_wake),
                 commands: self.commands,
                 results: self.results,
                 cancelled: self.cancelled,
@@ -635,6 +690,7 @@ impl PreparedAgent {
                 swipe_fingers: self.swipe_fingers,
                 focus_follows_mouse: self.focus_follows_mouse,
                 window_overlay: self.window_overlay,
+                command_tab: self.command_tab,
                 pause_on_builtin_display: self.pause_on_builtin_display,
                 trusted,
                 setup_tour_open,
@@ -646,6 +702,7 @@ impl PreparedAgent {
                     open_target: Box::new(|_| Ok(())),
                     open_setup: Box::new(|| Ok(())),
                     save_hud: Box::new(|_| Ok(())),
+                    wake_main_loop: hotkey_wake,
                 },
             },
             launch_status,

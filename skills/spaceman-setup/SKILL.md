@@ -18,6 +18,11 @@ aerospace enable off   # AeroSpace
 yabai --stop-service   # yabai
 ```
 
+Spaceman is not on Homebrew. `brew install spaceman` installs a different app, Jaysce's Spaceman
+(`dev.jaysce.Spaceman`, a Spaces menu bar indicator), to the same `/Applications/Spaceman.app`. Never
+install it with Homebrew; if `/Applications/Spaceman.app` exists, check
+`defaults read /Applications/Spaceman.app/Contents/Info CFBundleIdentifier` is `anomaly.spaceman`.
+
 Download, verify, and open:
 
 ```sh

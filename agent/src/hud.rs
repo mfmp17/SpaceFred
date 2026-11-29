@@ -7,7 +7,7 @@
 //! one of them can turn around mid-flight.
 
 mod flow;
-mod grow;
+pub(crate) mod grow;
 mod icons;
 mod menu;
 #[cfg(test)]
@@ -44,7 +44,6 @@ pub use menu::LiveHudSink;
 #[cfg(test)]
 use menu::NoopHudSink;
 pub use pill::{Icons, PILL_HEIGHT};
-pub(crate) use pill::{rgba, srgb};
 pub(crate) use stage::{HudPreview, SCENES, miniature, stage, triggers};
 
 use crate::{apps, controls::Paint};
@@ -419,6 +418,22 @@ impl HudDriver {
             }
             overlay.reduce_motion = reduce_motion;
             overlay.schedule_wake(now_ms, tx);
+            true
+        });
+    }
+
+    /// Hides every HUD panel immediately (e.g. when the Desk Switcher opens so the two
+    /// overlays never collide on screen).
+    pub fn dismiss(&self) {
+        self.each(|overlay, _| {
+            if !overlay.flow.is_up() {
+                return false;
+            }
+            overlay.flow.dismiss();
+            overlay.clear_hover();
+            if let Some(handle) = &overlay.handle {
+                handle.hide();
+            }
             true
         });
     }

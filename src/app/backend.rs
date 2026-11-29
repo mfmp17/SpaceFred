@@ -10,6 +10,20 @@ struct ParkedWindowsRef<'a>(
     #[serde(with = "crate::serde_map")] &'a HashMap<crate::PhysicalWindowId, crate::Rect>,
 );
 
+/// Sorts `items` back to front by `order`, the on-screen window IDs front-most first
+/// ([`WorkspaceBackend::onscreen_window_order`]). Items `order` leaves out go to the very back;
+/// the sort is stable, so items of one rank keep their order.
+pub(super) fn sort_back_to_front<T>(items: &mut [T], order: &[u32], window_id: impl Fn(&T) -> u32) {
+    let rank: HashMap<u32, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(rank, id)| (*id, rank))
+        .collect();
+    items.sort_by_key(|item| {
+        std::cmp::Reverse(rank.get(&window_id(item)).copied().unwrap_or(usize::MAX))
+    });
+}
+
 pub(super) trait WorkspaceBackend {
     /// The worker's clock. Parking's settle, retry and exemption windows read
     /// time only through it, so tests can step it instead of sleeping.
@@ -24,6 +38,18 @@ pub(super) trait WorkspaceBackend {
         cycle: u64,
         outputs: &macos::DisplayOutputs,
     ) -> Result<crate::NativeObservation, String>;
+    /// [`Self::snapshot`] for a cycle `cancelled` may stop: `Ok(None)` once it is
+    /// raised. Under load each app's Accessibility reads can wait out their
+    /// timeouts, so newer input must not wait for every app to be read.
+    fn snapshot_unless_cancelled(
+        &mut self,
+        cycle: u64,
+        outputs: &macos::DisplayOutputs,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<crate::NativeObservation>, String> {
+        let observation = self.snapshot(cycle, outputs)?;
+        Ok((!cancelled.load(Ordering::Acquire)).then_some(observation))
+    }
     fn is_process_running(&mut self, app: &AppInstanceId) -> bool;
     /// True only when a visible app successfully reports an empty AXWindows list.
     fn confirms_no_windows(&mut self, app: &AppInstanceId) -> bool;
@@ -79,6 +105,16 @@ pub(super) trait WorkspaceBackend {
         target: crate::Rect,
     ) -> macos::ApplyOutcome {
         self.set_position(window, target)
+    }
+    /// Move a floating `window` to `target`, size included, as
+    /// [`macos::set_restore_frame`] does for a parked one. Apps may clamp the
+    /// size; the position confirms the write.
+    fn set_float_frame(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        target: crate::Rect,
+    ) -> macos::ApplyOutcome {
+        self.set_restore_frame(window, target)
     }
     /// Move `window` to a parked position; see [`macos::set_parked_position`].
     fn set_parked_position(
@@ -207,6 +243,22 @@ impl WorkspaceBackend for MacWorkspaceBackend {
         outputs: &macos::DisplayOutputs,
     ) -> Result<crate::NativeObservation, String> {
         macos::snapshot_in_outputs(cycle, outputs).map_err(|error| error.to_string())
+    }
+
+    fn snapshot_unless_cancelled(
+        &mut self,
+        cycle: u64,
+        outputs: &macos::DisplayOutputs,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<crate::NativeObservation>, String> {
+        // Checked before each app, so a cancelled cycle waits for one app's reads at most.
+        match macos::snapshot_in_outputs_while(cycle, outputs, || {
+            !cancelled.load(Ordering::Acquire)
+        }) {
+            Ok(observation) => Ok(Some(observation)),
+            Err(macos::SnapshotError::Cancelled) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     fn confirms_no_windows(&mut self, app: &AppInstanceId) -> bool {

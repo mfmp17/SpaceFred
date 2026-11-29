@@ -141,6 +141,7 @@ function Product() {
           <p className="text-[13px] leading-5 text-[#6b6e76]">
             Later updates arrive inside the app. Check the download against its{" "}
             <a href={CHECKSUM_URL} className="text-[#9a9ca3] underline decoration-white/20 underline-offset-4 transition-colors hover:text-[#f3f4f6]">SHA-256</a>.
+            {" "}Spaceman isn't on Homebrew: <code className="font-mono text-[12px] text-[#9a9ca3]">brew install spaceman</code> installs a different app with the same name.
           </p>
         </div>
       </section>
@@ -168,6 +169,9 @@ function Footer() {
           <a href="llms-full.txt" className="transition-colors hover:text-[#f3f4f6]">Documentation</a>
           <a href="skill.md" className="transition-colors hover:text-[#f3f4f6]">Setup skill for agents</a>
           <a href="llms.txt" className="transition-colors hover:text-[#f3f4f6]">llms.txt</a>
+          {COMPARE_LINKS.map(([slug, name]) => (
+            <a key={slug} href={slug} className="transition-colors hover:text-[#f3f4f6]">vs {name}</a>
+          ))}
         </nav>
       </div>
       <div className="flex justify-center py-6">
@@ -192,6 +196,13 @@ function Footer() {
     </footer>
   );
 }
+
+// the comparison pages (src/compare.ts), kept out of the page's bundle
+const COMPARE_LINKS = [
+  ["vs-rectangle-pro", "Rectangle Pro"],
+  ["vs-magnet", "Magnet"],
+  ["vs-moom", "Moom"],
+] as const;
 
 function Install() {
   const [copied, setCopied] = useState(false);

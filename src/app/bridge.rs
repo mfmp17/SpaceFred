@@ -5,7 +5,10 @@ use crate::{
     onboarding_plan::{Arrangement, Inventory},
 };
 
-use super::{Action, UiWindowOverlay, WindowOverlayCommand, WorkerAction};
+use super::{
+    Action, UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherState, UiWindowOverlay,
+    WindowOverlayCommand, WorkerAction,
+};
 
 /// Normalized preview coordinate space for HUD split rectangles.
 pub const HUD_PREVIEW_RECT: Rect = Rect {
@@ -66,6 +69,10 @@ pub enum UiAction {
     MarkWrong,
     /// A Window overlay card's button.
     WindowOverlay(WindowOverlayCommand),
+    /// Pointer hovered a target inside the Desk Switcher overlay.
+    SwitcherHover(UiSwitcherSelection),
+    /// Pointer clicked a target inside the Desk Switcher overlay.
+    SwitcherCommit(UiSwitcherSelection),
 }
 
 impl From<UiAction> for Action {
@@ -93,6 +100,8 @@ impl From<UiAction> for Action {
             UiAction::Retile => Self::Worker(WorkerAction::Retile),
             UiAction::MarkWrong => Self::Worker(WorkerAction::MarkWrong(None)),
             UiAction::WindowOverlay(command) => Self::Worker(WorkerAction::WindowOverlay(command)),
+            UiAction::SwitcherHover(selection) => Self::SwitcherHover(selection),
+            UiAction::SwitcherCommit(selection) => Self::SwitcherCommit(selection),
         }
     }
 }
@@ -353,6 +362,8 @@ pub struct UiNews {
     pub hud: Option<UiHudEvent>,
     pub toast: Option<UiHudToast>,
     pub window_overlay: Option<UiWindowOverlayNews>,
+    /// The `⌘Tab` switcher opened, moved or closed.
+    pub switcher: Option<UiSwitcherState>,
     /// The open windows the setup tour asked for, title-free.
     pub inventory: Option<Inventory>,
     pub config_changed: bool,
@@ -365,7 +376,10 @@ struct SharedState {
     pending_hud: Option<UiHudEvent>,
     pending_toast: Option<UiHudToast>,
     pending_window_overlay: Option<UiWindowOverlayNews>,
+    pending_switcher: Option<UiSwitcherState>,
     pending_inventory: Option<Inventory>,
+    /// The Desk Switcher's latest view; read on demand, so publishing it wakes nothing.
+    switcher: Option<UiSwitcherSnapshot>,
     config_changed: bool,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -397,6 +411,7 @@ impl UiBridge {
             || shared.pending_hud.is_some()
             || shared.pending_toast.is_some()
             || shared.pending_window_overlay.is_some()
+            || shared.pending_switcher.is_some()
             || shared.pending_inventory.is_some()
             || shared.config_changed;
         shared.waker = Some(Arc::clone(&waker));
@@ -417,9 +432,42 @@ impl UiBridge {
             hud: shared.pending_hud.take(),
             toast: shared.pending_toast.take(),
             window_overlay: shared.pending_window_overlay.take(),
+            switcher: shared.pending_switcher.take(),
             inventory: shared.pending_inventory.take(),
             config_changed: std::mem::take(&mut shared.config_changed),
         }
+    }
+
+    /// The Desk Switcher's view as of the worker's last command, without asking the worker.
+    #[must_use]
+    pub fn switcher(&self) -> Option<UiSwitcherSnapshot> {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .switcher
+            .clone()
+    }
+
+    /// The `⌘Tab` switcher's state changed: wakes the UI to draw it.
+    pub(super) fn publish_switcher_state(&self, state: UiSwitcherState) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_switcher = Some(state);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub(super) fn publish_switcher(&self, snapshot: UiSwitcherSnapshot) {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .switcher = Some(snapshot);
     }
 
     pub fn send(&self, action: UiAction) {
@@ -545,6 +593,7 @@ mod tests {
                 hud: None,
                 toast: None,
                 window_overlay: None,
+                switcher: None,
                 inventory: None,
                 config_changed: false,
             }
@@ -564,6 +613,7 @@ mod tests {
                 hud: None,
                 toast: None,
                 window_overlay: None,
+                switcher: None,
                 inventory: None,
                 config_changed: true,
             }
@@ -583,6 +633,7 @@ mod tests {
                 hud: Some(hud_event),
                 toast: None,
                 window_overlay: None,
+                switcher: None,
                 inventory: None,
                 config_changed: false,
             }
@@ -597,6 +648,7 @@ mod tests {
                 hud: None,
                 toast: Some(toast),
                 window_overlay: None,
+                switcher: None,
                 inventory: None,
                 config_changed: false,
             }

@@ -252,6 +252,13 @@ impl LayoutSnapshot {
         glyphs.extend(self.option_glyphs.iter().copied());
         glyphs
     }
+
+    /// The same keys under another input source, as when the user switches layouts.
+    #[cfg(test)]
+    pub(crate) fn with_source(mut self, source: &str) -> Self {
+        source.clone_into(&mut self.fingerprint.selected_source);
+        self
+    }
 }
 
 /// Option-modified characters for the active layout, reused for a couple of seconds so

@@ -42,6 +42,63 @@ impl Rect {
     }
 }
 
+/// How much of a display's usable area a first floating window takes, per axis.
+const FLOAT_LIFT_PERCENT: (i64, i64) = (72, 78);
+/// The largest first float, so an ultrawide or 5K display still shows a card.
+pub const FLOAT_LIFT_MAX: (i32, i32) = (1280, 860);
+
+/// A first float's frame in `area`: 72% × 78% of it, capped at
+/// [`FLOAT_LIFT_MAX`] and never wider or taller than the `tiled` frame it
+/// leaves (a narrow column stays narrow), centered.
+#[must_use]
+pub fn centered_float(area: Rect, tiled: Rect) -> Rect {
+    let size = Rect {
+        width: percent(area.width, FLOAT_LIFT_PERCENT.0)
+            .min(FLOAT_LIFT_MAX.0)
+            .min(tiled.width)
+            .max(1),
+        height: percent(area.height, FLOAT_LIFT_PERCENT.1)
+            .min(FLOAT_LIFT_MAX.1)
+            .min(tiled.height)
+            .max(1),
+        ..area
+    };
+    centered(size, area)
+}
+
+/// `frame` moved and shrunk just enough to sit inside `area`: a remembered
+/// float frame restored onto a display that changed.
+#[must_use]
+pub fn clamp_to(frame: Rect, area: Rect) -> Rect {
+    let width = frame.width.min(area.width).max(1);
+    let height = frame.height.min(area.height).max(1);
+    Rect {
+        x: frame.x.clamp(area.x, area.x + (area.width - width).max(0)),
+        y: frame
+            .y
+            .clamp(area.y, area.y + (area.height - height).max(0)),
+        width,
+        height,
+    }
+}
+
+/// `size` centered on `area`, rounded to whole points and kept inside it.
+fn centered(size: Rect, area: Rect) -> Rect {
+    let width = size.width.min(area.width);
+    let height = size.height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+/// `value` × `percent`/100, rounded to the nearest point.
+const fn percent(value: i32, percent: i64) -> i32 {
+    ((value as i64 * percent + 50) / 100) as i32
+}
+
 /// Width and height of the intersection of two rectangles; not positive when disjoint.
 fn overlap(a: Rect, b: Rect) -> (i64, i64) {
     let width = (i64::from(a.x) + i64::from(a.width)).min(i64::from(b.x) + i64::from(b.width))
@@ -49,6 +106,49 @@ fn overlap(a: Rect, b: Rect) -> (i64, i64) {
     let height = (i64::from(a.y) + i64::from(a.height)).min(i64::from(b.y) + i64::from(b.height))
         - i64::from(a.y.max(b.y));
     (width, height)
+}
+
+/// Whether `covers` together hide every pixel of `frame`. An empty frame is hidden.
+#[must_use]
+pub fn covered(frame: Rect, covers: &[Rect]) -> bool {
+    let right = |rect: Rect| i64::from(rect.x) + i64::from(rect.width);
+    let bottom = |rect: Rect| i64::from(rect.y) + i64::from(rect.height);
+    let reaching: Vec<Rect> = covers
+        .iter()
+        .copied()
+        .filter(|cover| {
+            let (width, height) = overlap(frame, *cover);
+            width > 0 && height > 0
+        })
+        .collect();
+    // The grid the covers' edges rule over the frame: hidden whole when every cell is.
+    let cuts = |start: i64, end: i64, edges: &dyn Fn(Rect) -> [i64; 2]| {
+        let mut at: Vec<i64> = reaching
+            .iter()
+            .flat_map(|cover| edges(*cover))
+            .map(|edge| edge.clamp(start, end))
+            .chain([start, end])
+            .collect();
+        at.sort_unstable();
+        at.dedup();
+        at
+    };
+    let columns = cuts(i64::from(frame.x), right(frame), &|cover| {
+        [i64::from(cover.x), right(cover)]
+    });
+    let rows = cuts(i64::from(frame.y), bottom(frame), &|cover| {
+        [i64::from(cover.y), bottom(cover)]
+    });
+    columns.windows(2).all(|column| {
+        rows.windows(2).all(|row| {
+            reaching.iter().any(|cover| {
+                i64::from(cover.x) <= column[0]
+                    && right(*cover) >= column[1]
+                    && i64::from(cover.y) <= row[0]
+                    && bottom(*cover) >= row[1]
+            })
+        })
+    })
 }
 
 /// Whether more of `frame` than the one-pixel parking strip shows on any display.
@@ -176,6 +276,39 @@ pub fn parked_frame_clear_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_is_covered_only_when_every_pixel_is_hidden() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let frame = rect(100, 100, 400, 300);
+        assert!(!covered(frame, &[]));
+        assert!(covered(frame, &[rect(0, 0, 1000, 1000)]));
+        assert!(covered(frame, &[frame]));
+        // Two halves meeting edge to edge hide it whole; leave a one-point gap and it shows.
+        assert!(covered(
+            frame,
+            &[rect(100, 100, 200, 300), rect(300, 100, 200, 300)]
+        ));
+        assert!(!covered(
+            frame,
+            &[rect(100, 100, 200, 300), rect(301, 100, 199, 300)]
+        ));
+        // Overlapping covers, and ones that only touch or miss it.
+        assert!(covered(
+            frame,
+            &[rect(50, 50, 300, 400), rect(250, 90, 300, 320)]
+        ));
+        assert!(!covered(
+            frame,
+            &[rect(500, 100, 300, 300), rect(0, 0, 450, 399)]
+        ));
+        assert!(covered(rect(0, 0, 0, 300), &[]));
+    }
 
     #[test]
     fn a_window_overflowing_the_display_edge_still_shows() {

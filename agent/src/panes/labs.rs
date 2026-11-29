@@ -54,7 +54,7 @@ const GROUPS: [(&str, &str, &[Lab]); 4] = [
             (
                 LabFeature::WindowOverlay,
                 "Window overlay",
-                "Hold ⌥⇧ for move, float, pin and swap controls on every window",
+                "Hold ⌥⇧ to move, float, pin or swap the window under the pointer",
             ),
         ],
     ),
@@ -81,6 +81,11 @@ const GROUPS: [(&str, &str, &[Lab]); 4] = [
                 LabFeature::FourFingerSwipe,
                 "Four-finger swipe",
                 "Swipe with 4 fingers to switch workspaces, leaving 3 to macOS",
+            ),
+            (
+                LabFeature::CommandTab,
+                "⌘Tab switcher",
+                "⌘Tab goes to windows on every workspace, most recent first",
             ),
         ],
     ),

@@ -29,6 +29,7 @@ fn checked(path: &str) -> bool {
     let drawn = path.starts_with("src/onboarding")
         || path.starts_with("src/hud")
         || path.starts_with("src/window_overlay")
+        || path.starts_with("src/switcher")
         || path == "src/panes/layout/preview.rs"
         || path == "src/playground.rs";
     !test && !drawn
@@ -289,6 +290,7 @@ fn view(p: Paint) -> El {
     for skipped in [
         "src/onboarding/desk.rs",
         "src/hud/pill.rs",
+        "src/switcher/cards.rs",
         "src/playground.rs",
         "src/panes/layout/preview.rs",
         "src/panes/shortcuts/tests.rs",

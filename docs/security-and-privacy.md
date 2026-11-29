@@ -9,10 +9,21 @@ the on-screen Core Graphics window list, display topology, keyboard input source
 and mouse-button state needed for tiling and gestures. Two listen-only event taps watch three- and
 four-finger trackpad swipes and Option key presses. The key tap reads only the virtual key code and
 modifier flags of presses with Option held, never characters, to notice a Spaceman shortcut macOS
-did not deliver; other presses are ignored and nothing is stored. The setup tour's Try it step uses
+did not deliver, and the moment Option goes down, to say so when Secure Input keeps a shortcut
+from running; other presses are ignored and nothing is stored. To name the app holding Secure
+Input, Spaceman reads `IsSecureEventInputEnabled()` and the process ID macOS lists for this
+session's console user in the IORegistry, then that process's executable path; it never enables
+Secure Input itself. The setup tour's Try it step uses
 the same kind of tap, only while that step is on screen, to hear the four shortcuts it teaches.
 While the setup window has the keyboard on that step, Spaceman's global hotkeys are held off, so
 those shortcuts move the step's miniature desktop and no real window.
+
+With `[labs] command_tab = true` the Option key tap also notes Command coming up, to end a `⌘Tab`
+switcher session. The switcher adds one active tap at `kCGHIDEventTap`, created off and turned on
+only while the switcher is on screen, never while you type: it reads virtual key codes and the
+Shift flag, never characters, and swallows only the switcher's own keys (`Tab`, `Esc`, backtick,
+arrows, `H`/`J`/`K`/`L`, `1`-`9`, `M`, `Q`). `Q` and `Shift+H` ask the selected window's
+app to quit or hide through `NSRunningApplication`, as `⌘Q` and `⌘H` in it would.
 
 The permission is broad because macOS grants Accessibility at application scope. Spaceman limits its
 own writes to eligible standard, non-minimized, non-fullscreen windows whose position is settable.
@@ -85,8 +96,12 @@ Local files live under `~/Library/Application Support/Spaceman/`:
   diagnostics on stderr instead;
 - `journal.jsonl` and `journal.jsonl.1`: the arrangement journal summarized by `spaceman doctor`.
   It records process IDs, window-server IDs, bundle identifiers, frames, workspace ownership, parked
-  state, and debounced model/screen disagreements, never window titles; mode `0600`, rotated past
+  state, debounced model/screen disagreements, and Secure Input holds of 1.5 seconds or longer or
+  that swallowed an Option press (the process ID and app name macOS reports holding it, and how
+  long), never window titles or keys typed; mode `0600`, rotated past
   4 MiB with one previous generation kept. App-bundle and terminal launches both write it;
+- `command-tab.json`: mode `0600`, present only while the `⌘Tab` switcher Lab has the Dock's
+  `⌘Tab` turned off: the agent's and its watchdog's process IDs, nothing else;
 - `control.sock`: local Unix control socket, mode `0600`;
 - `control.lock`: single-agent lock, mode `0600`.
 
@@ -103,5 +118,21 @@ Spaceman dynamically resolves the private `_AXUIElementGetWindow` function to as
 Accessibility element with a Core Graphics window ID. If that symbol disappears or changes, window
 discovery can fail. This private API prevents Mac App Store distribution and is a compatibility and
 review risk for any public release.
+
+With `[labs] command_tab = true`, Spaceman also dynamically resolves SkyLight's private
+`CGSSetSymbolicHotKeyEnabled` and `CGSIsSymbolicHotKeyEnabled` (from the loaded CoreGraphics
+image, else `/System/Library/PrivateFrameworks/SkyLight.framework`) to turn the Dock's `⌘Tab` and
+`⌘⇧Tab` (symbolic hotkeys `1` and `2`) off while its own switcher has them, and on again. If the
+symbols are missing the Lab stays inert. That switch is session-wide and survives the process that
+flips it, so Spaceman never turns it off without a watchdog: a second `spaceman-agent` process,
+started with `--symbolic-hotkey-watchdog`, that holds the read end of an anonymous pipe whose only
+write end is the agent's. It loads SkyLight, says it is ready, and blocks in `read`; only then does
+the agent turn `⌘Tab` off. However the agent ends (quit, crash, `kill -9`) the kernel closes its end
+of the pipe and the watchdog turns `⌘Tab` back on within a few milliseconds, then exits. The
+agent also turns it back on itself when tiling pauses, Settings records a shortcut, the setup tour
+practices, it quits, or it panics on the main thread, and at launch whenever `command-tab.json`
+says an earlier agent left it off. `spaceman ctl restore-command-tab` turns it on whatever turned it
+off, with or without a running agent. The watchdog reads nothing and writes nothing but that one
+record.
 
 See [SECURITY.md](../SECURITY.md) for vulnerability reporting.

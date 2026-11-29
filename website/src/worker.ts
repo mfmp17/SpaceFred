@@ -1,10 +1,14 @@
 // Serves Spaceman's static site (dist/) under /spaceman on anoma.ly. The route also matches
 // paths like /spacemanx, which aren't ours. /spaceman redirects to /spaceman/ so the page's
-// relative asset URLs resolve under it.
-import { parseTargetString, renderBounceHtml, resolveBounceRoute } from "./src/deepLinks.ts"
+// relative asset URLs resolve under it. `bun run build` bundles this file and its imports into
+// website/worker.ts, the one file Deploy uploads beside dist/. Every host but anoma.ly (dev.anoma.ly and any preview) answers
+// X-Robots-Tag: noindex, nofollow, and the pages' canonicals name anoma.ly, so a preview is never the
+// indexed copy.
+import { parseTargetString, renderBounceHtml, resolveBounceRoute } from "./deepLinks.ts"
 
 const BASE = "/spaceman"
 const RELEASE_SERVICE = "https://anoma.ly/release"
+const PRODUCTION_HOST = "anoma.ly"
 
 type Env = { ASSETS: { fetch(request: Request): Promise<Response> } }
 
@@ -17,49 +21,63 @@ function stripBase(pathname: string): string | undefined {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url)
-    if (url.pathname === BASE) {
-      url.pathname = `${BASE}/`
-      return Response.redirect(url.toString(), 301)
-    }
-    const path = stripBase(url.pathname)
-    if (path === undefined) return new Response("Not found", { status: 404 })
-    if (path.startsWith("/download/")) return download(request, path.slice("/download/".length))
-    const bounce = resolveBounceRoute(path, url.searchParams)
-    if (bounce) {
-      if (request.method !== "GET" && request.method !== "HEAD") {
-        return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } })
-      }
-      const isOk = bounce.kind === "ok"
-      const target = isOk ? bounce.target : parseTargetString("settings")!
-      const html = renderBounceHtml(target, { allowQueryOverride: false, invalidNote: !isOk })
-      const headers = new Headers({
-        "Content-Type": "text/html; charset=utf-8",
-        "Cache-Control": isOk ? "public, max-age=0, must-revalidate" : "no-store",
-      })
-      secure(headers)
-      return new Response(request.method === "HEAD" ? null : html, { status: isOk ? 200 : 400, headers })
-    }
-    const assetUrl = new URL(url)
-    assetUrl.pathname = path
-    const response = await env.ASSETS.fetch(new Request(assetUrl, request))
-    const headers = new Headers(response.headers)
-    // asset redirects (trailing slashes, /index.html) point at paths without the prefix
-    const location = headers.get("Location")
-    if (location?.startsWith("/")) headers.set("Location", BASE + location)
-    // Vite's hashed bundles never change
-    if (path.startsWith("/assets/")) headers.set("Cache-Control", "public, max-age=31536000, immutable")
-    // the page and its unhashed files are checked on every visit, so a deploy shows at once
-    else if (path === "/" || path.endsWith(".html") || /\.(txt|md|xml|webmanifest)$/.test(path)) headers.set("Cache-Control", "public, max-age=0, must-revalidate")
-    // the film's media, icons and the og:image keep their names across deploys: a day, then check
-    else headers.set("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800")
-    headers.set("Strict-Transport-Security", "max-age=31536000")
-    headers.set("X-Content-Type-Options", "nosniff")
-    headers.set("Referrer-Policy", "strict-origin-when-cross-origin")
-    if (path.endsWith(".md")) headers.set("Content-Type", "text/markdown; charset=utf-8")
-    if (/\.(mp4|webm|mp3)$/.test(path)) return ranged(request, response, headers)
-    return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+    return noindexPreview(request, await respond(request, env))
   },
+}
+
+// A preview host answers the same pages, so it must never be indexed. This is the header a crawler
+// may read before it reads the page.
+function noindexPreview(request: Request, response: Response): Response {
+  if (new URL(request.url).hostname === PRODUCTION_HOST) return response
+  const headers = new Headers(response.headers)
+  headers.set("X-Robots-Tag", "noindex, nofollow")
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+}
+
+async function respond(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url)
+  if (url.pathname === BASE) {
+    url.pathname = `${BASE}/`
+    return Response.redirect(url.toString(), 301)
+  }
+  const path = stripBase(url.pathname)
+  if (path === undefined) return new Response("Not found", { status: 404 })
+  if (path.startsWith("/download/")) return download(request, path.slice("/download/".length))
+  const bounce = resolveBounceRoute(path, url.searchParams)
+  if (bounce) {
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } })
+    }
+    const isOk = bounce.kind === "ok"
+    const target = isOk ? bounce.target : parseTargetString("settings")!
+    const html = renderBounceHtml(target, { allowQueryOverride: false, invalidNote: !isOk })
+    const headers = new Headers({
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": isOk ? "public, max-age=0, must-revalidate" : "no-store",
+    })
+    secure(headers)
+    return new Response(request.method === "HEAD" ? null : html, { status: isOk ? 200 : 400, headers })
+  }
+  const assetUrl = new URL(url)
+  assetUrl.pathname = path
+  const response = await env.ASSETS.fetch(new Request(assetUrl, request))
+  const headers = new Headers(response.headers)
+  // asset redirects (trailing slashes, /index.html) point at paths without the prefix
+  const location = headers.get("Location")
+  if (location?.startsWith("/")) headers.set("Location", BASE + location)
+  // Vite's hashed bundles never change
+  if (path.startsWith("/assets/")) headers.set("Cache-Control", "public, max-age=31536000, immutable")
+  // the pages (comparison pages have no extension) and unhashed files are checked on every visit, so a
+  // deploy shows at once
+  else if (path === "/" || path.endsWith(".html") || /\.(txt|md|xml|webmanifest)$/.test(path) || response.headers.get("Content-Type")?.startsWith("text/html")) headers.set("Cache-Control", "public, max-age=0, must-revalidate")
+  // the film's media, icons and the og:image keep their names across deploys: a day, then check
+  else headers.set("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800")
+  headers.set("Strict-Transport-Security", "max-age=31536000")
+  headers.set("X-Content-Type-Options", "nosniff")
+  headers.set("Referrer-Policy", "strict-origin-when-cross-origin")
+  if (path.endsWith(".md")) headers.set("Content-Type", "text/markdown; charset=utf-8")
+  if (/\.(mp4|webm|mp3)$/.test(path)) return ranged(request, response, headers)
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
 }
 
 // Static assets ignore Range, but Safari and AVFoundation need byte ranges to play video (as in

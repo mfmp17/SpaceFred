@@ -8,7 +8,7 @@ fn execute(
     action: WorkerAction,
     outputs: &macos::DisplayOutputs,
 ) -> Result<serde_json::Value, String> {
-    let Some(WorkerResult::Status { result, debug }) = rt.execute(
+    let Some(WorkerResult::Status { result, debug, .. }) = rt.execute(
         WorkerCommand::Action(action, outputs.clone()),
         &AtomicBool::new(false),
     ) else {

@@ -16,6 +16,7 @@ use crate::{
     app::{Action, WorkerAction},
     deep_link::{self, DeepLink},
     scratchpad::ScratchpadCommand,
+    window_mru::SwitchWindowTarget,
 };
 
 const MAX_REQUEST_BYTES: u64 = 4 * 1024;
@@ -23,7 +24,7 @@ const REQUEST_READ_TIMEOUT: Duration = Duration::from_millis(250);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(6);
 
-pub const COMMAND_USAGE: &str = "status|debug|settings|open TARGET|open-settings|open-accessibility|check-for-updates|toggle-launch-at-login|switch WORKSPACE|switch next|prev|back-and-forth|move-workspace [next|prev|DISPLAY]|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|move-app ID WORKSPACE|focus DIR|focus next|focus prev|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|scratchpad toggle|scratchpad mark|pause|resume|retile|wrong|restart|quit";
+pub const COMMAND_USAGE: &str = "status|debug|settings|open TARGET|open-settings|open-accessibility|check-for-updates|toggle-launch-at-login|switch WORKSPACE|switch next|prev|switch-target WORKSPACE [--slot ID|--window ID]|back-and-forth|move-workspace [next|prev|DISPLAY]|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|move-app ID WORKSPACE|focus DIR|focus next|focus prev|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|scratchpad toggle|scratchpad mark|pause|resume|retile|wrong|restore-command-tab|restart|quit";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Command {
@@ -39,6 +40,8 @@ pub(crate) enum Command {
     Resume,
     Restart,
     Quit,
+    /// Give native `⌘Tab` back, whatever the `⌘Tab` switcher Lab says.
+    RestoreCommandTab,
 }
 
 pub(crate) struct Request {
@@ -213,9 +216,14 @@ fn parse_line(line: &str) -> Result<Command, String> {
         ["resume"] => return Ok(Command::Resume),
         ["restart"] => return Ok(Command::Restart),
         ["quit"] => return Ok(Command::Quit),
+        ["restore-command-tab"] => return Ok(Command::RestoreCommandTab),
         ["switch", target] => match WorkspaceStep::parse(target) {
             Some(step) => WorkerAction::StepWorkspace(step),
             None => WorkerAction::SwitchWorkspace(WorkspaceId::parse(target)?),
+        },
+        ["switch-target", workspace, rest @ ..] => WorkerAction::SwitchTarget {
+            workspace: WorkspaceId::parse(workspace)?,
+            target: parse_switch_target(rest)?,
         },
         ["back-and-forth"] => WorkerAction::WorkspaceBackAndForth,
         ["move", target] => match WorkspaceStep::parse(target) {
@@ -269,10 +277,63 @@ fn parse_line(line: &str) -> Result<Command, String> {
     Ok(Command::Queue(action))
 }
 
+/// `switch-target`'s optional window: `--slot ID` for a tile, `--window ID` for any window.
+fn parse_switch_target(arguments: &[&str]) -> Result<Option<SwitchWindowTarget>, String> {
+    let number = |value: &str| {
+        value
+            .parse::<u64>()
+            .map_err(|_| format!("expected a number, got {value:?}"))
+    };
+    match arguments {
+        [] => Ok(None),
+        ["--slot", slot] => Ok(Some(SwitchWindowTarget::Slot(crate::SlotId(number(slot)?)))),
+        ["--window", window] => u32::try_from(number(window)?)
+            .map(|window| Some(SwitchWindowTarget::Window(window)))
+            .map_err(|_| format!("window number out of range: {window}")),
+        _ => Err("expected switch-target WORKSPACE [--slot ID | --window ID]".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Direction;
+
+    #[test]
+    fn parses_switch_target() {
+        let parsed = |line| match parse_line(line).unwrap() {
+            Command::Queue(action) => action,
+            command => panic!("{line:?} parsed as {command:?}"),
+        };
+        let three = WorkspaceId::THREE;
+        assert_eq!(
+            parsed("switch-target 3"),
+            WorkerAction::SwitchTarget {
+                workspace: three,
+                target: None,
+            }
+        );
+        assert_eq!(
+            parsed("switch-target 3 --slot 12"),
+            WorkerAction::SwitchTarget {
+                workspace: three,
+                target: Some(SwitchWindowTarget::Slot(crate::SlotId(12))),
+            }
+        );
+        assert_eq!(
+            parsed("switch-target D --window 4021"),
+            WorkerAction::SwitchTarget {
+                workspace: WorkspaceId::named('D').unwrap(),
+                target: Some(SwitchWindowTarget::Window(4021)),
+            }
+        );
+        assert!(parse_line("switch-target").is_err());
+        assert!(parse_line("switch-target 11").is_err());
+        assert!(parse_line("switch-target 3 --slot").is_err());
+        assert!(parse_line("switch-target 3 --slot x").is_err());
+        assert!(parse_line("switch-target 3 --window 99999999999").is_err());
+        assert!(parse_line("switch-target 3 --slot 1 --window 2").is_err());
+    }
 
     #[test]
     fn parses_control_commands() {

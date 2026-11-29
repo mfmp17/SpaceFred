@@ -2,13 +2,9 @@ use super::*;
 
 impl MainThreadAgent {
     pub(super) fn tick_automatic(&mut self) {
-        self.refresh_hotkey_layout();
+        self.tick_hotkey_health();
         if !self.automatic {
             // Hotkey failure may have paused inside this iteration.
-            return;
-        }
-        self.heal_missed_hotkey();
-        if !self.automatic {
             return;
         }
         // `NSWorkspace` flags activations; asking LaunchServices for the
@@ -84,9 +80,6 @@ impl MainThreadAgent {
                 |window| frames.as_ref()?.get(&window.window_id).copied(),
                 pointer,
             ) {
-                if self.worker.is_interruptible_busy() {
-                    self.cancelled.store(true, Ordering::Release);
-                }
                 self.queue_worker_input(QueuedInput::Gesture(gesture));
             }
             self.events.invalidate();
@@ -106,39 +99,7 @@ impl MainThreadAgent {
         }
         self.tick_hover(mouse_down || self.mouse_was_down);
         self.mouse_was_down = mouse_down;
-        let held = self.pending_inputs.front().and_then(|input| {
-            held_by_space_change(
-                input,
-                macos::last_active_space_change(),
-                macos::last_space_gesture(),
-                Instant::now(),
-            )
-        });
-        if held.is_some() {
-            // A command on the focused window waits out the Space slide's
-            // layout hold, or a desktop swipe's before macOS reports it, then
-            // runs after a retile binds the arriving desktop's windows (#770, #777).
-            self.retile_before_input = true;
-        } else if self.retile_before_input && !self.worker.is_busy() {
-            self.cancelled.store(false, Ordering::Release);
-            if self
-                .worker
-                .send_with_outputs(|outputs| WorkerCommand::Action(WorkerAction::Retile, outputs))
-            {
-                self.retile_before_input = false;
-                self.last_refresh = Instant::now();
-            }
-        } else if !self.worker.is_busy()
-            && let Some(input) = self.pending_inputs.front().cloned()
-        {
-            self.cancelled.store(false, Ordering::Release);
-            if self.worker.send_with_outputs(|outputs| match input {
-                QueuedInput::Action(action) => WorkerCommand::Action(action, outputs),
-                QueuedInput::Gesture(gesture) => WorkerCommand::Gesture(gesture, false, outputs),
-            }) {
-                self.pending_inputs.pop();
-            }
-        }
+        self.dispatch_pending_input();
         if !mouse_down
             && !self.worker.is_busy()
             && self.pending_inputs.is_empty()
@@ -176,43 +137,40 @@ impl MainThreadAgent {
         }
     }
 
-    fn refresh_hotkey_layout(&mut self) {
-        if self.last_hotkey_refresh.elapsed() < APPLICATION_REFRESH_INTERVAL {
-            return;
-        }
-        self.last_hotkey_refresh = Instant::now();
-        let layout_changed = match self.hotkeys.as_ref().map(Hotkeys::matches_current_layout) {
-            Some(Ok(matches)) => !matches,
-            Some(Err(error)) => {
-                let error = format!("Hotkeys unavailable: {error}");
-                self.last_error = Some(error.clone());
-                self.ui_dirty = true;
-                status_item::set_status(&error);
-                false
-            }
-            None => false,
-        };
-        if !layout_changed {
-            return;
-        }
-        match HotkeyPlan::current(&self.hotkey_workspaces, &self.shortcuts) {
-            // Resolve and validate while old registrations remain active. Carbon
-            // cannot register the replacement chords until those are released.
-            Ok(plan)
-                if !self
-                    .hotkeys
-                    .as_ref()
-                    .is_some_and(|hotkeys| plan.matches(hotkeys)) =>
+    /// Dispatches the front pending user input to the worker if it is idle and not held by a
+    /// Space slide. Called by both the 25 ms timer tick and the fast-path hotkey wake.
+    pub(super) fn dispatch_pending_input(&mut self) {
+        let held = self.pending_inputs.front().and_then(|input| {
+            held_by_space_change(
+                input,
+                macos::last_active_space_change(),
+                macos::last_space_gesture(),
+                Instant::now(),
+            )
+        });
+        if held.is_some() {
+            // A command on the focused window waits out the Space slide's
+            // layout hold, or a desktop swipe's before macOS reports it, then
+            // runs after a retile binds the arriving desktop's windows (#770, #777).
+            self.retile_before_input = true;
+        } else if self.retile_before_input && !self.worker.is_busy() {
+            self.cancelled.store(false, Ordering::Release);
+            if self
+                .worker
+                .send_with_outputs(|outputs| WorkerCommand::Action(WorkerAction::Retile, outputs))
             {
-                log_event!("hotkeys: keyboard layout changed");
-                self.reinstall_hotkeys(plan);
+                self.retile_before_input = false;
+                self.last_refresh = Instant::now();
             }
-            Ok(_) => {}
-            Err(error) => {
-                let error = format!("Hotkeys unavailable: {error}");
-                self.last_error = Some(error.clone());
-                self.ui_dirty = true;
-                status_item::set_status(&error);
+        } else if !self.worker.is_busy()
+            && let Some(input) = self.pending_inputs.front().cloned()
+        {
+            self.cancelled.store(false, Ordering::Release);
+            if self.worker.send_with_outputs(|outputs| match input {
+                QueuedInput::Action(action) => WorkerCommand::Action(action, outputs),
+                QueuedInput::Gesture(gesture) => WorkerCommand::Gesture(gesture, false, outputs),
+            }) {
+                self.pending_inputs.pop();
             }
         }
     }

@@ -1,13 +1,15 @@
-mod delivery;
+mod command_tab;
+mod table;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     ptr,
-    sync::mpsc::Sender,
+    sync::{Arc, mpsc::Sender},
 };
 
-pub(crate) use delivery::DeliveryWatch;
+pub(crate) use command_tab::CommandTabKeys;
+pub(crate) use table::HotkeyTable;
 
 use crate::{
     Direction, DisplayTarget, ResizeDirection, WorkspaceId,
@@ -23,7 +25,15 @@ pub(crate) const COMMAND_KEY: u32 = 1 << 8;
 pub(crate) const SHIFT_KEY: u32 = 1 << 9;
 pub(crate) const OPTION_KEY: u32 = 1 << 11;
 pub(crate) const CONTROL_KEY: u32 = 1 << 12;
+
+/// Whether Secure Event Input stops a hotkey with these Carbon modifiers: WindowServer skips
+/// every chord without ⌘ or ⌃ while any process holds it, and the key reaches the focused app.
+pub(crate) const fn pauses_under_secure_input(modifiers: u32) -> bool {
+    modifiers & (COMMAND_KEY | CONTROL_KEY) == 0
+}
 const SIGNATURE: u32 = u32::from_be_bytes(*b"SPMN");
+/// Carbon's `eventNotHandledErr`: the next handler on the target gets the event.
+const EVENT_NOT_HANDLED: i32 = -9874;
 
 #[repr(C)]
 struct EventTypeSpec {
@@ -50,7 +60,7 @@ unsafe extern "C" {
         handler_ref: *mut *mut c_void,
     ) -> i32;
     fn RemoveEventHandler(handler_ref: *mut c_void) -> i32;
-    fn GetApplicationEventTarget() -> *mut c_void;
+    fn GetEventDispatcherTarget() -> *mut c_void;
     fn RegisterEventHotKey(
         key_code: u32,
         modifiers: u32,
@@ -75,16 +85,25 @@ pub struct Hotkeys {
     registrations: Vec<*mut c_void>,
     handler: *mut c_void,
     context: Option<Box<HandlerContext>>,
-    layout_fingerprint: LayoutFingerprint,
-    /// A hotkey's ID is its index here.
-    bindings: Vec<Registration>,
-    /// Shortcuts the plan or Carbon skipped while the rest registered, for the log.
-    skipped: Vec<String>,
+    table: HotkeyTable,
 }
+
+/// Signals the main run loop to drain queued hotkey actions immediately instead of waiting for
+/// the periodic `NSTimer` tick.
+pub(crate) type HotkeyWake = Arc<dyn Fn() + Send + Sync>;
 
 /// Read by the Carbon handler.
 struct HandlerContext {
     sender: Sender<Action>,
+    wake: HotkeyWake,
+}
+
+impl HandlerContext {
+    fn dispatch(&self, hotkey_id: u32) {
+        if self.sender.send(Action::Hotkey(hotkey_id)).is_ok() {
+            (self.wake)();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -160,22 +179,9 @@ impl HotkeyPlan {
         })
     }
 
-    pub(crate) fn matches(&self, hotkeys: &Hotkeys) -> bool {
-        self.layout_fingerprint == hotkeys.layout_fingerprint
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_registration(
-        &self,
-        key_code: u32,
-        modifiers: u32,
-        action: &WorkerAction,
-    ) -> bool {
-        self.registrations.iter().any(|registration| {
-            registration.key_code == key_code
-                && registration.modifiers == modifiers
-                && registration.action == *action
-        })
+    /// The keyboard layout this plan was made for.
+    pub(crate) const fn fingerprint(&self) -> &LayoutFingerprint {
+        &self.layout_fingerprint
     }
 }
 
@@ -556,8 +562,12 @@ impl<'a> PlanBuilder<'a> {
 }
 
 impl Hotkeys {
-    pub fn install(sender: Sender<Action>, plan: HotkeyPlan) -> Result<Self, String> {
-        let context = Box::new(HandlerContext { sender });
+    pub fn install(
+        sender: Sender<Action>,
+        wake: HotkeyWake,
+        plan: HotkeyPlan,
+    ) -> Result<Self, String> {
+        let context = Box::new(HandlerContext { sender, wake });
         let context_pointer = (&raw const *context).cast_mut();
         let event_type = EventTypeSpec {
             event_class: EVENT_CLASS_KEYBOARD,
@@ -568,7 +578,7 @@ impl Hotkeys {
         // (or is leaked if removal fails), and `handler` is a valid out-pointer.
         let status = unsafe {
             InstallEventHandler(
-                GetApplicationEventTarget(),
+                GetEventDispatcherTarget(),
                 hotkey_handler,
                 1,
                 &raw const event_type,
@@ -589,66 +599,34 @@ impl Hotkeys {
             registrations: Vec::with_capacity(registrations.len()),
             handler,
             context: Some(context),
-            layout_fingerprint,
-            bindings: Vec::new(),
-            skipped: Vec::new(),
+            table: HotkeyTable::new(layout_fingerprint),
         };
         // Shortcuts the layout already skipped are the first reasons a plan can be thin.
         let mut failures = warnings;
         for registration in registrations {
             // A chord another app already owns (or macOS refuses) costs only that shortcut.
-            let id = u32::try_from(hotkeys.bindings.len())
+            let id = u32::try_from(hotkeys.table.len())
                 .map_err(|_| "too many hotkeys to register".to_owned())?;
             match hotkeys.register(registration.key_code, registration.modifiers, id) {
-                Ok(()) => hotkeys.bindings.push(registration),
+                Ok(()) => hotkeys.table.push(registration),
                 Err(error) => {
                     failures.push(format!("skipped {}: {error}", registration.description))
                 }
             }
         }
-        if hotkeys.bindings.is_empty() {
+        if hotkeys.table.is_empty() {
             return Err(match failures.first() {
                 Some(failure) => failure.clone(),
                 None => "no shortcut could be registered".into(),
             });
         }
-        hotkeys.skipped = failures;
+        hotkeys.table.set_skipped(failures);
         Ok(hotkeys)
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.bindings.len()
-    }
-
-    /// Why each skipped shortcut was skipped, such as a `[shortcuts]` binding this keyboard
-    /// layout cannot type or a chord another app already owns.
-    pub(crate) fn skipped(&self) -> &[String] {
-        &self.skipped
-    }
-
-    /// The action and description of the hotkey Carbon delivered as `id`.
-    pub(crate) fn binding(&self, id: u32) -> Option<(&WorkerAction, &str)> {
-        let registration = self.bindings.get(usize::try_from(id).ok()?)?;
-        Some((&registration.action, &registration.description))
-    }
-
-    /// The hotkey registered for this key and these Carbon modifiers.
-    pub(crate) fn id_for(&self, key_code: u32, modifiers: u32) -> Option<u32> {
-        let index = self.bindings.iter().position(|registration| {
-            registration.key_code == key_code && registration.modifiers == modifiers
-        })?;
-        u32::try_from(index).ok()
-    }
-
-    pub fn matches_current_layout(&self) -> Result<bool, String> {
-        LayoutSnapshot::current_fingerprint()
-            .map(|fingerprint| self.layout_fingerprint == fingerprint)
-            .map_err(|error| error.to_string())
     }
 
     fn register(&mut self, key_code: u32, modifiers: u32, id: u32) -> Result<(), String> {
         let mut registration = ptr::null_mut();
-        // SAFETY: Carbon's application event target is valid on the main thread and `registration`
+        // SAFETY: Carbon's event dispatcher target is valid on the main thread and `registration`
         // is a valid out-pointer.
         let status = unsafe {
             RegisterEventHotKey(
@@ -658,7 +636,7 @@ impl Hotkeys {
                     signature: SIGNATURE,
                     id,
                 },
-                GetApplicationEventTarget(),
+                GetEventDispatcherTarget(),
                 0,
                 &raw mut registration,
             )
@@ -668,6 +646,12 @@ impl Hotkeys {
         }
         self.registrations.push(registration);
         Ok(())
+    }
+}
+
+impl AsRef<HotkeyTable> for Hotkeys {
+    fn as_ref(&self) -> &HotkeyTable {
+        &self.table
     }
 }
 
@@ -712,9 +696,11 @@ unsafe extern "C" fn hotkey_handler(
             (&raw mut hotkey_id).cast(),
         )
     };
-    if status == 0 && hotkey_id.signature == SIGNATURE {
-        drop(context.sender.send(Action::Hotkey(hotkey_id.id)));
+    if status != 0 || hotkey_id.signature != SIGNATURE {
+        // Another registration's (the ⌘Tab switcher's): its own handler takes it.
+        return EVENT_NOT_HANDLED;
     }
+    context.dispatch(hotkey_id.id);
     0
 }
 
@@ -1391,5 +1377,32 @@ mod tests {
             plan.warnings
         );
         assert!(action(&plan, "switch workspace 2").is_some());
+    }
+
+    #[test]
+    fn handler_dispatch_queues_hotkey_and_signals_wake_immediately() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let context = HandlerContext {
+            sender,
+            wake: Arc::new(move || {
+                wakes_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        };
+
+        context.dispatch(7);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(matches!(receiver.try_recv(), Ok(Action::Hotkey(7))));
+
+        drop(receiver);
+        context.dispatch(8);
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "disconnected channel does not spuriously wake the run loop"
+        );
     }
 }

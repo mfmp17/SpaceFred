@@ -112,8 +112,9 @@ Motion (the real view at 120 Hz on a virtual clock, typed at), `agent/src/onboar
 `the_prompt_and_its_keys_stay_on_screen_from_one_lesson_to_the_next`,
 `workspace_ones_number_again_brings_the_window_behind_forward`.
 
-Unit, `src/app/app_loop/live_shortcuts.rs`:
-`a_recording_holds_for_its_limit_and_the_tour_for_as_long_as_it_practices`.
+Unit, `src/input_supervisor/hold.rs` and `src/input_supervisor/tests.rs`:
+`a_recording_holds_for_its_limit_and_the_tour_for_as_long_as_it_practices`,
+`a_recorder_left_listening_gives_the_shortcuts_back_after_a_minute`.
 
 Scenes (`--scene`): `onboarding-welcome`, `onboarding-permission` (`-waiting`, `-ready`,
 `-conflict`), `onboarding-arrange` (`-dual`, `-drag`, `-empty`), `onboarding-try-it`

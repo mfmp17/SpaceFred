@@ -68,10 +68,21 @@ fn the_snapshot_lists_each_visible_window_title_free_with_its_swaps() {
         .map(|entry| entry.workspace)
         .collect();
     assert_eq!(listed, WorkspaceId::numbered().collect::<Vec<_>>());
-    let one = main.workspaces[0];
-    assert!(one.occupied && one.on_this_display);
-    let six = main.workspaces[5];
-    assert!(!six.occupied && !six.on_this_display);
+    let one = &main.workspaces[0];
+    assert!(one.occupied() && one.on_this_display);
+    // Workspace 1 is the one the main display (display 1) shows.
+    assert_eq!((one.display, one.visible), (1, true));
+    assert!(!main.workspaces[1].visible);
+    assert_eq!(one.windows, 2);
+    // Two windows of one app name it once.
+    assert_eq!(one.apps, vec!["com.example.Test".to_owned()]);
+    let six = &main.workspaces[5];
+    assert!(!six.occupied() && !six.on_this_display);
+    // The secondary display is display 2, and shows workspace 6.
+    assert_eq!((six.display, six.visible), (2, true));
+    assert!(six.apps.is_empty());
+    // The card of the window with keyboard focus says so, and only that one.
+    assert!(left.focused && !right.focused);
     // Nothing a window shows but its app: the debug form carries no title field at all.
     assert!(!format!("{overlay:?}").contains("title"));
 }
@@ -146,6 +157,10 @@ fn sending_an_unfocused_window_moves_it_without_moving_focus_or_the_pointer() {
             .all(|card| card.window != window(20)),
         "a window sent to a hidden workspace leaves the overlay"
     );
+    // The chips say where it went: one window left here, one now there.
+    let chips = &overlay.displays[0].workspaces;
+    assert_eq!((chips[0].windows, chips[1].windows), (1, 1));
+    assert_eq!(chips[1].apps, vec!["com.example.Test".to_owned()]);
     assert!(
         !runtime
             .backend
@@ -197,4 +212,245 @@ fn fullscreen_layout_from_a_card_puts_that_window_in_front_and_shows_only_it() {
         "the stack shows its front window's card"
     );
     assert!(main.windows[0].swaps.is_empty());
+}
+
+#[test]
+fn hidden_minimized_and_dismissed_windows_have_no_cards_even_with_live_ax_frames() {
+    for floating in [false, true] {
+        let mut runtime = two_tiles();
+        if floating {
+            run(&mut runtime, WindowOverlayCommand::ToggleFloat(window(20)));
+        }
+        // A dismissed accessory panel can retain both its AXWindow and its old CG bounds.
+        // Cmd+H and minimize likewise remove it only from CG's on-screen list.
+        runtime.backend.ordered_out.insert(20);
+        assert!(runtime.backend.window_server_frame(&window(20)).is_some());
+        assert!(runtime.backend.frame(&window(20)).is_ok());
+        let overlay = run(&mut runtime, WindowOverlayCommand::Snapshot);
+        assert_eq!(overlay.displays[0].windows.len(), 1, "floating={floating}");
+        assert_eq!(overlay.displays[0].windows[0].window, window(10));
+    }
+}
+
+#[test]
+fn missing_window_server_evidence_never_falls_back_to_a_layout_frame() {
+    for floating in [false, true] {
+        for unavailable in [false, true] {
+            let mut runtime = two_tiles();
+            if floating {
+                run(&mut runtime, WindowOverlayCommand::ToggleFloat(window(20)));
+            }
+            runtime.backend.frames.remove(&window(20));
+            runtime.backend.server_frames.remove(&window(20));
+            runtime.backend.server_snapshot_unavailable = unavailable;
+            let overlay = run(&mut runtime, WindowOverlayCommand::Snapshot);
+            assert!(overlay.displays.iter().all(|display| {
+                display
+                    .windows
+                    .iter()
+                    .all(|card| card.window != window(20) && !unavailable)
+            }));
+        }
+    }
+}
+
+#[test]
+fn off_display_empty_and_parking_strip_frames_have_no_cards() {
+    let screen = outputs().main().frame;
+    let invalid = [
+        crate::Rect {
+            x: -10000,
+            ..frame(0)
+        },
+        crate::Rect {
+            width: 0,
+            ..frame(50)
+        },
+        crate::Rect {
+            height: 0,
+            ..frame(50)
+        },
+        crate::Rect {
+            width: -10,
+            ..frame(50)
+        },
+        crate::Rect {
+            x: screen.x + screen.width - 1,
+            ..frame(0)
+        },
+        outputs().displays()[1].frame,
+    ];
+    for floating in [false, true] {
+        for frame in invalid {
+            let mut runtime = two_tiles();
+            if floating {
+                run(&mut runtime, WindowOverlayCommand::ToggleFloat(window(20)));
+            }
+            runtime.backend.server_frames.insert(window(20), frame);
+            let overlay = run(&mut runtime, WindowOverlayCommand::Snapshot);
+            assert!(
+                overlay.displays[0]
+                    .windows
+                    .iter()
+                    .all(|card| card.window != window(20)),
+                "floating={floating}, frame={frame:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_visible_float_with_its_center_off_display_still_has_a_card() {
+    let mut runtime = two_tiles();
+    run(&mut runtime, WindowOverlayCommand::ToggleFloat(window(20)));
+    let frame = crate::Rect {
+        x: -300,
+        y: 100,
+        width: 400,
+        height: 300,
+    };
+    runtime.backend.server_frames.insert(window(20), frame);
+    // AX observations may omit a window temporarily; fresh CG visibility is sufficient.
+    runtime.backend.observation = None;
+    let overlay = run(&mut runtime, WindowOverlayCommand::Snapshot);
+    assert_eq!(card(&overlay, 20).frame, frame);
+}
+
+#[test]
+fn fullscreen_layout_skips_an_ordered_out_front_tile_for_the_visible_one() {
+    let mut runtime = two_tiles();
+    run(
+        &mut runtime,
+        WindowOverlayCommand::ToggleFullscreen(window(20)),
+    );
+    runtime.backend.ordered_out.insert(20);
+
+    let overlay = run(&mut runtime, WindowOverlayCommand::Snapshot);
+    let shown: Vec<_> = overlay.displays[0]
+        .windows
+        .iter()
+        .map(|card| card.window.clone())
+        .collect();
+    assert_eq!(shown, vec![window(10)]);
+}
+
+#[test]
+fn a_pinned_float_straddling_two_displays_gets_one_card_where_its_center_sits() {
+    let mut runtime = two_tiles();
+    run(&mut runtime, WindowOverlayCommand::TogglePin(window(20)));
+    // Center is at x=1050 (secondary display: 1000..2000), while 150px overlaps main (0..1000).
+    let straddling = crate::Rect {
+        x: 850,
+        y: 100,
+        width: 400,
+        height: 300,
+    };
+    runtime.backend.server_frames.insert(window(20), straddling);
+
+    let overlay = run(&mut runtime, WindowOverlayCommand::Snapshot);
+    let cards: Vec<_> = overlay
+        .displays
+        .iter()
+        .filter(|display| display.windows.iter().any(|card| card.window == window(20)))
+        .map(|display| display.id.as_str())
+        .collect();
+    assert_eq!(cards, vec!["secondary-id"]);
+}
+
+fn rect(x: i32, y: i32, width: i32, height: i32) -> crate::Rect {
+    crate::Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// The main display's cards, back to front, by window ID.
+fn stacked(overlay: &UiWindowOverlay) -> Vec<u32> {
+    overlay.displays[0]
+        .windows
+        .iter()
+        .map(|card| card.window.window_id)
+        .collect()
+}
+
+/// `window(10)` tiled across the main display, `window(20)` floating where `float` puts it.
+fn tile_and_float(float: crate::Rect, stacking: Option<Vec<u32>>) -> UiWindowOverlay {
+    let mut runtime = two_tiles();
+    run(&mut runtime, WindowOverlayCommand::ToggleFloat(window(20)));
+    let screen = outputs().main().frame;
+    runtime.backend.server_frames.insert(window(10), screen);
+    runtime.backend.server_frames.insert(window(20), float);
+    runtime.backend.stacking = stacking;
+    run(&mut runtime, WindowOverlayCommand::Snapshot)
+}
+
+#[test]
+fn a_float_wholly_behind_a_tile_has_no_card() {
+    // System Settings floating behind a tile that fills the display: nothing of it shows, so
+    // it can't take the pointer, cut a hole in the tile's dim or push the tile's card aside.
+    let overlay = tile_and_float(rect(600, 100, 300, 300), Some(vec![10, 20]));
+    assert_eq!(stacked(&overlay), vec![10]);
+    // In front of the tile, the same float is listed after it.
+    let overlay = tile_and_float(rect(600, 100, 300, 300), Some(vec![20, 10]));
+    assert_eq!(stacked(&overlay), vec![10, 20]);
+}
+
+#[test]
+fn a_float_peeking_out_from_behind_a_tile_is_listed_behind_it() {
+    let mut runtime = two_tiles();
+    run(&mut runtime, WindowOverlayCommand::ToggleFloat(window(20)));
+    runtime
+        .backend
+        .server_frames
+        .insert(window(10), rect(0, 20, 700, 780));
+    runtime
+        .backend
+        .server_frames
+        .insert(window(20), rect(500, 100, 400, 300));
+    runtime.backend.stacking = Some(vec![10, 20]);
+    let overlay = run(&mut runtime, WindowOverlayCommand::Snapshot);
+    assert_eq!(stacked(&overlay), vec![20, 10]);
+}
+
+#[test]
+fn overlapping_floats_follow_the_window_servers_stacking_not_their_ids() {
+    let mut runtime = two_tiles();
+    run(&mut runtime, WindowOverlayCommand::ToggleFloat(window(10)));
+    run(&mut runtime, WindowOverlayCommand::ToggleFloat(window(20)));
+    let (first, second) = (rect(100, 100, 400, 300), rect(300, 200, 400, 300));
+    runtime.backend.server_frames.insert(window(10), first);
+    runtime.backend.server_frames.insert(window(20), second);
+    for (stacking, expected) in [(vec![10, 20], vec![20, 10]), (vec![20, 10], vec![10, 20])] {
+        runtime.backend.stacking = Some(stacking);
+        let overlay = run(&mut runtime, WindowOverlayCommand::Snapshot);
+        assert_eq!(stacked(&overlay), expected);
+    }
+    // A float in front that hides the other whole leaves it no card.
+    runtime
+        .backend
+        .server_frames
+        .insert(window(20), rect(150, 150, 100, 100));
+    runtime.backend.stacking = Some(vec![10, 20]);
+    let overlay = run(&mut runtime, WindowOverlayCommand::Snapshot);
+    assert_eq!(stacked(&overlay), vec![10]);
+}
+
+#[test]
+fn without_stacking_evidence_every_window_keeps_its_card_tiles_then_floats() {
+    // No order from the window server, or one that names neither window: nothing proves the
+    // float is behind the tile, so neither is dropped, and the order is the same every time.
+    for stacking in [None, Some(vec![]), Some(vec![999])] {
+        for _ in 0..2 {
+            let overlay = tile_and_float(rect(600, 100, 300, 300), stacking.clone());
+            assert_eq!(stacked(&overlay), vec![10, 20], "{stacking:?}");
+        }
+    }
+    // A window the order leaves out sits at the back but hides nothing; one it lists still
+    // hides what is behind it.
+    let overlay = tile_and_float(rect(600, 100, 300, 300), Some(vec![20]));
+    assert_eq!(stacked(&overlay), vec![10, 20]);
+    let overlay = tile_and_float(rect(600, 100, 300, 300), Some(vec![10]));
+    assert_eq!(stacked(&overlay), vec![10]);
 }

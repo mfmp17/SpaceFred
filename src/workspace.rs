@@ -91,6 +91,13 @@ impl DisplaySelector {
     }
 }
 
+/// The tile and float a workspace remembers as focused ([`Workspaces::focus_intent`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FocusIntent {
+    tile: Option<crate::SlotId>,
+    float: Option<PhysicalWindowId>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Workspaces {
     engines: [Engine; WorkspaceId::COUNT],
@@ -503,6 +510,20 @@ impl Workspaces {
         } else if self.floating_workspace_of(window) == Some(workspace) {
             self.last_focused_float[workspace.index()] = Some(window.clone());
         }
+    }
+
+    /// The tile and float `workspace` remembers as focused, for
+    /// [`Self::restore_focus_intent`] to put back when a switch that changed them fails.
+    pub(crate) fn focus_intent(&self, workspace: WorkspaceId) -> FocusIntent {
+        FocusIntent {
+            tile: self.last_focused[workspace.index()],
+            float: self.last_focused_float[workspace.index()].clone(),
+        }
+    }
+
+    pub(crate) fn restore_focus_intent(&mut self, workspace: WorkspaceId, intent: FocusIntent) {
+        self.last_focused[workspace.index()] = intent.tile;
+        self.last_focused_float[workspace.index()] = intent.float;
     }
 
     /// Remember `window`, focused while `workspace` shows where it sits. A pin
