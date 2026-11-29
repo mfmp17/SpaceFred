@@ -151,6 +151,11 @@ fn id_for(input: &Supervisor, key_code: u32, modifiers: u32) -> u32 {
     input.table().unwrap().id_for(key_code, modifiers).unwrap()
 }
 
+/// Switch to space 1 under the default shortcuts: Control+1, so Option+number stays free.
+fn switch_space_1(input: &Supervisor) -> u32 {
+    id_for(input, KEY_1, CONTROL_KEY)
+}
+
 fn option_chord(key_code: u32, modifiers: u32) -> KeyEvent {
     KeyEvent::OptionChord {
         key_code,
@@ -173,11 +178,11 @@ fn a_delivered_hotkey_runs_at_once_in_either_order_with_the_tap() {
     assert!(input.port().logged("hotkeys: registered"));
     input.listen();
     assert!(input.port().listening);
-    let id = id_for(&input, KEY_1, OPTION_KEY);
+    let id = switch_space_1(&input);
 
     // The tap reports the press, then Carbon delivers it: the action runs from the delivery
     // itself, which the agent drains on the run loop's fast-path wake rather than a later tick.
-    assert_eq!(input.key(start, option_chord(KEY_1, OPTION_KEY)), None);
+    assert_eq!(input.key(start, option_chord(KEY_1, CONTROL_KEY)), None);
     let pressed = input.hotkey(at(start, 3), id, true);
     assert_eq!(pressed.run, Some(workspace(1)));
     assert!(input.port().logged("hotkey: switch workspace 1"));
@@ -188,7 +193,7 @@ fn a_delivered_hotkey_runs_at_once_in_either_order_with_the_tap() {
         input.hotkey(at(start, 3_000), id, true).run,
         Some(workspace(1))
     );
-    input.key(at(start, 3_004), option_chord(KEY_1, OPTION_KEY));
+    input.key(at(start, 3_004), option_chord(KEY_1, CONTROL_KEY));
     assert_eq!(input.heal(at(start, 5_000)), None);
     assert_eq!(input.port().registrations, 1);
 }
@@ -197,7 +202,7 @@ fn a_delivered_hotkey_runs_at_once_in_either_order_with_the_tap() {
 fn a_hotkey_while_paused_or_for_a_replaced_table_runs_nothing() {
     let start = Instant::now();
     let mut input = started(Shortcuts::default());
-    let id = id_for(&input, KEY_1, OPTION_KEY);
+    let id = switch_space_1(&input);
     assert_eq!(input.hotkey(start, id, false), Pressed::default());
     assert!(
         input
@@ -219,7 +224,7 @@ fn an_undelivered_press_registers_again_once_per_cooldown_and_still_runs() {
     let start = Instant::now();
     let mut input = started(Shortcuts::default());
 
-    input.key(start, option_chord(KEY_1, OPTION_KEY));
+    input.key(start, option_chord(KEY_1, CONTROL_KEY));
     assert_eq!(
         input.heal(at(start, 749)),
         None,
@@ -236,7 +241,7 @@ fn an_undelivered_press_registers_again_once_per_cooldown_and_still_runs() {
     assert!(input.port().logged("registering shortcuts again"));
 
     // Another miss inside the cooldown runs the press but leaves the registration alone.
-    input.key(at(start, 1_000), option_chord(KEY_1, OPTION_KEY));
+    input.key(at(start, 1_000), option_chord(KEY_1, CONTROL_KEY));
     assert_eq!(
         input.heal(at(start, 1_750)),
         Some(Healed {
@@ -247,7 +252,7 @@ fn an_undelivered_press_registers_again_once_per_cooldown_and_still_runs() {
     assert_eq!(input.port().registrations, 2);
 
     // Past it, the next miss registers again; this time Carbon refuses, so tiling must stop.
-    input.key(at(start, 5_000), option_chord(KEY_1, OPTION_KEY));
+    input.key(at(start, 5_000), option_chord(KEY_1, CONTROL_KEY));
     input.port_mut().fail_registrations = 1;
     let healed = input.heal(at(start, 5_750)).unwrap();
     assert_eq!(
@@ -363,7 +368,7 @@ fn shortcuts_that_all_hold_control_or_command_ignore_secure_input() {
 fn a_recording_holds_the_hotkeys_and_resumes_with_the_table_saved_meanwhile() {
     let start = Instant::now();
     let mut input = started(Shortcuts::default());
-    let id = id_for(&input, KEY_1, OPTION_KEY);
+    let id = switch_space_1(&input);
 
     assert_eq!(input.hold(start, true, false), Upkeep::Kept);
     assert_eq!(input.state(), InputState::Held(HoldReason::Recording));
@@ -533,7 +538,7 @@ fn a_live_table_change_reloads_or_keeps_the_previous_table() {
 fn a_tap_timeout_forgets_pending_presses_and_journals_once_a_minute() {
     let start = Instant::now();
     let mut input = started(Shortcuts::default());
-    input.key(start, option_chord(KEY_1, OPTION_KEY));
+    input.key(start, option_chord(KEY_1, CONTROL_KEY));
     input.key(at(start, 100), KeyEvent::TapDisabled(TapDisabled::Timeout));
     assert_eq!(
         input.heal(at(start, 1_000)),
