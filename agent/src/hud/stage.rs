@@ -5,7 +5,7 @@
 use rune::{Cursor, El, Play, Playground, col, el};
 use spaceman::{
     Rect, WorkspaceId,
-    app::{UiHudDisplay, UiHudTile, UiHudWorkspace},
+    app::{UiHudDisplay, UiHudTile, UiHudToast, UiHudWorkspace},
     config::{HudPosition, HudStyle},
 };
 
@@ -47,6 +47,9 @@ pub struct HudPreview {
     icons: Icons,
     workspaces: Vec<DemoWorkspace>,
     visible: u8,
+    /// A status toast showing in place of the capsules, on its own flow (boxed: only the toast
+    /// scenes have one).
+    toast: Option<Box<HudFlow>>,
 }
 
 impl HudPreview {
@@ -62,12 +65,24 @@ impl HudPreview {
             icons,
             workspaces,
             visible,
+            toast: None,
         };
         let row = preview.row(None);
         preview.flow.trigger(row, 0);
         // Nothing to travel from: land at rest.
         preview.flow.mark_drawn();
         preview.flow.tick(FRESH_MS);
+        preview
+    }
+
+    /// The demo desktop on its first workspace with `toast` up, at rest.
+    fn toasting(toast: UiHudToast) -> Self {
+        let mut preview = Self::showing(1, demo());
+        let mut flow = HudFlow::new(true);
+        flow.trigger_toast(toast, 0);
+        flow.mark_drawn();
+        flow.tick(FRESH_MS);
+        preview.toast = Some(Box::new(flow));
         preview
     }
 
@@ -195,6 +210,23 @@ pub fn stage(preview: &HudPreview, p: Paint, reduce_motion: bool) -> El {
                 pill::slot(view, HudPosition::Bottom, style, &preview.icons, STAGE_W, p)
             }))
         };
+    let toast = preview.toast.as_ref().and_then(|flow| {
+        flow.mark_drawn();
+        let view = flow.toast_view(reduce_motion)?;
+        Some(
+            el().key("toast")
+                .w_full()
+                .child(pill::toast_slot(&view, HudPosition::Bottom, p)),
+        )
+    });
+    let capsules = if toast.is_some() {
+        vec![]
+    } else {
+        vec![
+            capsule("icons", HudStyle::Icons),
+            capsule("layouts", HudStyle::Layouts),
+        ]
+    };
     let mock = col()
         .key("desktop-mock")
         .w(STAGE_W)
@@ -207,8 +239,8 @@ pub fn stage(preview: &HudPreview, p: Paint, reduce_motion: bool) -> El {
         .center_y()
         .child(windows)
         .child(el().key("screen-spacer").grow(1.0))
-        .child(capsule("icons", HudStyle::Icons))
-        .child(capsule("layouts", HudStyle::Layouts));
+        .children(toast)
+        .children(capsules);
 
     col()
         .key("hud-stage")
@@ -484,4 +516,18 @@ pub(crate) const SCENES: &[Scene] = &[
     ("hud-empty", |ui| hud_scene(ui, 4, demo())),
     ("hud-fullscreen", |ui| hud_scene(ui, 3, demo())),
     ("hud-many", |ui| hud_scene(ui, 7, many())),
+    ("hud-toast-paused", |ui| {
+        toast_scene(ui, UiHudToast::paused("Tiling paused — built-in display"));
+    }),
+    ("hud-toast-secure-input", |ui| {
+        toast_scene(
+            ui,
+            UiHudToast::paused("⌥ shortcuts paused — Secure Input active (1Password)"),
+        );
+    }),
 ];
+
+fn toast_scene(ui: &mut Ui, toast: UiHudToast) {
+    reset_fixture(ui, Pane::Rules);
+    ui.hud_preview = Some(HudPreview::toasting(toast));
+}

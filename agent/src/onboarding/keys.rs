@@ -7,7 +7,7 @@
 //! miniature and no real window; with another window in front the real shortcut runs as usual
 //! and the miniature follows along.
 
-use spaceman::macos::KeyMonitor;
+use spaceman::macos::{KeyEvent, KeyMonitor};
 
 use super::demo::{self, Move, Presses};
 use crate::Ui;
@@ -26,7 +26,14 @@ impl Listener {
 
 /// Starts hearing `presses` for `window`, or `None` without Accessibility.
 pub fn listen(window: rune::AppHandle<Ui>, presses: Presses) -> Option<Listener> {
-    KeyMonitor::install(move |key_code, modifiers| {
+    KeyMonitor::install(move |event| {
+        let KeyEvent::OptionChord {
+            key_code,
+            modifiers,
+        } = event
+        else {
+            return;
+        };
         let Some(mv) = demo::heard(&presses, key_code, modifiers) else {
             return;
         };

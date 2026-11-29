@@ -18,6 +18,9 @@ pub struct Shortcuts {
     /// built-in Move shortcuts add Shift to it. Switch to space 1–10 stays on Control while
     /// this is Option, so Option+number can still type a character.
     pub modifier: Modifiers,
+    /// Keep the current application visible when Option-clicking another app's window
+    /// (`option_click_keep_visible`, true by default).
+    pub option_click_keep_visible: bool,
     /// User bindings in chord order. Each claims its chord before any built-in shortcut.
     pub bindings: Vec<Binding>,
     /// Register the Scratchpad Lab's shortcuts. Set from `[labs] scratchpad`, not this table.
@@ -32,6 +35,7 @@ impl Default for Shortcuts {
         Self {
             defaults: true,
             modifier: Modifiers::OPTION,
+            option_click_keep_visible: true,
             bindings: Vec::new(),
             scratchpad: false,
             workspace_steps: false,
@@ -40,8 +44,21 @@ impl Default for Shortcuts {
 }
 
 impl Shortcuts {
+    /// How many `[shortcuts]` bindings stop working while Secure Event Input is held.
+    #[must_use]
+    pub fn bindings_paused_by_secure_input(&self) -> usize {
+        self.bindings
+            .iter()
+            .filter(|binding| {
+                binding.command.is_some() && !binding.chord.modifiers.works_during_secure_input()
+            })
+            .count()
+    }
+
     /// Whether `other` registers different hotkeys: the same chords and commands spelled
-    /// another way (`alt+h` or `option+H`) or in another order are no change.
+    /// another way (`alt+h` or `option+H`), in another order, or changing
+    /// `option_click_keep_visible` (which applies live without re-registering Carbon
+    /// hotkeys) are no change.
     #[must_use]
     pub fn differs_from(&self, other: &Self) -> bool {
         fn meaning(shortcuts: &Shortcuts) -> Vec<(Chord, Option<String>)> {
@@ -120,6 +137,13 @@ impl Modifiers {
             shift: true,
             ..self
         }
+    }
+
+    /// Whether a shortcut holding these keeps working while Secure Event Input is held (a
+    /// password field has focus): macOS skips every chord without ⌘ or ⌃ then.
+    #[must_use]
+    pub const fn works_during_secure_input(self) -> bool {
+        self.command || self.control
     }
 
     /// Whether a chord holding these can be a global shortcut: one of ⌥, ⌘ or ⌃.
@@ -367,6 +391,8 @@ pub(crate) struct RawShortcuts {
     defaults: bool,
     #[serde(default)]
     modifier: Option<String>,
+    #[serde(default = "default_true")]
+    option_click_keep_visible: bool,
     #[serde(default)]
     bindings: BTreeMap<String, String>,
 }
@@ -380,6 +406,7 @@ impl Default for RawShortcuts {
         Self {
             defaults: true,
             modifier: None,
+            option_click_keep_visible: true,
             bindings: BTreeMap::new(),
         }
     }
@@ -419,6 +446,7 @@ impl RawShortcuts {
         Ok(Shortcuts {
             defaults: self.defaults,
             modifier,
+            option_click_keep_visible: self.option_click_keep_visible,
             bindings,
             scratchpad: false,
             workspace_steps: false,
@@ -1079,6 +1107,24 @@ mod tests {
             ..base.clone()
         };
         assert!(base.differs_from(&scratchpad));
+        let keep_visible_off = Shortcuts {
+            option_click_keep_visible: false,
+            ..base.clone()
+        };
+        assert!(!base.differs_from(&keep_visible_off));
+    }
+
+    #[test]
+    fn option_click_keep_visible_defaults_true_and_parses_explicit_bool() {
+        let parse = |source: &str| {
+            let raw: RawShortcuts = toml::from_str(source).unwrap();
+            raw.parse().unwrap()
+        };
+        assert!(Shortcuts::default().option_click_keep_visible);
+        assert!(parse("").option_click_keep_visible);
+        assert!(parse("option_click_keep_visible = true").option_click_keep_visible);
+        assert!(!parse("option_click_keep_visible = false").option_click_keep_visible);
+        assert!(toml::from_str::<RawShortcuts>(r#"option_click_keep_visible = "no""#).is_err());
     }
 
     #[test]

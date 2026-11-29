@@ -52,6 +52,7 @@ impl MainThreadAgent {
                     self.queue_action(Action::ToggleAutomatic, "resume queued")
                 }
                 ControlCommand::Quit => self.queue_action(Action::Quit, "quit queued"),
+                ControlCommand::RestoreCommandTab => self.restore_command_tab(),
             };
             request.respond(response);
         }

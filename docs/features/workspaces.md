@@ -79,6 +79,27 @@ Back-and-forth                                             // ws.back-and-forth
 ├── Target on screen but empty -> only shows its HUD; focus history is left alone
 └── Target hidden -> its own display switches to it and focuses its remembered tile
 
+Switch to an exact window (Desk Switcher foundation)        // ws.switch-target
+├── ctl switch-target <ws> --window <id> | --slot <id> -> one worker turn: reveal the workspace,
+│   park the outgoing one, focus exactly that tile or float; the workspace's remembered window is
+│   never focused on the way, and the focus left behind is guarded so no focus follow pulls back
+├── Target already on screen (this or another display) -> focus moves there, nothing is parked
+├── Switch fails (a window can't be parked or revealed) -> rolled back like any switch, and the
+│   workspace's remembered tile and float are put back
+├── No such window on the workspace -> "Workspace <ws> has no slot|window <id>", nothing moves
+└── ctl switch-target <ws> -> a plain switch (KeepFocus: no repeat-press tile cycling)
+Window history (title-free, worker side)                   // ws.window-mru
+├── Every managed window, across workspaces, most recently focused first: tiles by
+│   (workspace, slot), floats (summoned Scratchpad windows included) by window
+├── Reordered only by accepted focus: a report a focus request or departure guard holds back
+│   (Accessibility lagging after a switch) changes nothing
+├── A native tab that takes over a slot keeps the slot's place; a window that moves workspace or
+│   floats keeps its place under its new identity; closed, retired and hidden Scratchpad windows
+│   leave
+└── After every worker command the main thread gets a UiSwitcherSnapshot (history, active window,
+    each display's workspace cards with HUD tile rects, MRU ranks and float chips): bundle IDs,
+    slot keys and window numbers only, never titles; drawn by agent/src/switcher/
+
 Move workspace to another display                          // ws.move-workspace
 ├── Option+Shift+Tab / ctl move-workspace [next|prev|<display>]
 ├── Orders displays left-to-right; wraps around for next/prev; persists assignment to config.toml
@@ -191,16 +212,61 @@ Focus follows mouse ([labs] focus_follows_mouse, off)      // ws.focus-follows-m
     not) and back to that exact point hovers again (#522; src/app/tests/focus_follows_mouse.rs)
 
 Window overlay ([labs] window_overlay, off)                 // ws.window-overlay
-├── Main thread (src/app/app_loop/window_overlay.rs, src/window_overlay.rs): the base modifier and
-│   Shift (Option+Shift) held alone for 180 ms, no button down, tiling on -> the worker reads every
-│   visible window (no AX on the main thread) and a card shows over each, on every display
+├── Main thread (src/input_supervisor.rs, src/app/app_loop/window_overlay.rs,
+│   src/window/overlay.rs): the base modifier and Shift (Option+Shift) held alone for 150 ms
+│   (320 ms within 2 s of a key or hotkey), no button down, tiling on -> the worker reads every
+│   visible window 60 ms into the hold (no AX on the main thread) and one window is dimmed and
+│   gets a card when the hold completes
 ├── Any key or hotkey while held (Option+Shift+1, +H...) -> hidden, and not shown again until the
 │   keys are let go; Command, Control or a mouse button at the start -> nothing; letting go -> hidden
-├── Card (agent/src/window_overlay/): app icon and name (never a title); Float/Tile, Pin, FS (tiles);
-│   arrows to swap with a neighbouring tile; a chip per workspace that sends the window there
+├── One window (agent/src/window_overlay.rs): the window under the pointer (the frontmost whose
+│   frame holds it, or the one whose card it is on, also while a press begun on the card is
+│   held), else the window with keyboard focus; with the pointer on a window of another display,
+│   only that display shows a card. As the overlay shows, the pointer's place is read once, so
+│   the first frame is already on that window. No other window gets a card or any mark
+├── Dim (agent/src/window_overlay/dim.rs): an obsidian wash at 34% over that window, to its
+│   12 pt corners, cut round every window (tile or float) in front of it; no outline, no accent colour; never
+│   takes the pointer. Moving to another window fades one out and the other in, in place
+├── Card (agent/src/window_overlay/card.rs, chips.rs), two rows: app icon and name (never a
+│   title) with a hint beside it only while the pointer is on a control (what a click would do,
+│   with the destination's app icons); then chips for the workspace each display shows, every
+│   occupied workspace and the window's own (bright), a + for this display's next empty one,
+│   another display's in their own track labelled Display N (1 main, 2 secondary, then left to
+│   right); icon buttons Float, Pin, Fullscreen (tiles), bright while on; arrows to swap with a
+│   neighbouring tile. A window narrower than the second row wraps it onto more lines
+├── Placement (agent/src/window_overlay/place.rs): centred on the largest part of the window that
+│   no window in front covers, whole inside the display
 ├── Buttons act on the card's window, focused or not, through the focused-window commands' own code
-│   (src/app/window_overlay.rs); no activation, focus change or pointer warp; cards refresh while held
-└── Fullscreen Layout shows only the front tile's card; parked and hidden windows have none
+│   (src/app/window_overlay.rs); no activation, focus change or pointer warp; the card refreshes
+│   while held
+└── Fullscreen Layout offers only the front tile. A window can be the one only with fresh
+    on-screen WindowServer bounds intersecting its display beyond the parking strip; hidden,
+    minimized, dismissed panels (even with a live AXWindow), missing and zero-size windows never
+    are. Windows stack back to front by the WindowServer's on-screen order (tiles then floats when
+    it gives none), and one the windows in front of it hide whole is never the one, so a float
+    behind a tile never takes the pointer or touches that tile's dim or card. Covered by
+    src/app/tests/window_overlay.rs
+
+⌘Tab switcher ([labs] command_tab, off)                    // ws.command-tab
+├── Taking ⌘Tab (src/app/app_loop/command_tab.rs): Lab on, tiling on, Accessibility, no hold, not
+│   exiting -> start spaceman-agent --symbolic-hotkey-watchdog on a pipe whose only write end is
+│   the agent's and record it in command-tab.json; once it says ready, turn symbolic hotkeys 1
+│   and 2 off (src/macos/symbolic_hotkeys.rs), register Carbon ⌘Tab/⌘⇧Tab
+│   (src/hotkeys/command_tab.rs) and create the scoped HID tap, off (src/macos/switcher_tap.rs)
+├── Giving it back: pause, a Settings recording, tour practice, quit, worker loss, Lab off or
+│   spaceman ctl restore-command-tab -> unregister, turn 1 and 2 on, drop the record; a crash or
+│   kill -9 -> the watchdog's read sees end of file and turns them on (1.5-4.4 ms measured); the
+│   next launch turns them on when the record is left (src/input_supervisor/symbolic_guard.rs)
+├── Session (src/switcher.rs): Closed -> Armed on ⌘Tab -> ⌘ up within 120 ms: switch-target to
+│   the most recent other window, nothing shown; held 120 ms or a 2nd Tab -> Open, tap on ->
+│   Tab/⇧Tab, backtick, ←→/HL, ↑↓/KJ, 1-9, M (bring), Q/⇧H (quit/hide app), Esc -> ⌘ up commits;
+│   a ⌘ release heard before the press, a lost release (the tick reads ⌘), a tap timeout and a
+│   hold all end it. Covered by src/switcher/tests.rs
+└── Desk Switcher UI (agent/src/switcher/): prewarmed KeyPolicy::None non-activating Rune NSPanel
+    driven by UiNews::switcher; miniature desk cards via hud::grow::scale_tile_in, Fullscreen
+    stack decks, floating/Scratchpad chips, Display N rows on multi-display, critically damped
+    springing focus ring (cross-fades under Reduce Motion), pointer hover & click-to-commit,
+    zero window titles, and clean Workspace HUD handoff
 
 Focus follows                                              // ws.focus-follow
 ├── Activating an app whose windows all live on one hidden workspace (Dock, Cmd+Tab,
@@ -274,8 +340,21 @@ Settings › Rules                                           // ws.rules-pane
     rule of its own, and for any a rule tiles. Its menu: `Float` (no rule), `Tile`
     (action = "tile"), `Pin on all workspaces` (action = "pin", which moves it to `Floating`)
 
+Toggle Float                                               // ws.float
+├── Option+Shift+Space / ctl float / the Window overlay's Float -> a tile leaves its workspace's
+│   tiles, keeps focus, and the remaining windows re-fill its space
+├── A first float lifts the window to a card centered on its display's usable work area: 72% × 78%
+│   of it, capped at 1280 × 860 points, and never wider or taller than the tile it leaves (a narrow
+│   column keeps its width, a short row its height)
+├── A window that floated before returns to the frame it last floated at, recorded when float or pin
+│   tiled it again; on a display whose work area changed it is clamped onto that display. The frames
+│   live in memory only, and a closed window's is dropped
+├── An app that clamps its own size (a minimum, an aspect ratio, an open sheet) keeps the position
+│   it accepted and stays floating
+└── Another press, ctl float, or the overlay's Float tiles it again in stable order
+
 Pinned floats                                              // ws.pin
-├── action = "pin" rule, spaceman ctl pin, or a [shortcuts.bindings] chord bound to "pin" on the focused window (floats it first; again unpins)
+├── action = "pin" rule, spaceman ctl pin, or a [shortcuts.bindings] chord bound to "pin" on the focused window (floats it first, with Toggle Float's lift; again unpins)
 ├── Never parked by a switch, a move or a display change: shows on every workspace of its display
 ├── Left on a macOS desktop that isn't shown, it stays pinned (or a hand float stays floating) even
 │   when its app has a window on the desktop shown, and comes back that way (#768)
@@ -296,8 +375,10 @@ Reopened at a parking spot                                 // ws.stale-parked
 ├── Always-on-top windows stay where they are: Spaceman ignores them, so it never moves one there
 ├── A window an `ignore` rule matches, by app or title, stays where it opened; it is judged once
 │   and not read again until its frame or the displays change
-└── One whose title a rule needs but Accessibility cannot resolve yet waits, retried with the
-    same backoff as a window that cannot move
+├── One whose title a rule needs but Accessibility cannot resolve yet waits, retried with the
+│   same backoff as a window that cannot move
+└── One that cannot move is retried every 32 s at most while it stays put; only its first
+    attempt (and a later success) goes in agent.log
 
 Displays                                                    // ws.displays
 ├── Default: 1-5 main, 6-10 secondary; [[workspaces]] monitor = main | secondary | UUID | name
@@ -393,7 +474,7 @@ Keyboard (while tiling is enabled)
 └── Option+Shift+Tab            -> move focused workspace to next display
 Trackpad: three-finger swipe left/right -> next/previous workspace (turn macOS's three-finger
           "Swipe between full-screen applications" off or move it to four fingers)
-CLI: spaceman ctl switch | back-and-forth | move-workspace | move | move-tab | move-app | pin
+CLI: spaceman ctl switch | switch-target | back-and-forth | move-workspace | move | move-tab | move-app | pin
      (switch next|prev and move next|prev [--follow] with [labs] workspace_steps = true)
 Config: ~/Library/Application Support/Spaceman/config.toml -> [[rules]], [[workspaces]],
         [settings] workspace_order (edits apply when the file changes; new named-workspace shortcuts register on the next app start)
@@ -426,6 +507,18 @@ on the same letter.
   `workspace_back_and_forth_bounces_between_the_last_two_focused_workspaces`,
   `workspace_back_and_forth_on_one_display_switches_like_before`,
   `switching_to_an_unconfigured_named_workspace_is_rejected`.
+- Switch target and window history: Unit (FakeBackend), `src/app/tests/switcher.rs`:
+  `history_orders_windows_across_workspaces_by_accepted_focus`,
+  `a_held_back_focus_report_does_not_reorder_the_history`,
+  `a_native_tab_replacement_keeps_its_slots_place`,
+  `hidden_scratchpad_and_retired_windows_leave_the_history`,
+  `switch_target_reveals_the_workspace_and_focuses_the_exact_tile` (only the target is focused,
+  and a lagging report of the parked window does not follow back),
+  `switch_target_focuses_a_float_by_its_window`, `switch_target_on_a_shown_workspace_only_moves_focus`,
+  `a_failed_switch_target_rolls_back`, `switch_target_rejects_a_window_the_workspace_does_not_have`,
+  `the_switcher_snapshot_is_title_free`. Unit, `src/window/mru.rs` (ordering, slot rebinding,
+  quick-tap target, per-workspace filter, resolution and cap); `src/control.rs`:
+  `parses_switch_target`. Gap: no UI reads the snapshot yet (Desk Switcher, PR 6 of the plan).
 - Unit (FakeBackend), `src/app/tests/workspace_order.rs`: `settings.workspace_order` orders
   `listed_workspaces` (unlisted workspaces follow in the default order; an entry neither enables a
   letter nor lists an empty workspace), the HUD row and three-finger swipes, and a config reload
@@ -475,6 +568,13 @@ on the same letter.
   not unavailable, so it never rolls back a switch (issue 726, `src/macos/apply/frame.rs`);
   focusing raises the window before bringing its app forward, and either `AXFrontmost` or AppKit
   activation brings the app forward (issue 92).
+- Unit (FakeBackend), `src/app/tests/float.rs`:
+  `a_first_float_lifts_a_full_screen_tile_to_a_centered_card` (72% × 78% of a 1000 × 800 work
+  area), `a_first_float_keeps_a_narrow_tiles_width_and_centers_it`,
+  `floating_again_restores_the_frame_it_last_floated_at` (also clamped onto a display that
+  shrank), `an_ultrawide_first_float_stays_within_the_card_cap` (1280 × 860) and
+  `closing_a_float_forgets_its_remembered_frame`; `toggling_a_tiled_window_floats_it_and_retiles_the_rest`
+  now expects the lift, and a pin of a tiled window floats it the same way.
 - Unit (FakeBackend), `src/app/tests/focus.rs`:
   `a_workspace_switch_that_cannot_focus_keeps_the_focus_restore_pending`,
   `a_workspace_switch_that_focuses_settles_the_focus_restore`,
@@ -549,6 +649,17 @@ on the same letter.
   `re_parking_a_grown_window_hides_all_of_it`,
   `switching_away_parks_a_window_that_overflows_the_display_edge`,
   `laying_out_a_parked_window_retires_its_stale_recovery_frame`.
+- Unit (FakeBackend), `src/app/tests/space_transitions.rs`: an app's windows parked on other
+  workspaces that come back on screen without the user summoning them are re-parked with their
+  recovery frames kept, not re-homed. Leaving the app's native fullscreen Space (browser video)
+  makes macOS return them; right after the slide only the focused window counts as summoned
+  (#489, `leaving_native_fullscreen_re_parks_the_apps_windows_from_other_workspaces`). While the
+  app's focused window is in native fullscreen (for example on another display, with no Space
+  transition), the app moves them back itself when it is activated; only the focused window counts
+  as summoned (#795, `an_app_focused_in_native_fullscreen_re_parks_its_other_windows`). With
+  neither, a frontmost app's window back on screen is still re-homed
+  (`a_frontmost_apps_window_back_on_screen_without_a_slide_is_still_re_homed`). Not covered: an
+  app entering native fullscreen before macOS reports the window as fullscreen.
 - Unit, `agent/src/panes/workspaces.rs`: the display picker with two displays (Main | Secondary
   kept, section captions name the real displays, a saved Secondary or Main UUID says no default
   note), three displays (two identically named externals told apart as `Studio Display 1` and
@@ -588,7 +699,10 @@ on the same letter.
   the main-thread drop of the other finger count in
   `only_swipes_with_the_configured_finger_count_are_admitted`, `src/app/input.rs`)
   and the Shortcuts row in
-  `agent/src/panes/shortcuts/tests.rs`, and visible stranded-window recovery
+  `agent/src/panes/shortcuts/tests.rs` (along with `option_click_keep_visible` in
+  `src/option_click.rs`, `src/macos/option_click.rs`, `src/macos/displays.rs`,
+  `src/shortcuts.rs`, `agent/src/rules/shortcuts/tests.rs`, and
+  `src/cli/tests/regressions.rs`), and visible stranded-window recovery
   after display disconnect in `src/app/tests/display_disconnect.rs` (issue 150), which leaves
   a float restoring from the Dock at its own frame
   (`a_float_restoring_from_the_dock_is_not_moved_as_stranded` in
@@ -648,187 +762,3 @@ on the same letter.
   workspaces 1-3, reopened minutes later in the background),
   `a_window_parked_by_spaceman_is_never_rescued`,
   `a_window_at_a_parking_spot_that_cannot_move_backs_off_and_is_rescued_later` (failed moves are
-  retried after a delay that doubles from 2 s to 32 s, at once when the window's frame or the
-  displays change, issue 481), `a_window_that_moves_after_a_failed_rescue_is_tried_again_at_once`,
-  `a_window_one_pixel_off_its_parking_spot_is_still_rescued`,
-  `one_pixel_and_empty_windows_at_a_parking_spot_are_never_rescued`,
-  `a_reopened_window_its_title_rule_ignores_stays_at_the_parking_spot` (an exact-title ignore
-  ahead of a route for every window of a never-observed app; a title not yet readable waits,
-  issue 562), `an_ignored_window_at_a_parking_spot_is_judged_once` (no further title reads or
-  moves until its frame changes, issue 562),
-  `a_single_window_cold_launch_still_opens_on_the_active_workspace`, and
-  `reopened_notes_find_their_workspaces_by_size`, and
-  `same_size_reopened_windows_match_by_document_and_fuzzy_title_in_reverse_order`;
-  `src/window_memory.rs`: `exact_document_wins_over_same_size_windows_in_reverse_order`,
-  `exact_normalized_title_wins_over_same_size_windows_in_reverse_order`,
-  `fuzzy_title_matches_unread_counters_and_project_segments_without_false_positives`,
-  `single_segment_utility_title_does_not_keep_shared_suffix_as_identity` (a shared app suffix is
-  ignored even when a one-part title such as `Quick Help` reopens alongside it, so exact frames
-  decide, issue 623), and `sizes_match_before_creation_order`. Whether AppKit restores a quit app's windows in creation
-  order on real hardware is not covered.
-- Unit (FakeBackend), `src/app/tests/parking.rs`: parking without minimizing, re-parking windows that
-  drift back, honoring windows that keep un-parking (parking exemption, working tree), and keeping
-  slots when Accessibility briefly cannot find a hidden window. `src/app/tests/settle_grace.rs`:
-  `background_unhide_during_a_fresh_park_is_re_parked_without_waiting_for_the_grace` and
-  `stale_readback_after_a_cross_display_park_waits_out_the_grace`.
-  `src/app/tests/reported/sleep_keeps_inaccessible_tile.rs`: time with every display asleep never
-  runs out the Accessibility grace, and an awake grace still retires the window (#739).
-- Unit, `src/geometry.rs`: `parking_leaves_a_single_corner_pixel_on_screen`,
-  `a_window_held_above_its_parking_corner_is_still_parked`,
-  `a_window_held_up_by_its_title_bar_stays_off_a_shorter_neighbor`,
-  `a_window_held_up_stays_off_a_neighbors_menu_bar`,
-  `a_side_dock_moves_parking_to_the_other_corner`, and
-  `a_display_below_falls_back_to_the_edge_strip_not_its_corner`: parking targets a bottom corner,
-  accepts macOS holding the window up by its title bar, and keeps every held-up position off other
-  displays and off menu bars and Docks; when a display below blocks both corners it parks along its
-  own display's side edge rather than another display's corner. How far macOS holds it up is not
-  covered.
-- Unit (FakeBackend), `src/app/tests/reconciliation.rs`:
-  `an_app_that_quits_while_hidden_releases_its_tiles_and_recovery_metadata` (an app that quits
-  while its windows are parked frees their tiles without the workspace being shown) and
-  `a_failed_incarnation_lookup_does_not_forget_a_hidden_app_the_window_server_still_lists` (a
-  running app whose process lookup briefly fails keeps its parked windows while the window server,
-  read directly, still lists them under its pid, issue 735).
-- Unit (FakeBackend), `src/app/tests/space_transitions.rs`:
-  `cmd_tab_out_of_native_fullscreen_lands_on_the_target_workspace`,
-  `a_focus_follow_a_space_slide_interrupts_is_retried` and
-  `a_failed_focus_follow_without_a_space_change_stays_suppressed` (focus follow across a Space
-  slide), `a_space_slide_holds_layout_until_it_settles`, and
-  `a_desktop_swipe_does_not_tile_both_desktops_windows_together` (after a slide settles, a window
-  about to be adopted on screen releases the outgoing desktop's off-screen tile in the same cycle,
-  #431). `swiping_between_desktops_never_tiles_both_desktops_together` and
-  `the_first_cycle_after_a_swipe_releases_a_window_adopted_mid_swipe` (#431): in the first
-  cycles after a slide settles, a bound window the slide ordered out is released at once when the
-  snapshot is clean and windows arrived on screen, without waiting for the app to confirm it has no
-  windows; `a_swipe_keeps_the_slot_of_an_app_whose_snapshot_timed_out`,
-  `an_ordered_out_window_without_a_swipe_still_settles` and
-  `a_long_settled_swipe_no_longer_releases_ordered_out_windows` keep the timeout and settle
-  protections. `fingers_swiping_between_desktops_hold_layout_before_any_space_change` (#513):
-  three or four fingers on the trackpad hold layout like a Space slide, before macOS posts any
-  change and when a swipe is reversed, so the outgoing desktop's tile is not resized and the
-  arriving window is not adopted beside it; `src/macos/swipes.rs`
-  `horizontal_three_or_four_finger_slides_arm_space_hold_until_lift` and
-  `stationary_three_finger_touch_and_vertical_swipe_never_freeze_layout` cover which touches
-  count. `a_thumb_lifting_mid_swipe_still_arms_space_hold` (`src/macos/swipes.rs`) and
-  `space_slide_survives_finger_count_changes_that_spend_a_swipe` (`src/swipe.rs`) (#677): a
-  finger-count change mid-swipe (a resting thumb lifting from four fingers to three, a fifth
-  contact) still starts the hold once the remaining three or four fingers slide sideways.
-  `a_space_change_reported_a_second_after_the_fingers_lift_is_still_held` (#572): macOS reports a
-  swipe's Space change about a second after the fingers lift, and layout holds for about 1.5 s
-  after the last touch, so neither desktop's windows are written before the change. That delay is
-  covered only in the test backend; macOS's own timing is not, nor is a desktop change made
-  without the trackpad reporting the arriving desktop's windows before the change.
-- Unit, `src/app/input.rs`: `focused_commands_wait_out_a_reported_space_change` (#770): move,
-  focus-cycle and directional-focus commands queued within the hold after a reported Space change
-  wait until it settles; with neither a report nor a recent swipe touch they don't, and switches,
-  swipes and retiles never wait.
-  `focused_commands_wait_out_a_desktop_swipe_before_its_report` (#777): a move queued after a
-  three- or four-finger touch and before any report waits until ~1.5 s after the touch, a report
-  that follows extends the wait to 0.7 s after it, and a switch is not held.
-  The main loop's wait-then-retile-then-run sequencing (`src/app/app_loop/automatic.rs`) is not
-  covered.
-- Unit (FakeBackend), `src/app/tests/state_machine.rs`: a seeded, virtual-time run of 3,000 random
-  switches, moves, floats, pins, scratchpad commands, drags, resizes, display changes, Space
-  slides, restorations, window opens and closes and outside focus changes, checking after every
-  step that each window has one residency, every layout tree matches its slots, every parked
-  window is owned and its recovery frame persisted, and focus history and requests stay coherent.
-- Unit: `src/hotkeys/delivery.rs` pairs Option presses seen by the key tap with Carbon deliveries
-  in either order and reports a press still undelivered after 750 ms. The tap
-  (`src/macos/keys.rs`) and the re-registration in `src/app/app_loop/hotkey_health.rs` are not
-  covered.
-- Live harness (not run): `scripts/live-workspaces.sh` switches 6/7/8 by real hotkeys, moves without
-  switching, rapid-switch coalescing, and hard-kill recovery. Needs two displays and AeroSpace.
-- Unit (FakeBackend), `src/app/tests/move_handoff.rs`: moving the focused window (or all windows
-  of the focused app via `move-app`) to an inactive workspace without `--follow` hands keyboard
-  focus to a remaining visible tile or float on the current workspace (and remembers it in
-  Fullscreen Layout), while `move --follow` switches straight to the target workspace without an
-  intermediate handoff. When a later window of a `move-app` refuses its move, the windows already
-  moved stay on the target and focus still leaves the parked focused window for a visible window on
-  the source (#688). A float the user minimized or hid on the source is never the handoff target:
-  with only that float left, focus stays guarded on the moved window, and with a tile still
-  showing, the tile gets focus even if the float was the last one focused (#743).
-- Unit (FakeBackend), `src/app/tests/reported/move_app_tab_switch.rs`: a tab selected in a group
-  just as `move-app` runs takes the moved tile on the visible target workspace on another display,
-  while two new windows where the tile was, or a tab selected after the 2 s settle, claim nothing
-  (#759).
-- Unit (FakeBackend), `src/app/tests/move_tab.rs`: a detached tab goes straight to a hidden
-  workspace (never tiled on the source) ahead of a route rule while focus stays on the source,
-  `--follow` switches to it, a visible target on another display tiles it, an AppKit tab group's
-  next tab keeps the source slot, a single-tab window moves whole (with and without `--follow`), a
-  late window is claimed by a prompt re-observation, expiry and a failed press leave nothing pending,
-  a second move-tab while one is pending lets the earlier tab reach its own workspace first (#570)
-  and waits out a detach whose window never appears, a move-tab after a `--follow` detaches the
-  group's next tab even when the first settled before it ran, from a shown or a hidden source, and
-  without `--follow` leaves focus on the followed tab (#597; the fake presses only on the key
-  window), and another app's new window is never claimed. `src/macos/tabs.rs` covers menu-item
-  matching and loading AppKit's translations; `src/control.rs`, `src/shortcuts.rs` and
-  `src/hotkeys.rs` cover parsing and bindings. Pressing the real menu item in Safari, Chromium or Ghostty is not covered.
-- Live gauntlet, `scripts/gauntlet.sh`: `ctl switch` parks every window to at most a one-point strip,
-  records each original frame in `parked-windows.json`, restores the exact frames on the way back and
-  empties the file; `ctl move` parks the window with its frame recorded and hands keyboard focus to
-  a remaining visible tile so a SIGKILL + relaunch keeps it on the target workspace.
-
-- Unit, `src/app/tests/dispatch.rs` and `src/app/tests/switching.rs`: the HUD event's rows per
-  display, the visible workspace on each, and `from` only on the display that switched.
-- Unit, `agent/src/hud/tests.rs`: when the HUD shows, holds, leaves and comes back, a fresh show
-  starting on the workspace the switch left, the Layouts row's width, the Icons apps, which
-  panel each display keeps as displays come and go, and the top/bottom geometry (the panel's
-  edge, the capsule's 60 pt inset, and the 6 pt entry offset's direction). `agent/src/hud/motion_tests.rs` steps the
-  overlay's own view at 120 Hz on a virtual clock, for both styles, and reads back each frame's
-  presented rects, opacity and scale: a burst of switches, a hide and a show pass Rune's motion
-  gate (no pop, jump, cut fade or overshoot); the marker goes one way per switch, its leading
-  edge first, and a switch mid-flight carries it on without slowing; shown again, it starts where
-  the switch left; the other display's row stays at rest; a moved window's icon changes groups;
-  the widest row fits the panel with the marker in view; Reduce Motion moves nothing. Not
-  covered: the panels themselves (ordering in and out, the first show's fade, moving between
-  displays, a display unplugged while one is up) and how the motion looks on a display.
-  Multi-display has not been seen on real hardware.
-
-## Gotchas
-
-- Unit tests model frames, not z-order or paint timing: "outgoing parked after incoming laid out"
-  does not prove nothing flashes. See the stacked-window flash in
-  [Fullscreen Layout](fullscreen-layout.md#gotchas).
-- Some apps (Electron, Ghostty) move their own windows back on screen; Spaceman re-parks, then after
-  repeated undoing honors the reappearance and re-homes the window to the visible workspace. In the
-  working tree, a window that does so twice in five minutes stays tiled but is no longer hidden
-  across switches (`parking_exempt`).
-- Leaving an app's native fullscreen Space (browser video) makes macOS move that app's windows
-  parked on other workspaces back to their last on-screen frames. Right after a Space slide only the
-  focused window counts as summoned; the others are re-parked, not re-homed (#489,
-  `leaving_native_fullscreen_re_parks_the_apps_windows_from_other_workspaces`).
-- A window moved back on screen in the background while its first park is still settling, away
-  from where it was parked from (an app unhidden in the background, #693), is re-parked at once
-  instead of after the two-second grace. A readback still at the pre-park spot keeps waiting, so a
-  stale report is never counted as the app undoing the park.
-- Focus-follow switches workspaces as a side effect of any app activation, including ones the user
-  did not intend (an app raising itself). Each `focus follow` line in `agent.log` records recent
-  input timing and whether Command was held, so Command-Tab can be told apart from self-activation.
-- Since macOS 14, AppKit activation from a background app is cooperative and ignored, so a switch
-  that only called it showed the incoming window while keys stayed in the app focus left (issue
-  92). Spaceman sets `AXFrontmost` on the incoming app instead. When focusing still fails,
-  `agent.log` gets `switch focus failed: workspace <ws> window <id>` (never a title).
-- macOS keeps a parked window's title bar on screen, so a one-pixel-wide slice of it stays at the
-  display's bottom corner: about 32 px tall for a plain title bar, 66 px with a unified toolbar.
-- Some apps (Arc) answer `AXFrontmost` with success and still stay behind the app focus left.
-  After focusing, Spaceman polls the frontmost app every 10 ms and repeats the focus every 50 ms,
-  at most three times (200 ms bound).
-- Restored-arrangement recall needs the app's first observation to list two or more windows. An app
-  that macOS restores one window at a time, slowly enough that Spaceman sees a lone window first,
-  opens on the active workspace as before.
-- Panels and non-standard windows are never parked, so they show on every workspace; an empty
-  workspace exposes whatever unmanaged windows sit behind managed ones.
-- macOS can stop delivering Carbon hotkeys to a running agent (seen twice on Nov 9, 2026, cause
-  unknown). A listen-only key tap sees an Option shortcut Carbon didn't take; after 750 ms the agent
-  logs `hotkey: <name> pressed but macOS did not deliver it`, registers every shortcut again (at
-  most every 5 s) and runs the missed action. Each delivered press logs `hotkey: <name>`.
-- Config edits (rules, display assignments, and HUD settings) reload automatically before the next
-  command (a workspace's floats move with a new assignment and show on its new display, whether
-  they were parked or still on screen when it changed; a reload that reveals a workspace on its
-  new display lays its tiles out there); new named-workspace hotkeys register on the next app start, and `ctl restart` exits
-  without relaunching.
-- The HUD's first appearance after launch only fades in: its panel has drawn nothing yet for the
-  capsule to rise from. Every later one enters with the full motion.
-- Try the HUD's motion without switching workspaces in the Playground (`⇧⌘D`, HUD > hud-switch):
-  both styles at once. `N`/`P` step a workspace, `R` and `B` switch several quickly, `M` moves
-  a window, `L` changes the layout, `H` hides it and shows the next workspace.

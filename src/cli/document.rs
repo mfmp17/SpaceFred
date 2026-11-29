@@ -65,6 +65,8 @@ pub(crate) struct LabsDoc {
     pub focus_follows_mouse: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_overlay: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_tab: Option<bool>,
 }
 
 impl LabsDoc {
@@ -84,6 +86,7 @@ impl LabsDoc {
             && self.menu_bar_icon_style.is_none()
             && self.focus_follows_mouse.is_none()
             && self.window_overlay.is_none()
+            && self.command_tab.is_none()
     }
 
     /// The switch as the file asks for it: off while unset.
@@ -118,6 +121,7 @@ impl LabsDoc {
             LabFeature::MenuBarIconStyle => self.menu_bar_icon_style,
             LabFeature::FocusFollowsMouse => self.focus_follows_mouse,
             LabFeature::WindowOverlay => self.window_overlay,
+            LabFeature::CommandTab => self.command_tab,
         }
     }
 
@@ -138,6 +142,7 @@ impl LabsDoc {
             LabFeature::MenuBarIconStyle => &mut self.menu_bar_icon_style,
             LabFeature::FocusFollowsMouse => &mut self.focus_follows_mouse,
             LabFeature::WindowOverlay => &mut self.window_overlay,
+            LabFeature::CommandTab => &mut self.command_tab,
         }
     }
 }
@@ -149,6 +154,8 @@ pub(crate) struct ShortcutsDoc {
     pub defaults: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_click_keep_visible: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bindings: BTreeMap<String, String>,
 }

@@ -9,6 +9,7 @@ Spaceman uses macOS Accessibility APIs and needs no System Integrity Protection 
 - [Download for macOS](https://anoma.ly/spaceman/download/macos-arm64): version 0.3.7, Apple silicon, macOS 14 or later; Developer ID-signed and notarized.
 - [SHA-256 checksum](https://anoma.ly/spaceman/download/macos-arm64.sha256): live SHA-256 checksum for `Spaceman.zip`.
 - Terminal: `curl -fL https://anoma.ly/spaceman/download/macos-arm64 -o /tmp/Spaceman.zip && ditto -x -k /tmp/Spaceman.zip /Applications && open /Applications/Spaceman.app`
+- Not on Homebrew: `brew install spaceman` (the `spaceman` cask) installs a different app, Jaysce's Spaceman (`dev.jaysce.Spaceman`), which shows Spaces in the menu bar, to the same `/Applications/Spaceman.app`. This Spaceman's bundle ID is `anomaly.spaceman`; install it only from the links above.
 - Setup: a four-step tour (`Welcome` → `Give Spaceman window access` → `Your workspaces` → `Try it`) asks for Accessibility, suggests where your open windows go, and starts tiling only when you press `Arrange & start`, so your windows stay put until you say so. On macOS 27.3 and later, grant access in **System & App Protection Override** (the renamed Accessibility list) by clicking the Privacy & Security notification or the list's `+`; that list refuses dragged app tiles.
 
 ## Agents
@@ -16,6 +17,12 @@ Spaceman uses macOS Accessibility APIs and needs no System Integrity Protection 
 - [Setup skill](https://anoma.ly/spaceman/skill.md): install, configure, verify, troubleshoot or uninstall Spaceman, including moving over from another window manager and recovering off-screen windows.
 - [Full documentation](https://anoma.ly/spaceman/llms-full.txt): installation, keyboard shortcuts, configuration rules, CLI commands and recovery guarantees in one document.
 - [Source and issues](https://github.com/anomalyco/spaceman): the public repository, changelog and releases.
+
+## Compare
+
+- [Spaceman vs Rectangle Pro](https://anoma.ly/spaceman/vs-rectangle-pro): paid manual window snapping against free automatic tiling workspaces, nested split trees, a Workspace HUD, and window recall after a reboot.
+- [Spaceman vs Magnet](https://anoma.ly/spaceman/vs-magnet): Mac App Store snapping against automatic tiling workspaces, nested splits, multi-display workspace pinning, and a live Workspace HUD.
+- [Spaceman vs Moom](https://anoma.ly/spaceman/vs-moom): saved layouts and a grid mover against persistent tiling trees, a live Workspace HUD, and the `spaceman doctor` CLI.
 
 ## Optional
 

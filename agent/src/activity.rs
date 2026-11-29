@@ -8,8 +8,8 @@ use std::time::SystemTime;
 
 use rune::{El, Tx, row, text};
 use spaceman::journal::{
-    AnomalyKind, AnomalyState, JournalEvent, JournalLine, Summary, human_age, human_duration,
-    short_bundle_name,
+    AnomalyKind, AnomalyState, JournalEvent, JournalLine, SecureInputState, Summary,
+    TapDisabledReason, human_age, human_duration, short_bundle_name,
 };
 
 use crate::{
@@ -205,7 +205,28 @@ fn activity_row(line: &JournalLine, now_ms: u64) -> Option<ActivityRow> {
             "Recorded the full arrangement for spaceman doctor.".into(),
             Tone::Normal,
         ),
+        JournalEvent::SecureInput {
+            state: SecureInputState::Blocked,
+            app,
+            ..
+        } => row(
+            "Secure Input paused ⌥ shortcuts".into(),
+            match app {
+                Some(app) => format!("Held by {app}. ⌃⌥ and ⌘⌥ shortcuts keep working."),
+                None => "⌃⌥ and ⌘⌥ shortcuts keep working.".into(),
+            },
+            Tone::Warning,
+        ),
+        JournalEvent::EventTapDisabled {
+            reason: TapDisabledReason::Timeout,
+        } => row(
+            "macOS turned off the key check".into(),
+            "Spaceman was slow to answer and turned it back on.".into(),
+            Tone::Warning,
+        ),
         JournalEvent::Diff { .. }
+        | JournalEvent::SecureInput { .. }
+        | JournalEvent::EventTapDisabled { .. }
         | JournalEvent::Snapshot { .. }
         | JournalEvent::RecallExpired { .. }
         | JournalEvent::Remembered { .. } => return None,

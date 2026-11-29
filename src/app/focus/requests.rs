@@ -50,6 +50,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         let now = self.backend.now();
         self.focus.request(now, target.clone(), left);
+        self.note_mru_focus(target);
         if let Some(workspace) = self.workspaces.workspace_of(target) {
             self.workspaces
                 .engine_mut(workspace)

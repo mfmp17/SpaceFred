@@ -5,8 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build && vite build --ssr src/prerender.tsx --outDir dist-ssr && bun scripts/prerender.mjs",
+    "build": "tsc -b && vite build && vite build --ssr src/prerender.tsx --outDir dist-ssr && bun scripts/prerender.mjs && bun build src/worker.ts --target=browser --format=esm --outfile worker.ts",
     "preview": "vite preview",
+    "test": "bun test",
     "deploy": "bun run build && wrangler deploy"
   },
   "dependencies": {

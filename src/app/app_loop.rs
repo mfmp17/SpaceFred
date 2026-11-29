@@ -5,12 +5,14 @@ use super::*;
 mod actions;
 mod automatic;
 mod builtin_display;
+mod command_tab;
 mod controls;
 mod dispatch;
-mod hotkey_health;
 mod hover;
+mod input;
 mod live_shortcuts;
 mod probe;
+mod restart;
 mod setup;
 mod status_text;
 mod window_overlay;
@@ -33,6 +35,7 @@ pub enum TickOutcome {
 pub(super) struct AppLoopInit {
     pub(super) actions: Receiver<Action>,
     pub(super) actions_sender: Sender<Action>,
+    pub(super) hotkey_wake: HotkeyWake,
     pub(super) commands: Sender<WorkerCommand>,
     pub(super) results: Receiver<WorkerResult>,
     pub(super) cancelled: Arc<AtomicBool>,
@@ -48,6 +51,8 @@ pub(super) struct AppLoopInit {
     pub(super) focus_follows_mouse: bool,
     /// `[labs] window_overlay` as loaded at startup; the config probe keeps it current.
     pub(super) window_overlay: bool,
+    /// `[labs] command_tab` as loaded at startup; the config probe keeps it current.
+    pub(super) command_tab: bool,
     /// `settings.pause_on_builtin_display` as loaded at startup; the config probe keeps it current.
     pub(super) pause_on_builtin_display: bool,
     pub(super) trusted: bool,
@@ -62,24 +67,19 @@ pub(super) struct AppLoopInit {
 pub struct MainThreadAgent {
     actions: Receiver<Action>,
     actions_sender: Sender<Action>,
+    hotkey_wake: HotkeyWake,
     worker: WorkerDispatch,
     results: Receiver<WorkerResult>,
     cancelled: Arc<AtomicBool>,
     scope: ManagementScope,
     events: macos::WindowEventMonitor,
-    hotkey_workspaces: Vec<WorkspaceId>,
-    shortcuts: crate::shortcuts::Shortcuts,
     controls: Receiver<ControlRequest>,
     _control_server: control::Server,
     bridge: UiBridge,
     callbacks: HostCallbacks,
-    hotkeys: Option<Hotkeys>,
-    /// Settings is recording a shortcut, since this moment; the hotkeys are off meanwhile.
-    recording_since: Option<Instant>,
-    /// The hotkeys were unregistered for a recording, plus any table saved meanwhile.
-    hotkey_hold: live_shortcuts::HotkeyHold,
-    hotkey_delivery: DeliveryWatch,
-    last_hotkey_heal: Option<Instant>,
+    /// The hotkeys and their table, the key tap, Secure Input, the holds on them, and the
+    /// Window overlay's chord.
+    input: input::Input,
     accessibility: bool,
     automatic: bool,
     hud: bool,
@@ -88,8 +88,10 @@ pub struct MainThreadAgent {
     /// The Focus follows mouse Lab: hover focuses tiles, timed by `hover`.
     focus_follows_mouse: bool,
     hover: hover::HoverTracker,
-    /// The Window overlay Lab, and whether its chord is held long enough to show it.
+    /// What the worker read for the Window overlay Lab.
     window_overlay: window_overlay::WindowOverlay,
+    /// The `⌘Tab` switcher Lab: Spaceman's hold on `⌘Tab` and the session under way.
+    command_tab: command_tab::CommandTab,
     pause_on_builtin_display: bool,
     builtin_display: builtin_display::BuiltinDisplayPolicy,
     last_display_topology_check: Instant,
@@ -100,6 +102,7 @@ pub struct MainThreadAgent {
     last_accessibility_poll: Instant,
     return_from_settings: permission_guide::ReturnFromSettings,
     exit_intent: Option<ExitIntent>,
+    pending_restart: Option<restart::PendingRestart>,
     next_restore_retry: Option<Instant>,
     active_workspaces: Vec<WorkspaceId>,
     last_error: Option<String>,
@@ -116,7 +119,6 @@ pub struct MainThreadAgent {
     /// Last input, activation, or window event; idle loops retile less often.
     last_activity: Instant,
     last_frontmost_check: Instant,
-    last_hotkey_refresh: Instant,
     last_ui_refresh: Instant,
     config_stamp: Option<SystemTime>,
     launch_at_login: UiLaunchAtLogin,
@@ -128,8 +130,8 @@ pub struct MainThreadAgent {
     activation_refresh_at: Option<Instant>,
     /// Installed the first time tiling starts; swipes queue nothing while paused.
     swipes: Option<macos::SwipeMonitor>,
-    /// Option key presses, to notice hotkeys macOS stopped delivering.
-    keys: Option<macos::KeyMonitor>,
+    /// Active event tap keeping the current app visible on cross-app Option-clicks.
+    option_click_guard: Option<macos::OptionClickGuard>,
     updater: crate::updater::Updater,
     /// The updater revision last shown.
     update_revision: u64,
@@ -155,25 +157,25 @@ impl MainThreadAgent {
             && !init.setup_tour_open
             && builtin_display
                 .should_start_auto_paused(init.pause_on_builtin_display, initial_topology);
-        let (hotkeys, hotkey_error) = if start_auto_paused {
-            (None, None)
+        let port = input::CarbonPort::new(
+            init.actions_sender.clone(),
+            Arc::clone(&init.hotkey_wake),
+            init.bridge.clone(),
+        );
+        let mut input = input::Input::new(
+            port,
+            init.hotkey_workspaces,
+            init.shortcuts,
+            init.window_overlay,
+        );
+        let hotkey_error = if start_auto_paused {
+            None
         } else if trusted {
-            match HotkeyPlan::current(&init.hotkey_workspaces, &init.shortcuts)
-                .and_then(|plan| Hotkeys::install(init.actions_sender.clone(), plan))
-            {
-                Ok(hotkeys) => {
-                    log_event!("hotkeys: registered {} shortcuts", hotkeys.len());
-                    for skipped in hotkeys.skipped() {
-                        log_event!("hotkeys: {skipped}");
-                    }
-                    (Some(hotkeys), None)
-                }
-                Err(error) => (None, Some(format!("Hotkeys unavailable: {error}"))),
-            }
+            input.start().err()
         } else {
-            (None, Some("Accessibility permission is required".into()))
+            Some("Accessibility permission is required".into())
         };
-        let automatic = hotkeys.is_some() && !init.setup_tour_open && !start_auto_paused;
+        let automatic = input.has_shortcuts() && !init.setup_tour_open && !start_auto_paused;
         let mut worker = WorkerDispatch::new(init.commands);
 
         status_item::set_automatic(automatic);
@@ -195,29 +197,25 @@ impl MainThreadAgent {
         let mut agent = Self {
             actions: init.actions,
             actions_sender: init.actions_sender,
+            hotkey_wake: init.hotkey_wake,
             worker,
             results: init.results,
             cancelled: init.cancelled,
             scope: init.scope,
             events: init.events,
-            hotkey_workspaces: init.hotkey_workspaces,
-            shortcuts: init.shortcuts,
             controls: init.controls,
             _control_server: init.control_server,
             bridge: init.bridge,
             callbacks: init.callbacks,
-            hotkeys,
-            recording_since: None,
-            hotkey_hold: live_shortcuts::HotkeyHold::None,
-            hotkey_delivery: DeliveryWatch::default(),
-            last_hotkey_heal: None,
+            input,
             accessibility: trusted,
             automatic,
             hud: init.hud,
             swipe_fingers: init.swipe_fingers,
             focus_follows_mouse: init.focus_follows_mouse,
             hover: hover::HoverTracker::default(),
-            window_overlay: window_overlay::WindowOverlay::new(init.window_overlay),
+            window_overlay: window_overlay::WindowOverlay::default(),
+            command_tab: command_tab::CommandTab::new(init.command_tab),
             pause_on_builtin_display: init.pause_on_builtin_display,
             builtin_display,
             last_display_topology_check: Instant::now(),
@@ -228,6 +226,7 @@ impl MainThreadAgent {
             last_accessibility_poll: initial_refresh,
             return_from_settings: permission_guide::ReturnFromSettings::default(),
             exit_intent: None,
+            pending_restart: None,
             next_restore_retry: None,
             active_workspaces: init.scope.initial_workspaces().to_vec(),
             last_error: hotkey_error,
@@ -241,7 +240,6 @@ impl MainThreadAgent {
             cancelled_retry_until: None,
             last_activity: Instant::now(),
             last_frontmost_check: Instant::now(),
-            last_hotkey_refresh: initial_refresh,
             last_ui_refresh: Instant::now(),
             config_stamp: crate::config::modified(),
             launch_at_login: UiLaunchAtLogin::from_result(launch_status),
@@ -251,7 +249,7 @@ impl MainThreadAgent {
             frontmost_application: macos::frontmost_application(),
             activation_refresh_at: None,
             swipes: None,
-            keys: None,
+            option_click_guard: None,
             updater: crate::updater::Updater::start(),
             update_revision: 0,
             resume_after_update: false,
@@ -261,6 +259,7 @@ impl MainThreadAgent {
         status_item::set_update(agent.updater.status().ready_version());
         if automatic {
             agent.listen_for_input();
+            agent.sync_option_click_guard();
         } else if start_auto_paused {
             log_event!("auto-paused tiling at startup: built-in display only");
             agent
@@ -286,31 +285,40 @@ impl MainThreadAgent {
                 Err(error) => log_event!("trackpad swipes unavailable: {error}"),
             }
         }
-        if self.keys.is_none() {
-            let sender = self.actions_sender.clone();
-            match macos::KeyMonitor::install(move |key_code, modifiers| {
-                drop(sender.send(Action::OptionKeyDown(key_code, modifiers)));
-            }) {
-                Ok(monitor) => self.keys = Some(monitor),
-                Err(error) => log_event!("hotkey delivery check unavailable: {error}"),
-            }
-        }
+        self.input.listen();
     }
 
-    pub fn tick(&mut self) -> TickOutcome {
+    /// Fast path woken directly by the main run loop's `CFRunLoopSource` when a global hotkey
+    /// fires: drains completed worker results (so a just-finished command frees the worker),
+    /// handles queued actions, and dispatches pending input to the worker immediately instead of
+    /// waiting for the 25 ms `NSTimer` tick.
+    pub fn drain_fast_actions(&mut self) -> TickOutcome {
+        if let Some(outcome) = self.drain_results() {
+            return outcome;
+        }
+        self.drain_actions();
+        if self.automatic {
+            self.dispatch_pending_input();
+        }
+        TickOutcome::Continue
+    }
+
+    fn drain_results(&mut self) -> Option<TickOutcome> {
         loop {
             let mut result = match self.results.try_recv() {
                 Ok(result) => result,
-                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => {
-                    self.hotkeys = None;
-                    self.release_hotkey_hold_on_stop();
+                    self.release_hotkeys();
                     self.pending_inputs.clear();
                     self.gesture_tracker.clear();
                     self.builtin_display.clear_auto_pause();
                     status_item::set_automatic(false);
                     self.automatic = false;
+                    self.sync_option_click_guard();
                     self.worker.reset_disconnected();
+                    self.pending_restart = None;
+                    self.pending_automatic_start = false;
                     self.next_restore_retry = None;
                     self.ui_dirty = true;
                     if self.exit_intent.is_some() {
@@ -318,7 +326,7 @@ impl MainThreadAgent {
                     } else {
                         status_item::set_status("Worker stopped unexpectedly");
                     }
-                    break;
+                    return None;
                 }
             };
             // A restore leaves nothing parked behind it; paused `debug` must
@@ -329,10 +337,16 @@ impl MainThreadAgent {
                 self.latest_debug = Some(*debug);
             }
             match result {
-                WorkerResult::Status { result, debug } if self.automatic => {
+                WorkerResult::Status {
+                    result,
+                    debug,
+                    switcher,
+                } if self.automatic => {
                     self.worker.finish_command();
                     self.cancelled.store(false, Ordering::Release);
                     self.latest_debug = Some(*debug);
+                    self.bridge.publish_switcher(*switcher);
+                    self.refresh_switcher();
                     // Newer input routinely cancels background work; only
                     // genuine failures are worth a log line.
                     if let Err(error) = &result
@@ -390,7 +404,7 @@ impl MainThreadAgent {
                     self.ui_dirty = true;
                     show_result(result, status_text.as_deref());
                 }
-                WorkerResult::Status { result, debug } => {
+                WorkerResult::Status { result, debug, .. } => {
                     self.worker.finish_command();
                     self.latest_debug = Some(*debug);
                     if let Err(error) = result
@@ -398,6 +412,9 @@ impl MainThreadAgent {
                     {
                         self.ui_dirty = true;
                     }
+                }
+                WorkerResult::Restored { .. } if self.worker.is_cancelling_restore() => {
+                    self.finish_cancelled_restore();
                 }
                 // Every parked window is back on screen: only now may the
                 // bundle be swapped and Spaceman relaunch into it.
@@ -409,7 +426,7 @@ impl MainThreadAgent {
                             log_event!("update {version} installed; relaunching");
                             self.worker.stop();
                             termination::allow_next();
-                            return TickOutcome::Quit;
+                            return Some(TickOutcome::Quit);
                         }
                         Err(error) => self.update_failed(&error),
                     }
@@ -421,13 +438,13 @@ impl MainThreadAgent {
                 {
                     self.install_update_on_quit();
                     self.worker.stop();
-                    return TickOutcome::TerminateAppKit;
+                    return Some(TickOutcome::TerminateAppKit);
                 }
                 WorkerResult::Restored { failed: 0, .. } if self.exit_intent.is_some() => {
                     self.install_update_on_quit();
                     self.worker.stop();
                     termination::allow_next();
-                    return TickOutcome::Quit;
+                    return Some(TickOutcome::Quit);
                 }
                 WorkerResult::Restored { failed: 0, .. } => {
                     self.worker.finish_restore();
@@ -450,10 +467,18 @@ impl MainThreadAgent {
                 self.cancel_unavailable_exit();
             }
         }
+    }
+
+    pub fn tick(&mut self) -> TickOutcome {
+        self.check_restart_deadline(Instant::now());
+        if let Some(outcome) = self.drain_results() {
+            return outcome;
+        }
 
         self.drain_controls();
         self.drain_actions();
-        self.tick_window_overlay();
+        self.tick_input();
+        self.tick_command_tab();
 
         if self.worker.is_restoring()
             && !self.worker.is_busy()
@@ -512,12 +537,12 @@ impl MainThreadAgent {
     fn stop_automatic_and_restore(&mut self, kind: RestoreKind) {
         clear_window_operations_failed_error(&mut self.last_error);
         self.automatic = false;
+        self.sync_option_click_guard();
         self.pending_automatic_start = false;
         self.builtin_display.clear_auto_pause();
         self.cancelled.store(true, Ordering::Release);
-        self.hotkeys = None;
-        self.release_hotkey_hold_on_stop();
-        self.hotkey_delivery.clear();
+        self.release_hotkeys();
+        self.sync_command_tab();
         self.pending_inputs.clear();
         self.retile_before_input = false;
         self.gesture_tracker.clear();
@@ -527,6 +552,8 @@ impl MainThreadAgent {
     }
 
     fn cancel_unavailable_exit(&mut self) {
+        self.pending_restart = None;
+        self.resume_after_update = false;
         if self.exit_intent.take() == Some(ExitIntent::Terminate) {
             termination::cancel_pending();
         }
@@ -589,11 +616,17 @@ impl MainThreadAgent {
         }
         self.last_activity = Instant::now();
         self.ui_dirty = true;
+        let queued_before = !self.pending_inputs.is_empty();
         let admitted = self.pending_inputs.push(input);
-        if let Err(error) = admitted {
-            log_event!("{error}");
-            self.last_error = Some(error.into());
-            status_item::set_status(error);
+        match admitted {
+            Ok(()) => self
+                .worker
+                .preempt_for_input(queued_before, &self.cancelled),
+            Err(error) => {
+                log_event!("{error}");
+                self.last_error = Some(error.into());
+                status_item::set_status(error);
+            }
         }
         admitted
     }
@@ -639,7 +672,10 @@ impl MainThreadAgent {
                         self.hover.interrupt();
                     }
                     if let Some(on) = probe.window_overlay {
-                        self.window_overlay.lab = on;
+                        self.input.set_overlay_lab(on);
+                    }
+                    if let Some(on) = probe.command_tab {
+                        self.set_command_tab_lab(on);
                     }
                     if let Some(on) = probe.pause_on_builtin_display {
                         self.set_pause_on_builtin_display(on);
@@ -715,9 +751,10 @@ impl MainThreadAgent {
             last_error: self.last_error.clone(),
             running_shortcuts: self
                 .previous_shortcuts_run()
-                .then(|| self.shortcuts.clone()),
+                .then(|| self.input.shortcuts().clone()),
             shortcut_workspaces: Some(
-                self.hotkey_workspaces
+                self.input
+                    .workspaces()
                     .iter()
                     .copied()
                     .filter(|workspace| workspace.letter().is_some())

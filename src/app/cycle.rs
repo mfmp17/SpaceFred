@@ -187,6 +187,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         );
         if !suppressed {
             self.clear_suppressed_focus();
+            // Only an accepted report reorders the Desk Switcher's history.
+            if focused_is_frontmost && let Some(reported) = focused.as_ref() {
+                self.note_mru_focus(reported);
+            }
             if let Some(workspace) = focus_workspace {
                 if !visible
                     .iter()
@@ -246,8 +250,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         let observation = self
             .backend
-            .snapshot(0, &outputs)
-            .map_err(|error| format!("Observation error: {error}"))?;
+            .snapshot_unless_cancelled(0, &outputs, cancelled)
+            .map_err(|error| format!("Observation error: {error}"))?
+            .ok_or("workspace operation cancelled")?;
         let mut affinity_policy =
             self.freeze_window_affinities(&observation, &visible, server_frames, &parked_before)?;
         self.route_before_reconcile(
@@ -325,6 +330,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.workspaces.remember_focus(workspace, focused);
         }
         self.record_window_memory(server_frames, &observation);
+        self.prune_float_frames();
         // Creation can wake the worker before CG orders the window on screen.
         // Only a recent create/activation on the main thread enables retries.
         let missing_frontmost_window = frontmost.filter(|app| {

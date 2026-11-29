@@ -2,7 +2,7 @@
 // for https://anoma.ly/spaceman/open/, /labs/<slug>, /features/<slug>, and /settings/<pane>.
 //
 // Used by:
-// - website/worker.ts (dynamic Cloudflare Worker responses with per-slug OG metadata)
+// - website/src/worker.ts (dynamic Cloudflare Worker responses with per-slug OG metadata)
 // - website/scripts/prerender.mjs (static HTML pages emitted into dist/)
 // - website/vite.config.ts (local dev server middleware)
 

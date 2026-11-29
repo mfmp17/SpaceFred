@@ -5,6 +5,7 @@ DerivedData/
 target/
 /dist/
 /website/dist/
+/website/worker.ts
 /website/node_modules/
 /.github/release/wrangler/node_modules/
 /website/*.tsbuildinfo

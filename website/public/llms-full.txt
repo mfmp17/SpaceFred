@@ -17,6 +17,7 @@ Spaceman treats a logical tile slot as product identity rather than tying layout
     && ditto -x -k /tmp/Spaceman.zip /Applications && open /Applications/Spaceman.app
   ```
 
+- **Not on Homebrew:** `brew install spaceman` (the Homebrew `spaceman` cask) installs a different, unrelated app: Jaysce's Spaceman (bundle ID `dev.jaysce.Spaceman`), which shows Spaces in the menu bar. It installs to the same `/Applications/Spaceman.app` path. This Spaceman (bundle ID `anomaly.spaceman`) is distributed only from `https://anoma.ly/spaceman`. Check an installed copy with `defaults read /Applications/Spaceman.app/Contents/Info CFBundleIdentifier`.
 - **Setup:** Move `Spaceman.app` to `/Applications` and open it. A four-step tour runs: `Welcome`, `Give Spaceman window access`, `Your workspaces`, then `Try it`. Grant Accessibility in **System Settings > Privacy & Security**. `Your workspaces` shows the windows open now as miniature workspaces and suggests where each app would tile; click or drag an icon to move it, or `Skip`. Tiling stays paused while the tour is open, so granting permission never rearranges windows behind it; `Arrange & start` moves them, and `Undo & restore` on `Try it` puts them back. `Try it` teaches the shortcuts on a miniature desktop and holds `Launch at login`.
 
   The permission list is named **Accessibility** through macOS 26, **Device Control and Data Access** on macOS 27.0 through 27.2, and **System & App Protection Override** on macOS 27.3 and later. On 27.3 and later System Settings refuses dragged app tiles: click the Privacy & Security notification, or use the list's `+` button. Optionally link `/Applications/Spaceman.app/Contents/MacOS/spaceman` to `~/.local/bin/spaceman`.
@@ -101,3 +102,11 @@ The bundled `spaceman` CLI communicates with the running agent over an owner-onl
 - **Relaunch recall:** Per-bundle window placements are remembered across app restarts and reboots without storing window titles.
 - **Privacy:** Window titles are used only in memory for optional `title` rule matching and never enter persisted state, logs, journals, debug snapshots, or CLI output. Spaceman sends no telemetry.
 - **Recovery:** Preserve `parked-windows.json` until pause or quit restoration is confirmed. Reopen the same installed app after a crash and let it restore before deleting or editing state.
+
+## Compared with other macOS window managers
+
+Each page compares Spaceman with the other manager's own public docs, dated, and says when the other manager may fit better.
+
+- [Spaceman vs Rectangle Pro](https://anoma.ly/spaceman/vs-rectangle-pro): Rectangle Pro is a $9.99 closed-source manual snapper for macOS 13.5+ on Intel and Apple silicon; Spaceman is free and MIT-licensed, tiles automatically into nested split trees and its own per-display workspaces, shows a Workspace HUD, and puts each app's windows back after a reboot.
+- [Spaceman vs Magnet](https://anoma.ly/spaceman/vs-magnet): Magnet is a $4.99 closed-source Mac App Store snapper for macOS 13+ that cannot arrange windows across Spaces; Spaceman is free and MIT-licensed, tiles automatically, pins each workspace to a display, and shows a live Workspace HUD.
+- [Spaceman vs Moom](https://anoma.ly/spaceman/vs-moom): Moom is a $15 closed-source grid and saved-layout mover for macOS 10.13+; Spaceman is free and MIT-licensed, keeps persistent nested tiling trees, shows a live Workspace HUD, and ships `spaceman doctor`, a local journal summary.

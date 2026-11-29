@@ -310,6 +310,7 @@ to a command in `spaceman ctl` syntax:
 [shortcuts]
 defaults = true                       # optional (default: true); false registers only these bindings
 modifier = "alt"                      # optional (default: "alt"); every built-in shortcut holds it
+option_click_keep_visible = true      # optional (default: true); Option-clicking another app won't hide the current one
 
 [shortcuts.bindings]
 "alt+left" = "move-direction left"     # replaces macOS's Option+arrow word jump everywhere
@@ -330,6 +331,20 @@ shortcuts add. Bindings are exact chords and don't follow it. Settings › Short
 records each Switch to space shortcut on its own (any chord, or none) and can reset those ten to
 the built-in chords above. Spaceman does not change Mission Control's shortcuts; an enabled system
 shortcut on the same chord is left for macOS, and the row says so.
+
+While any app holds Secure Input (a focused password field, a terminal's Secure Keyboard Entry, a
+password manager), macOS skips every shortcut without `ctrl` or `cmd`, so the default `alt`
+shortcuts pause and the key types its character instead (`Option+1` types `¡`). Pressing `Option`
+then shows a HUD toast naming the app macOS reports, such as
+`⌥ shortcuts paused — Secure Input active (1Password)`; past 1.5 seconds the menu also shows
+`Shortcuts paused by 1Password (Secure Input)` and **Change Shortcut Modifier…**, both gone as soon
+as it ends. `"ctrl+alt"`, `"cmd+alt"`, and `"ctrl+alt+cmd"` keep working through Secure Input.
+
+`option_click_keep_visible` (default `true`, **Settings › Shortcuts › Modifier › Keep app visible on
+Option-click**) stops macOS from hiding the current app on Option-click (and from hiding all other
+apps on Option+Command-click) when clicking another app's window while tiling is enabled. It strips
+only `Option` from cross-app normal/floating window clicks and leaves in-app Option-clicks, menu bar
+items, open menus, the Dock, Control Center, and desktop clicks untouched. Changes apply live.
 
 A chord is one or more modifiers and one key, joined by `+`, in any order and case:
 
@@ -427,7 +442,7 @@ them off Spaceman behaves exactly as if Labs did not exist: no extra shortcuts r
 command changes behavior. Unknown keys are config errors. Settings › Labs lists every switch,
 grouped by what it changes (`Windows`: Scratchpad, Portrait edge rows, Recent focus, Dragged
 floats follow their display, Single-window height, Route every window, Focus follows mouse and Window overlay; `Workspaces`: Swipe switch, Focus empty workspaces on other
-displays, Workspace steps and Four-finger swipe; `Menu bar & HUD`: Physical display order and Menu bar icon style; `Settings`: Activity), and flipping one there
+displays, Workspace steps, Four-finger swipe and ⌘Tab switcher; `Menu bar & HUD`: Physical display order and Menu bar icon style; `Settings`: Activity), and flipping one there
 writes the same key.
 
 ```toml
@@ -446,7 +461,8 @@ single_window_height = false          # optional (default: false); reads setting
 route_all_windows = false             # optional (default: false); reads a route rule's windows = "all"
 menu_bar_icon_style = false           # optional (default: false); reads settings.menu_bar_icon
 focus_follows_mouse = false           # optional (default: false); the tile the pointer rests on takes focus
-window_overlay = false                # optional (default: false); hold Option+Shift for per-window cards
+window_overlay = false                # optional (default: false); hold Option+Shift for a card on the pointed window
+command_tab = false                   # optional (default: false); Command+Tab switches windows across workspaces
 ```
 
 `scratchpad = true` enables the Scratchpad (see [Controls › Scratchpad](controls.md#scratchpad-lab)) and
@@ -503,11 +519,19 @@ two work together without feeding each other. That holds only until the pointer 
 move it away, coming back to that spot is a hover like any other. In Settings it is
 `Labs › Windows › Focus follows mouse`.
 
-`window_overlay = true` shows a card over every visible window while you hold `Option+Shift` alone
-(the `[shortcuts] modifier` and Shift): buttons to float or tile it, pin it, turn its workspace's
-Fullscreen Layout on or off, swap it with a neighbouring tile, or send it to any workspace, all
-without focusing it (see [Controls › Window Overlay](controls.md#window-overlay-lab)). It applies
+`window_overlay = true` dims the window under the pointer and shows a card on it while you hold
+`Option+Shift` alone (the `[shortcuts] modifier` and Shift): chips to send it to a workspace, and
+buttons to float or tile it, pin it, turn its workspace's Fullscreen Layout on or off, or swap it
+with a neighbouring tile, all without focusing it (see [Controls › Window Overlay](controls.md#window-overlay-lab)). It applies
 live. In Settings it is `Labs › Windows › Window overlay`.
+
+`command_tab = true` gives `⌘Tab` and `⌘⇧Tab` to Spaceman while tiling runs: a quick press goes to
+the window you used before this one on any workspace, and holding `⌘` walks every workspace's
+windows (see [Controls › ⌘Tab Switcher](controls.md#tab-switcher-lab)). Spaceman turns the Dock's
+own `⌘Tab` off under a watchdog that turns it back on the moment Spaceman stops, crashes or is
+killed, and gives it back whenever tiling pauses or Settings records a shortcut;
+`spaceman ctl restore-command-tab` gives it back by hand. It applies live. In Settings it is
+`Labs › Workspaces › ⌘Tab switcher`.
 
 `swipe_switch = true` makes Spaceman read `settings.trackpad_swipe` and turns the fixed three-finger
 swipe row in Settings › Shortcuts into the **Swipe to switch workspace** switch (see

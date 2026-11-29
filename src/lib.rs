@@ -9,6 +9,8 @@ pub mod geometry;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod hotkeys;
+#[cfg(target_os = "macos")]
+mod input_supervisor;
 pub mod journal;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -27,6 +29,7 @@ pub mod motion;
 pub mod navigation;
 pub mod observation;
 pub mod onboarding_plan;
+pub mod option_click;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub mod permission_guide;
@@ -42,6 +45,7 @@ pub mod state_file;
 #[allow(unsafe_code)]
 mod status_item;
 pub mod swipe;
+pub mod switcher;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod termination;
@@ -58,8 +62,8 @@ pub fn build_version() -> &'static str {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod url_handler;
-pub mod window_memory;
-pub mod window_overlay;
+pub mod window;
+pub use window::{memory as window_memory, mru as window_mru, overlay as window_overlay};
 pub mod workspace;
 
 pub use geometry::{Axis, Rect};

@@ -1,12 +1,15 @@
 //! Single-process macOS Rune host: runs Rune's AppKit event loop on the main
-//! thread alongside the native status item, updater, winit termination
-//! gate, and a 25 ms `NSTimer` pump in `NSRunLoopCommonModes`.
+//! thread alongside the native status item, updater, winit termination gate,
+//! a zero-polling `CFRunLoopSource` fast-path wake for global hotkeys, and a
+//! 25 ms `NSTimer` periodic pump in `NSRunLoopCommonModes`.
 
 #![allow(unsafe_code)]
 
 use std::{
     cell::{Cell, RefCell},
-    ptr::NonNull,
+    ffi::c_void,
+    ptr::{self, NonNull},
+    sync::Arc,
 };
 
 use block2::RcBlock;
@@ -15,6 +18,9 @@ use objc2::{
     rc::{Retained, autoreleasepool},
 };
 use objc2_app_kit::NSApplication;
+use objc2_core_foundation::{
+    CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext, kCFRunLoopCommonModes,
+};
 use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
 use spaceman::app::{HostCallbacks, MainThreadAgent, PreparedAgent, TICK_INTERVAL, TickOutcome};
 
@@ -26,15 +32,98 @@ struct Launch {
     setup_tour_open: bool,
 }
 
+/// Version-0 `CFRunLoopSource` installed on a run loop so hotkeys wake the loop immediately
+/// without waiting for the 25 ms `NSTimer`.
+struct WakeSource {
+    run_loop: CFRetained<CFRunLoop>,
+    source: CFRetained<CFRunLoopSource>,
+}
+
+impl WakeSource {
+    fn install_on(
+        run_loop: CFRetained<CFRunLoop>,
+        perform: unsafe extern "C-unwind" fn(*mut c_void),
+    ) -> Result<Self, String> {
+        let mut context = CFRunLoopSourceContext {
+            version: 0,
+            info: ptr::null_mut(),
+            retain: None,
+            release: None,
+            copyDescription: None,
+            equal: None,
+            hash: None,
+            schedule: None,
+            cancel: None,
+            perform: Some(perform),
+        };
+        // SAFETY: `context` is a valid version-0 `CFRunLoopSourceContext` with null `info` and
+        // `perform` pointing to a static C-unwind function. `CFRunLoopSourceCreate` copies the
+        // context struct during creation.
+        let source = unsafe { CFRunLoopSource::new(None, 0, &raw mut context) }
+            .ok_or_else(|| "could not create fast-path run loop source".to_owned())?;
+        // SAFETY: `kCFRunLoopCommonModes` is a static Core Foundation mode constant.
+        run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+        Ok(Self { run_loop, source })
+    }
+
+    #[cfg(test)]
+    fn signal(&self) {
+        self.source.signal();
+        self.run_loop.wake_up();
+    }
+}
+
+impl Drop for WakeSource {
+    fn drop(&mut self) {
+        // SAFETY: `kCFRunLoopCommonModes` is a static Core Foundation mode constant.
+        self.run_loop
+            .remove_source(Some(&self.source), unsafe { kCFRunLoopCommonModes });
+        self.source.invalidate();
+    }
+}
+
+/// Owns the main run loop's fast-path `WakeSource` and clears thread-local wake state on drop.
+struct MainWake {
+    _source: WakeSource,
+}
+
+impl MainWake {
+    fn install() -> Result<Self, String> {
+        let main =
+            CFRunLoop::main().ok_or_else(|| "the main run loop is unavailable".to_owned())?;
+        let wake = WakeSource::install_on(main, wake_perform)?;
+        FAST_WAKE.with(|slot| *slot.borrow_mut() = Some(wake.source.clone()));
+        Ok(Self { _source: wake })
+    }
+}
+
+impl Drop for MainWake {
+    fn drop(&mut self) {
+        FAST_WAKE.with(|slot| *slot.borrow_mut() = None);
+        FAST_WAKE_DEFERRED.with(|deferred| deferred.set(false));
+    }
+}
+
 struct PumpState {
     agent: MainThreadAgent,
     window: rune::AppHandle<Ui>,
     timer: Retained<NSTimer>,
+    _wake: MainWake,
+}
+
+impl Drop for PumpState {
+    fn drop(&mut self) {
+        self.timer.invalidate();
+    }
 }
 
 thread_local! {
     static LAUNCH: RefCell<Option<Launch>> = const { RefCell::new(None) };
     static PUMP: RefCell<Option<PumpState>> = const { RefCell::new(None) };
+    static FAST_WAKE: RefCell<Option<CFRetained<CFRunLoopSource>>> = const { RefCell::new(None) };
+    /// Set if the fast-path `CFRunLoopSource` fires while `PUMP` is already mutably borrowed
+    /// (for example inside a nested AppKit run loop). Re-signaled once the outer borrow ends.
+    static FAST_WAKE_DEFERRED: Cell<bool> = const { Cell::new(false) };
     static STARTUP_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Settings › Shortcuts is recording a chord; the next tick holds the hotkeys off.
     static RECORDING_SHORTCUT: Cell<bool> = const { Cell::new(false) };
@@ -188,13 +277,28 @@ pub fn run() -> Result<(), String> {
         false
     });
     let run_result = app.try_run();
-    if let Some(state) = PUMP.with(|slot| slot.borrow_mut().take()) {
-        state.timer.invalidate();
-    }
+    drop(PUMP.with(|slot| slot.borrow_mut().take()));
     if let Some(error) = STARTUP_ERROR.with(|slot| slot.borrow_mut().take()) {
         return Err(error);
     }
     run_result
+}
+
+fn signal_fast_wake() {
+    FAST_WAKE.with(|slot| {
+        if let Ok(guard) = slot.try_borrow()
+            && let Some(source) = guard.as_ref()
+        {
+            source.signal();
+            if let Some(main) = CFRunLoop::main() {
+                main.wake_up();
+            }
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn wake_perform(_info: *mut c_void) {
+    autoreleasepool(|_| run_pump(true));
 }
 
 fn start_main_thread() {
@@ -206,6 +310,15 @@ fn start_main_thread() {
     else {
         return;
     };
+    let wake = match MainWake::install() {
+        Ok(wake) => wake,
+        Err(error) => {
+            STARTUP_ERROR.with(|slot| *slot.borrow_mut() = Some(error));
+            spaceman::app::allow_immediate_termination();
+            window.quit();
+            return;
+        }
+    };
     let settings_window = window.clone();
     let target_window = window.clone();
     let setup_window = window.clone();
@@ -215,7 +328,9 @@ fn start_main_thread() {
             Ok(())
         }),
         open_target: Box::new(move |target| {
-            target_window.update_if(move |ui, _| {
+            target_window.update_if(move |ui, tx| {
+                // A pane change lands in one frame (`Ui::switch_pane`).
+                tx.instant();
                 ui.open_target(target);
                 true
             });
@@ -235,6 +350,7 @@ fn start_main_thread() {
             doc.set_hud(enabled);
             doc.save()
         }),
+        wake_main_loop: Arc::new(signal_fast_wake),
     };
     let agent = match prepared.start_main_thread(callbacks, setup_tour_open) {
         Ok(agent) => agent,
@@ -246,7 +362,7 @@ fn start_main_thread() {
         }
     };
     let block = RcBlock::new(|_: NonNull<NSTimer>| {
-        autoreleasepool(|_| tick_pump());
+        autoreleasepool(|_| run_pump(false));
     });
     // SAFETY: Scheduled on the main thread's run loop; the block touches only main-thread state.
     let timer = unsafe {
@@ -266,39 +382,125 @@ fn start_main_thread() {
             agent,
             window,
             timer,
+            _wake: wake,
         });
     });
 }
 
-fn tick_pump() {
-    let recording = RECORDING_SHORTCUT.with(Cell::get);
-    let practicing = PRACTICING_SHORTCUTS.with(Cell::get) && setup_window_is_key();
-    let saved = SAVED_SHORTCUTS.with(|slot| slot.borrow_mut().take());
-    let outcome = PUMP.with(|slot| {
-        slot.borrow_mut().as_mut().map(|state| {
-            // A table saved by the recorder registers before the recording's hold ends, so
-            // the hotkeys come back once, with the new chord.
-            if let Some(shortcuts) = saved {
-                state.agent.apply_shortcuts(shortcuts);
+enum PumpAttempt {
+    Reentered,
+    Ran(Option<TickOutcome>),
+}
+
+fn run_pump(fast_only: bool) {
+    let attempt = PUMP.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else {
+            if fast_only {
+                FAST_WAKE_DEFERRED.with(|deferred| deferred.set(true));
             }
-            state.agent.hold_hotkeys(recording, practicing);
+            return PumpAttempt::Reentered;
+        };
+        let Some(state) = guard.as_mut() else {
+            return PumpAttempt::Ran(None);
+        };
+        let recording = RECORDING_SHORTCUT.with(Cell::get);
+        let practicing = PRACTICING_SHORTCUTS.with(Cell::get) && setup_window_is_key();
+        let saved =
+            SAVED_SHORTCUTS.with(|slot| slot.try_borrow_mut().ok().and_then(|mut s| s.take()));
+        // A table saved by the recorder registers before the recording's hold ends, so
+        // the hotkeys come back once, with the new chord.
+        if let Some(shortcuts) = saved {
+            state.agent.apply_shortcuts(shortcuts);
+        }
+        state.agent.hold_hotkeys(recording, practicing);
+        PumpAttempt::Ran(Some(if fast_only {
+            state.agent.drain_fast_actions()
+        } else {
             state.agent.tick()
-        })
+        }))
     });
+    let PumpAttempt::Ran(outcome) = attempt else {
+        return;
+    };
+    if handle_outcome(outcome) {
+        return;
+    }
+    if FAST_WAKE_DEFERRED.with(|deferred| deferred.replace(false)) {
+        signal_fast_wake();
+    }
+}
+
+fn handle_outcome(outcome: Option<TickOutcome>) -> bool {
     match outcome {
-        Some(TickOutcome::Continue) | None => {}
+        Some(TickOutcome::Continue) | None => false,
         Some(TickOutcome::Quit) => {
             if let Some(state) = PUMP.with(|slot| slot.borrow_mut().take()) {
-                state.timer.invalidate();
-                state.window.quit();
+                let window = state.window.clone();
+                drop(state);
+                window.quit();
             }
+            true
         }
         Some(TickOutcome::TerminateAppKit) => {
             if let Some(state) = PUMP.with(|slot| slot.borrow_mut().take()) {
-                state.timer.invalidate();
                 drop(state);
             }
             spaceman::app::finish_appkit_termination();
+            true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+
+    use objc2_core_foundation::kCFRunLoopDefaultMode;
+
+    use super::*;
+
+    static TEST_PERFORM_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C-unwind" fn test_perform(_info: *mut c_void) {
+        TEST_PERFORM_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn wake_source_wakes_run_loop_without_waiting_for_timer() {
+        let run_loop = CFRunLoop::current().expect("current thread has a CFRunLoop");
+        let wake = WakeSource::install_on(run_loop, test_perform).expect("wake source installs");
+        let before = TEST_PERFORM_COUNT.load(Ordering::SeqCst);
+
+        let started = Instant::now();
+        wake.signal();
+        // SAFETY: `kCFRunLoopDefaultMode` is a static Core Foundation mode constant.
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, 0.25, true);
+        let elapsed = started.elapsed();
+
+        assert_eq!(TEST_PERFORM_COUNT.load(Ordering::SeqCst), before + 1);
+        assert!(
+            elapsed < Duration::from_millis(25),
+            "expected fast-path wake well under the 25 ms timer, took {elapsed:?}"
+        );
+
+        let source = wake.source.clone();
+        drop(wake);
+        assert!(
+            !source.is_valid(),
+            "dropping WakeSource must invalidate the CFRunLoopSource"
+        );
+    }
+
+    #[test]
+    fn reentrant_fast_pump_defers_instead_of_panicking() {
+        FAST_WAKE_DEFERRED.with(|deferred| deferred.set(false));
+        PUMP.with(|slot| {
+            let _held = slot.borrow_mut();
+            run_pump(true);
+        });
+        assert!(FAST_WAKE_DEFERRED.with(|deferred| deferred.replace(false)));
     }
 }

@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use crate::{Rect, WorkspaceId};
 
 mod doctor;
-pub use doctor::{KindSummary, Summary, human_age, human_duration, short_bundle_name, summarize};
+pub use doctor::{
+    KindSummary, LiveInput, Summary, human_age, human_duration, short_bundle_name, summarize,
+    summarize_with_input,
+};
 
 pub const JOURNAL_FILE: &str = "journal.jsonl";
 pub const ROTATED_JOURNAL_FILE: &str = "journal.jsonl.1";
@@ -101,7 +104,53 @@ pub enum JournalEvent {
     /// The user ran `spaceman ctl wrong` (or Save snapshot) when something looked wrong; a full
     /// snapshot follows.
     MarkedWrong,
+    /// Secure Event Input paused every shortcut without ⌘ or ⌃: it was held for
+    /// [`SECURE_INPUT_LONG`] (`begin`, then `end` with how long), or it swallowed a ⌥ press
+    /// (`blocked`, once per episode). Names the process macOS reports holding it, never a window.
+    SecureInput {
+        state: SecureInputState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    /// macOS turned Spaceman's keyboard tap off, and Spaceman turned it back on.
+    EventTapDisabled {
+        reason: TapDisabledReason,
+    },
     Stop,
+}
+
+/// How long Secure Input must be held before it is journaled as an episode.
+pub const SECURE_INPUT_LONG: Duration = Duration::from_millis(1_500);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecureInputState {
+    Begin,
+    End,
+    /// A ⌥ press reached the focused app instead of a shortcut.
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapDisabledReason {
+    /// Spaceman's main thread held an event for too long (about a second).
+    Timeout,
+    UserInput,
+}
+
+impl TapDisabledReason {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "event_tap_timeout",
+            Self::UserInput => "event_tap_disabled_by_input",
+        }
+    }
 }
 
 /// A hand move this soon after Spaceman placed a window corrects that placement.
@@ -377,8 +426,15 @@ pub fn unix_millis() -> u64 {
 
 /// Append one line to the journal at `path`, rotating it to `rotated` first
 /// when it has outgrown [`MAX_JOURNAL_BYTES`]. Files are owner-only.
+///
+/// The worker and the main thread both append; one at a time, so a rotation never renames a
+/// file another append just created.
 pub fn append(path: &Path, rotated: &Path, line: &JournalLine) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
+    static APPENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _appending = APPENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create journal directory: {error}"))?;

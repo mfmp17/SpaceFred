@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>https://anoma.ly/spaceman/</loc></url>
+  <url><loc>https://anoma.ly/spaceman/vs-rectangle-pro</loc><lastmod>2026-11-28</lastmod></url>
+  <url><loc>https://anoma.ly/spaceman/vs-magnet</loc><lastmod>2026-11-28</lastmod></url>
+  <url><loc>https://anoma.ly/spaceman/vs-moom</loc><lastmod>2026-11-28</lastmod></url>
   <url><loc>https://anoma.ly/spaceman/llms.txt</loc></url>
   <url><loc>https://anoma.ly/spaceman/llms-full.txt</loc></url>
   <url><loc>https://anoma.ly/spaceman/skill.md</loc></url>

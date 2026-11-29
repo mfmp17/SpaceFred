@@ -34,10 +34,12 @@ This file is the current engineering contract. README and `docs/` describe curre
 ## Architecture Map
 
 - `agent/`, `src/app.rs`, `src/app/app_loop.rs`, `src/app/app_loop/`, `src/app/worker.rs`,
-  `src/app/bridge.rs`: single-process Rune host (`spaceman-agent`), owner-only capped logging, 25 ms
-  `NSTimer` foreground pump, action queue, status, restore-before-exit coordination, in-process
+  `src/app/bridge.rs`: single-process Rune host (`spaceman-agent`), owner-only capped logging,
+  `CFRunLoopSource` fast-path wake for global hotkeys plus 25 ms `NSTimer` periodic pump, action
+  queue, status, restore-before-exit coordination, in-process
   Settings window (`General`, `Layout`, `Rules`, `Workspaces`, `Shortcuts`, `Activity`, `Labs`), first-run onboarding
   tour (`agent/src/onboarding.rs`, `agent/src/onboarding/`), non-activating Workspace HUD overlay (`agent/src/hud.rs`),
+  non-activating `⌘Tab` Desk Switcher overlay (`agent/src/switcher/`),
   Playground (`⇧⌘D` / `--playground`), and the worker boundary.
 - `agent/src/controls.rs`, `agent/src/controls/`, `agent/src/design_tokens.rs`: the Settings design
   system — layout tokens (`METRICS`, `WINDOW`, `MODAL`, `KEYS`), `Paint` type roles, cards and
@@ -56,7 +58,7 @@ This file is the current engineering contract. README and `docs/` describe curre
   suggested arrangement — a pure, title-free classifier over the open windows (bundle ID, Launch
   Services category, size, resizability, display width), and the worker's one-shot move of those
   windows, its inventory, and its undo. It never writes a `route` rule.
-- `src/window_memory.rs`, `src/app/memory.rs`: advisory per-bundle placement memory and relaunch
+- `src/window.rs`, `src/window/{memory,mru,overlay}.rs`, `src/app/memory.rs`: advisory per-bundle placement memory and relaunch
   recall (storing local `title` and `AXDocument` in mode-`0600` `window-memory.json`).
   `src/journal.rs`, `src/journal/doctor.rs`, `src/app/journal.rs`: bounded arrangement/anomaly
   journal and the `spaceman doctor` summary.
@@ -68,8 +70,19 @@ This file is the current engineering contract. README and `docs/` describe curre
 - `src/updater.rs`, `src/updater/`: the in-app updater (release-service protocol, HTTPS transport,
   bundle staging, Developer ID verification, swap and relaunch after restoration).
 - `src/hotkeys.rs`, `src/keyboard_layout.rs`: Carbon global shortcut adapters.
+- `src/input_supervisor.rs`, `src/input_supervisor/`: the main thread's keyboard as one pure state
+  machine (`Off`, `Normal`, `SecureInput`, `Held`) over an `InputPort`: hotkey registration and
+  delivery, the key tap's missed-press heal, layout re-registration, Settings' and the setup
+  tour's holds and live `[shortcuts]` tables, Secure Input notices, tap shutdowns, and the Window
+  overlay chord. `src/app/app_loop/input.rs` is its native port and the agent's glue; tests step a
+  fake port and clock in `src/input_supervisor/tests.rs`.
 - `src/macos.rs`, `src/macos/`: Accessibility/Core Graphics observation and writes, display
   discovery, native event monitor, and native handle cache.
+- `src/switcher.rs`, `src/app/app_loop/command_tab.rs`, `src/input_supervisor/symbolic_guard.rs`,
+  `src/macos/symbolic_hotkeys.rs`, `src/macos/switcher_tap.rs`, `src/hotkeys/command_tab.rs`:
+  `[labs] command_tab` — the pure `⌘Tab` session, the main thread's hold on `⌘Tab`, the
+  `pipe()`-EOF watchdog guard (`spaceman-agent --symbolic-hotkey-watchdog`), SkyLight's symbolic
+  hotkeys, the HID tap that is on only while the switcher shows, and Carbon `⌘Tab`.
 - `src/observation.rs`, `src/model.rs`, `src/reconcile.rs`: immutable observations, stable logical slots,
   and conservative physical-window reconciliation.
 - `src/workspace.rs`, `src/runtime.rs`, `src/layout_tree.rs`, `src/layout_tree/`, `src/navigation.rs`:
@@ -138,7 +151,10 @@ This file is the current engineering contract. README and `docs/` describe curre
 - Keep `control.sock` and `control.lock` at mode `0600`, bound under the user's Application Support
   directory, with bounded requests and single-agent locking.
 - Treat `_AXUIElementGetWindow` as private, optional, dynamically resolved compatibility risk. Do not
-  expand private API usage casually or claim Mac App Store support.
+  expand private API usage casually or claim Mac App Store support. SkyLight's
+  `CGSSetSymbolicHotKeyEnabled`/`CGSIsSymbolicHotKeyEnabled` (`src/macos/symbolic_hotkeys.rs`) are the
+  same kind of risk: only `SymbolicHotKeyGuard` turns the Dock's `⌘Tab` off, and only after its
+  watchdog says it is ready; never turn a symbolic hotkey off in tests or on a desk Mac.
 
 ## Thread And FFI Invariants
 
