@@ -14,7 +14,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// while the windows it already owns live elsewhere. None when that app
     /// was already frontmost (the departure guard still names it): Cmd-N tiles
     /// the new window here.
-    pub(super) fn unowned_activation_workspace(
+    pub(in crate::app) fn unowned_activation_workspace(
         &self,
         app: &AppInstanceId,
         visible: &[ResolvedWorkspace],
