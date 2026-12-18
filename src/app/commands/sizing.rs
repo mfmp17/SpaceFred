@@ -11,7 +11,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         direction: ResizeDirection,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let mut start = None;
         let mut written = None;
         let mut rounds = super::super::minimums::learning_rounds(0);
@@ -56,7 +56,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         points: i32,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let mut written = None;
         let mut rounds = super::super::minimums::learning_rounds(0);
         let mut round = 0;
@@ -91,7 +91,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         self.edit_focused_split(
             "balancing",
             outputs,
@@ -115,7 +115,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             &Settings,
             &crate::runtime::WindowMinimums,
         ) -> bool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let status = self
             .try_edit_focused_split(verb, &outputs, cancelled, edit)?
             .map(|(_, status)| status);
@@ -134,7 +134,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             &Settings,
             &crate::runtime::WindowMinimums,
         ) -> bool,
-    ) -> Result<Option<(WorkspaceId, CycleStatus)>, String> {
+    ) -> Result<Option<(WorkspaceId, CycleStatus)>, WorkerError> {
         self.try_edit_focused_split_from(verb, outputs, cancelled, None, edit)
     }
 
@@ -154,7 +154,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             &Settings,
             &crate::runtime::WindowMinimums,
         ) -> bool,
-    ) -> Result<Option<(WorkspaceId, CycleStatus)>, String> {
+    ) -> Result<Option<(WorkspaceId, CycleStatus)>, WorkerError> {
         let (window, workspace) = self.focused_active_workspace(outputs, cancelled, false)?;
         self.workspaces.deck(workspace).require_split(verb)?;
         let settings = self.layout_settings(output_for(&self.workspaces, workspace, outputs));

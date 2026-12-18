@@ -4,7 +4,7 @@ type DirectAction = fn(
     &mut WorkspaceRuntime<FakeBackend>,
     macos::DisplayOutputs,
     &AtomicBool,
-) -> Result<CycleStatus, String>;
+) -> Result<CycleStatus, WorkerError>;
 
 fn actions() -> Vec<(WorkerAction, DirectAction)> {
     vec![
@@ -31,6 +31,7 @@ fn actions() -> Vec<(WorkerAction, DirectAction)> {
         (WorkerAction::CycleFocusPrevious, |r, o, c| {
             r.cycle_focus_previous(o, c)
         }),
+        (WorkerAction::FocusRecent, |r, o, c| r.focus_recent(o, c)),
         (WorkerAction::Focus(Direction::Right), |r, o, c| {
             r.focus_relative(Direction::Right, o, c)
         }),
@@ -81,12 +82,12 @@ fn fixture() -> WorkspaceRuntime<FakeBackend> {
 
 fn compare_dispatch(
     command: WorkerCommand,
-    direct: impl FnOnce(&mut WorkspaceRuntime<FakeBackend>) -> Result<CycleStatus, String>,
+    direct: impl FnOnce(&mut WorkspaceRuntime<FakeBackend>) -> Result<CycleStatus, WorkerError>,
 ) {
     let mut dispatched = fixture();
     let mut expected = fixture();
     let expected_result = direct(&mut expected);
-    let Some(WorkerResult::Status { result, debug, .. }) =
+    let Some(WorkerResult::Status { result, .. }) =
         dispatched.execute(command, &AtomicBool::new(false))
     else {
         panic!("an action or gesture must return status, including on failure")
@@ -103,6 +104,12 @@ fn compare_dispatch(
         expected.backend.workspace_state
     );
     assert_eq!(dispatched.backend.calls, expected.backend.calls);
+    let Some(WorkerResult::Debug(Some(debug))) = dispatched.execute(
+        WorkerCommand::Debug(Some(outputs())),
+        &AtomicBool::new(false),
+    ) else {
+        panic!("WorkerCommand::Debug must return live debug state");
+    };
     assert_eq!(
         serde_json::to_value(debug).unwrap(),
         serde_json::to_value(expected.debug_state(&outputs())).unwrap()
@@ -218,6 +225,7 @@ fn control_acknowledgements_name_each_queued_action() {
             "move app to workspace 6 queued",
             "focus cycle queued",
             "reverse focus cycle queued",
+            "focus recent queued",
             "focus queued",
             "directional move queued",
             "layout toggle queued",

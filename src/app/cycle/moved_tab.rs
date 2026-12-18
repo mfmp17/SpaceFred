@@ -55,7 +55,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         server_frames: &HashMap<u32, crate::Rect>,
         onscreen: &mut Option<Option<HashMap<u32, crate::Rect>>>,
     ) -> Option<WorkspaceId> {
-        if self.departed_tiles.is_empty() {
+        if self.departed_tiles.is_empty() || !self.has_positive_tab_evidence(&incoming.id, None) {
             return None;
         }
         let now = self.backend.now();

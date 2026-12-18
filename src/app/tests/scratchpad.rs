@@ -37,7 +37,7 @@ fn scratchpad_runtime(config: Config) -> WorkspaceRuntime<FakeBackend> {
 fn run(
     runtime: &mut WorkspaceRuntime<FakeBackend>,
     action: WorkerAction,
-) -> Result<CycleStatus, String> {
+) -> Result<CycleStatus, WorkerError> {
     match runtime.execute(
         WorkerCommand::Action(action, outputs()),
         &AtomicBool::new(false),
@@ -50,14 +50,14 @@ fn run(
 fn scratchpad(
     runtime: &mut WorkspaceRuntime<FakeBackend>,
     command: ScratchpadCommand,
-) -> Result<CycleStatus, String> {
+) -> Result<CycleStatus, WorkerError> {
     run(runtime, WorkerAction::Scratchpad(command))
 }
 
-fn error(result: Result<CycleStatus, String>) -> String {
+fn error(result: Result<CycleStatus, WorkerError>) -> String {
     match result {
         Ok(_) => panic!("expected an error"),
-        Err(error) => error,
+        Err(error) => error.to_string(),
     }
 }
 

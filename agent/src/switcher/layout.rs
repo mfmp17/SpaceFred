@@ -1,26 +1,35 @@
-//! Pure 2D geometry for the Desk Switcher: maps a `UiSwitcherSnapshot` into deterministic
-//! canvas-local rectangles for every display section, workspace desk card, tiled window (via
-//! `hud::grow::scale_tile_in`), Fullscreen stack chip and floating chip, plus exact target rects
-//! for the springing focus ring.
+//! Pure 2D geometry for the Desk Switcher's desk row: maps a `UiSwitcherSnapshot` into
+//! deterministic canvas rectangles for every workspace desk capsule (side by side per display,
+//! displays a wider gap apart), each tiled window straight on the glass (via
+//! `hud::grow::scale_tile_in`, [`DESK_INSET`] from every edge and [`TILE_GAP`] apart) and
+//! Fullscreen stack chip, and, [`FLOAT_BREATH`] past the last desk, one round orb per floating
+//! window (one row up to three, then two rows, the last orb a `+N` past [`ORB_MAX_COLS`]
+//! columns), plus exact targets for the springing focus ring and the drop targets a drag aims at.
+//! Every rectangle is in one canvas space, so a window that moves desks, or floats, flies there.
 
 use spaceman::{
     SlotId, WorkspaceId,
     app::{
-        UiSwitcherDisplay, UiSwitcherFloat, UiSwitcherSelection, UiSwitcherSnapshot,
-        UiSwitcherTile, UiSwitcherWorkspace, hud_preview_rect,
+        UiSwitcherDisplay, UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherTile,
+        UiSwitcherWorkspace, hud_preview_rect,
     },
     window_mru::SwitchWindowTarget,
 };
 
 use super::look::{
-    CARD_GAP, CARD_H, CARD_W, DISPLAY_GAP, DISPLAY_LABEL_GAP, DISPLAY_LABEL_H, FLOAT_CHIP_W,
-    FLOAT_GAP, FLOAT_H, FLOAT_RADIUS, FLOAT_TOP_GAP, HEADER_GAP, HEADER_H, MAX_CARDS_PER_ROW,
-    PORTRAIT_CARD_W, ROW_GAP, SCREEN_INSET, SCREEN_RADIUS, STACK_CHIP_GAP, STACK_CHIP_H,
-    STACK_CHIP_RADIUS, STACK_CHIP_W, TILE_GAP, TILE_RADIUS,
+    BADGE_AT, BADGE_D, CARD_GAP, DESK_INSET, DESK_RADIUS, DISPLAY_GAP, DOCK_MAX_W, FLOAT_BREATH,
+    LANDSCAPE_W, MAX_CARDS_PER_ROW, ORB_GAP, ORB_MAX_COLS, ORB_ONE_ROW, ORB_RADIUS, ORB_SIZE,
+    ROW_GAP, SCREEN_H, STACK_CHIP_GAP, STACK_CHIP_H, STACK_CHIP_RADIUS, STACK_CHIP_W, TILE_GAP,
+    TILE_RADIUS,
 };
 use crate::hud::grow;
 
-/// Exact canvas-local rectangle and corner radius for the springing selection focus ring.
+/// A portrait display's desk: the landscape one turned on its side at the same height.
+pub const PORTRAIT_W: f32 = SCREEN_H * SCREEN_H / LANDSCAPE_W;
+/// Even a portrait desk holds its corner badge as far from its far edge as from its near one.
+const _: () = assert!(BADGE_AT + BADGE_D <= PORTRAIT_W - BADGE_AT);
+
+/// Exact canvas rectangle and corner radius for the springing selection focus ring.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RingTarget {
     pub x: f32,
@@ -30,162 +39,239 @@ pub struct RingTarget {
     pub radius: f32,
 }
 
-/// One laid-out split tile inside a desk screen (coordinates relative to the screen's top-left).
+/// One miniature window (a split tile, or a Fullscreen stack chip) in canvas space.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TileBox {
     pub slot: u64,
+    /// Its window number: the tile's identity across desks, so a moved window flies.
+    pub window: Option<u32>,
     pub bundle: Option<String>,
-    pub rank: Option<usize>,
-    pub active: bool,
     pub rect: [f32; 4],
 }
 
-/// One window chip inside a multi-window Fullscreen stack deck (coordinates relative to the
-/// screen's top-left).
-#[derive(Clone, Debug, PartialEq)]
-pub struct StackChipBox {
-    pub slot: u64,
-    pub bundle: Option<String>,
-    pub rank: Option<usize>,
-    pub active: bool,
-    pub rect: [f32; 4],
-}
-
-/// What sits inside a workspace desk screen.
+/// What sits inside a workspace desk capsule.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CardContent {
     Split(Vec<TileBox>),
     FullscreenSingle(TileBox),
     FullscreenDeck {
         hero_rect: [f32; 4],
-        chips: Vec<StackChipBox>,
+        front_slot: Option<u64>,
+        chips: Vec<TileBox>,
     },
     Empty,
 }
 
-/// One floating or Scratchpad window chip nestled under a workspace card (coordinates relative to
-/// the card unit's top-left).
-#[derive(Clone, Debug, PartialEq)]
-pub struct FloatChipBox {
-    pub window_id: u32,
-    pub bundle: Option<String>,
-    pub rank: Option<usize>,
-    pub active: bool,
-    pub labeled: bool,
-    pub rect: [f32; 4],
-}
-
-/// One workspace desk card unit (header + miniature screen + optional floating chips).
+/// One workspace desk: its Liquid Glass capsule and what it holds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CardLayout {
     pub workspace: WorkspaceId,
-    pub visible: bool,
-    pub fullscreen: bool,
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub screen_y: f32,
-    pub screen_h: f32,
+    /// The capsule, `[x, y, w, h]`.
+    pub screen: [f32; 4],
     pub content: CardContent,
-    pub floats: Vec<FloatChipBox>,
-    pub total_h: f32,
 }
 
-/// One display's section of workspace desk cards.
+impl CardLayout {
+    /// Where its corner badge's top-left sits: centred on the capsule's corner arc centre.
+    #[must_use]
+    pub fn badge_origin(&self) -> (f32, f32) {
+        let [x, y, ..] = self.screen;
+        (x + super::look::BADGE_AT, y + super::look::BADGE_AT)
+    }
+}
+
+/// One floating or Scratchpad window's orb, in canvas space.
 #[derive(Clone, Debug, PartialEq)]
-pub struct DisplayLayout {
-    /// 1-based display number (`Display 1`, `Display 2`, ...).
-    pub number: usize,
-    pub label_y: Option<f32>,
-    pub visible: Option<WorkspaceId>,
-    pub cards: Vec<CardLayout>,
+pub struct FloatBox {
+    pub window_id: u32,
+    pub workspace: WorkspaceId,
+    pub bundle: Option<String>,
+    pub rect: [f32; 4],
 }
 
-/// Complete laid-out cards canvas for a switcher snapshot.
+/// The float orbs past the last desk. With nothing floating it exists only while dragging, as
+/// one empty drop orb.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FloatSection {
+    /// Where a drop floats a window: from halfway across the breath to the last orb, the row's
+    /// whole height.
+    pub zone: [f32; 4],
+    pub orbs: Vec<FloatBox>,
+    /// The `+N` orb standing for floats past the last column, and how many it holds.
+    pub more: Option<([f32; 4], usize)>,
+    /// The empty drop orb a drag opens when nothing floats.
+    pub pocket: Option<[f32; 4]>,
+}
+
+impl FloatSection {
+    /// No windows float: this is the drag's drop orb.
+    #[must_use]
+    pub fn is_pocket(&self) -> bool {
+        self.pocket.is_some()
+    }
+}
+
+/// The laid-out desk row for a switcher snapshot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CanvasLayout {
     pub width: f32,
     pub height: f32,
-    pub displays: Vec<DisplayLayout>,
+    pub cards: Vec<CardLayout>,
+    pub floats: Option<FloatSection>,
+    /// How much of `width` is a drag's drop orb, so the row grows only rightward for it.
+    pub pocket_w: f32,
     ring_targets: Vec<(UiSwitcherSelection, RingTarget)>,
 }
 
+/// Where a dragged window would land.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DropTarget {
+    /// The workspace's desk: tiled there.
+    Desk(WorkspaceId),
+    /// The float orbs: floating, on its own workspace.
+    Float,
+}
+
 impl CanvasLayout {
-    /// Builds the complete 2D layout for `snapshot`.
+    /// Builds the desk row for `snapshot`; `pocket` opens an empty drop orb (while dragging)
+    /// when no window floats.
     #[must_use]
-    pub fn build(snapshot: &UiSwitcherSnapshot, hair: f32) -> Self {
-        let non_empty: Vec<&UiSwitcherDisplay> = snapshot
+    pub fn build(snapshot: &UiSwitcherSnapshot, pocket: bool) -> Self {
+        let shown: Vec<&UiSwitcherDisplay> = snapshot
             .displays
             .iter()
             .filter(|display| !display.workspaces.is_empty())
             .collect();
-        let multi_display = non_empty.len() >= 2;
-        let mut displays = Vec::with_capacity(non_empty.len());
-        let mut ring_targets = Vec::new();
-        let mut cursor_y = 0.0_f32;
-        let mut max_w = 0.0_f32;
+        let sizes: Vec<(f32, f32)> = shown.iter().map(|display| block_size(display)).collect();
+        let side_by_side = sizes.iter().map(|(w, _)| w).sum::<f32>()
+            + DISPLAY_GAP * sizes.len().saturating_sub(1) as f32
+            <= DOCK_MAX_W;
 
-        for (index, display) in non_empty.iter().enumerate() {
+        let mut layout = Self {
+            width: 0.0,
+            height: 0.0,
+            cards: Vec::new(),
+            floats: None,
+            pocket_w: 0.0,
+            ring_targets: Vec::new(),
+        };
+        let (mut x, mut y) = (0.0_f32, 0.0_f32);
+        for (index, (display, (block_w, block_h))) in shown.iter().zip(&sizes).enumerate() {
             if index > 0 {
-                cursor_y += DISPLAY_GAP;
-            }
-            let label_y = if multi_display {
-                let y = cursor_y;
-                cursor_y += DISPLAY_LABEL_H + DISPLAY_LABEL_GAP;
-                Some(y)
-            } else {
-                None
-            };
-            let card_w = if display.portrait {
-                PORTRAIT_CARD_W
-            } else {
-                CARD_W
-            };
-            let mut cards = Vec::with_capacity(display.workspaces.len());
-            for (row_index, chunk) in display.workspaces.chunks(MAX_CARDS_PER_ROW).enumerate() {
-                if row_index > 0 {
-                    cursor_y += ROW_GAP;
+                if side_by_side {
+                    x += DISPLAY_GAP;
+                } else {
+                    y += DISPLAY_GAP;
                 }
-                let mut cursor_x = 0.0_f32;
-                let mut row_h = 0.0_f32;
-                for (col_index, ws) in chunk.iter().enumerate() {
-                    if col_index > 0 {
-                        cursor_x += CARD_GAP;
-                    }
-                    let card = layout_card(
-                        ws,
-                        display.visible == Some(ws.workspace),
-                        display.portrait,
-                        cursor_x,
-                        cursor_y,
-                        card_w,
-                        hair,
-                        &mut ring_targets,
-                    );
-                    row_h = row_h.max(card.total_h);
-                    cursor_x += card_w;
-                    cards.push(card);
-                }
-                max_w = max_w.max(cursor_x);
-                cursor_y += row_h;
             }
-            displays.push(DisplayLayout {
-                number: index + 1,
-                label_y,
-                visible: display.visible,
-                cards,
-            });
+            layout.place_cards(display, x, y);
+            if side_by_side {
+                x += block_w;
+                layout.height = layout.height.max(*block_h);
+                layout.width = x;
+            } else {
+                y += block_h;
+                layout.width = layout.width.max(*block_w);
+                layout.height = y;
+            }
         }
+        layout.width = layout.width.max(LANDSCAPE_W);
+        layout.height = layout.height.max(SCREEN_H);
 
-        Self {
-            width: max_w.max(CARD_W),
-            height: cursor_y,
-            displays,
-            ring_targets,
+        let floating: Vec<FloatBox> = shown
+            .iter()
+            .flat_map(|display| &display.workspaces)
+            .flat_map(|ws| {
+                ws.floating.iter().map(|float| FloatBox {
+                    window_id: float.window_id,
+                    workspace: ws.workspace,
+                    bundle: float.bundle.clone(),
+                    rect: [0.0; 4],
+                })
+            })
+            .collect();
+        if !floating.is_empty() || pocket {
+            let before = layout.width;
+            layout.float_section(floating);
+            if layout.floats.as_ref().is_some_and(FloatSection::is_pocket) {
+                layout.pocket_w = layout.width - before;
+            }
+        }
+        layout
+    }
+
+    fn place_cards(&mut self, display: &UiSwitcherDisplay, x0: f32, y0: f32) {
+        let width = screen_width(display.portrait);
+        let mut y = y0;
+        for (row, chunk) in display.workspaces.chunks(MAX_CARDS_PER_ROW).enumerate() {
+            if row > 0 {
+                y += SCREEN_H + ROW_GAP;
+            }
+            let mut x = x0;
+            for workspace in chunk {
+                let card = self.layout_card(workspace, display.portrait, x, y, width);
+                x += width + CARD_GAP;
+                self.cards.push(card);
+            }
         }
     }
 
-    /// Exact canvas-local rectangle and corner radius for `selection`, if present.
+    /// One orb per float, centred on the row's height: one row of up to [`ORB_ONE_ROW`], else a
+    /// two-row grid, its last orb a `+N` once more would pass [`ORB_MAX_COLS`] columns. With
+    /// nothing floating, one empty drop orb.
+    fn float_section(&mut self, mut orbs: Vec<FloatBox>) {
+        let x0 = self.width + FLOAT_BREATH;
+        let cell = ORB_SIZE + ORB_GAP;
+        let capacity = 2 * ORB_MAX_COLS;
+        let hidden = if orbs.len() > capacity {
+            orbs.split_off(capacity - 1)
+        } else {
+            Vec::new()
+        };
+        let slots = (orbs.len() + usize::from(!hidden.is_empty())).max(1);
+        let rows = if slots <= ORB_ONE_ROW { 1 } else { 2 };
+        let cols = slots.div_ceil(rows);
+        let block_h = rows as f32 * ORB_SIZE + (rows - 1) as f32 * ORB_GAP;
+        let top = (self.height - block_h) / 2.0;
+        let at = |index: usize| {
+            [
+                x0 + (index % cols) as f32 * cell,
+                top + (index / cols) as f32 * cell,
+                ORB_SIZE,
+                ORB_SIZE,
+            ]
+        };
+        for (index, orb) in orbs.iter_mut().enumerate() {
+            orb.rect = at(index);
+            self.ring(
+                orb.workspace,
+                Some(SwitchWindowTarget::Window(orb.window_id)),
+                ring_of(orb.rect, ORB_RADIUS),
+            );
+        }
+        let more = (!hidden.is_empty()).then(|| (at(orbs.len()), hidden.len()));
+        if let Some((rect, _)) = more {
+            for orb in &hidden {
+                self.ring(
+                    orb.workspace,
+                    Some(SwitchWindowTarget::Window(orb.window_id)),
+                    ring_of(rect, ORB_RADIUS),
+                );
+            }
+        }
+        let pocket = orbs.is_empty().then(|| at(0));
+        let right = x0 + cols as f32 * ORB_SIZE + (cols - 1) as f32 * ORB_GAP;
+        let left = x0 - FLOAT_BREATH / 2.0;
+        self.floats = Some(FloatSection {
+            zone: [left, 0.0, right - left, self.height],
+            orbs,
+            more,
+            pocket,
+        });
+        self.width = right;
+    }
+
+    /// Exact canvas rectangle and corner radius for `selection`, if present.
     #[must_use]
     pub fn focus_ring_for(&self, selection: UiSwitcherSelection) -> Option<RingTarget> {
         self.ring_targets
@@ -194,8 +280,7 @@ impl CanvasLayout {
             .map(|(_, rect)| *rect)
     }
 
-    /// The workspace-only fallback ring (its miniature desk screen) if a specific target wasn't
-    /// listed individually.
+    /// The workspace's whole desk, for a selection with no window of its own listed.
     #[must_use]
     pub fn screen_ring_for(&self, workspace: WorkspaceId) -> Option<RingTarget> {
         self.focus_ring_for(UiSwitcherSelection {
@@ -203,285 +288,171 @@ impl CanvasLayout {
             target: None,
         })
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn layout_card(
-    ws: &UiSwitcherWorkspace,
-    visible: bool,
-    portrait: bool,
-    x: f32,
-    y: f32,
-    card_w: f32,
-    hair: f32,
-    ring_targets: &mut Vec<(UiSwitcherSelection, RingTarget)>,
-) -> CardLayout {
-    let screen_y = y + HEADER_H + HEADER_GAP;
-    let screen_h = CARD_H;
-    let inner_w = card_w - 2.0 * hair - 2.0 * SCREEN_INSET;
-    let inner_h = screen_h - 2.0 * hair - 2.0 * SCREEN_INSET;
-    let preview = hud_preview_rect(portrait);
-
-    // Every workspace registers its whole screen as the target for `target: None`.
-    ring_targets.push((
-        UiSwitcherSelection {
-            workspace: ws.workspace,
-            target: None,
-        },
-        RingTarget {
-            x,
-            y: screen_y,
-            w: card_w,
-            h: screen_h,
-            radius: SCREEN_RADIUS,
-        },
-    ));
-
-    let content = if ws.tiles.is_empty() {
-        CardContent::Empty
-    } else if ws.fullscreen && ws.tiles.len() == 1 {
-        let tile = &ws.tiles[0];
-        let rect = [
-            SCREEN_INSET + TILE_GAP,
-            SCREEN_INSET + TILE_GAP,
-            inner_w - 2.0 * TILE_GAP,
-            inner_h - 2.0 * TILE_GAP,
-        ];
-        register_slot_ring(
-            ring_targets,
-            ws.workspace,
-            tile.tile.key,
-            x + rect[0],
-            screen_y + rect[1],
-            rect[2],
-            rect[3],
-            TILE_RADIUS,
-        );
-        CardContent::FullscreenSingle(tile_box(tile, rect))
-    } else if ws.fullscreen {
-        layout_fullscreen_deck(ws, x, screen_y, inner_w, inner_h, ring_targets)
-    } else {
-        let boxes = ws
-            .tiles
+    /// What a drag at canvas point `(x, y)` aims at: the float orbs float the window, a desk
+    /// tiles it there. A miss by a few points still counts, so a drop on an edge isn't lost.
+    #[must_use]
+    pub fn drop_at(&self, x: f32, y: f32) -> Option<DropTarget> {
+        const SLACK: f32 = 5.0;
+        let inside = |[rx, ry, rw, rh]: [f32; 4]| {
+            x >= rx - SLACK && x <= rx + rw + SLACK && y >= ry - SLACK && y <= ry + rh + SLACK
+        };
+        if self
+            .floats
+            .as_ref()
+            .is_some_and(|floats| inside(floats.zone))
+        {
+            return Some(DropTarget::Float);
+        }
+        self.cards
             .iter()
-            .map(|tile| {
-                let (tx, ty, tw, th) = grow::scale_tile_in(
-                    tile.tile.rect,
-                    preview,
-                    SCREEN_INSET,
-                    inner_w,
-                    inner_h,
-                    TILE_GAP,
-                    12.0,
-                );
-                register_slot_ring(
-                    ring_targets,
-                    ws.workspace,
-                    tile.tile.key,
-                    x + tx,
-                    screen_y + ty,
-                    tw,
-                    th,
-                    TILE_RADIUS,
-                );
-                tile_box(tile, [tx, ty, tw, th])
-            })
-            .collect();
-        CardContent::Split(boxes)
-    };
-
-    let (floats, floats_h) = layout_floats(
-        &ws.floating,
-        ws.workspace,
-        x,
-        screen_y,
-        card_w,
-        ring_targets,
-    );
-    let total_h = HEADER_H + HEADER_GAP + screen_h + floats_h;
-
-    CardLayout {
-        workspace: ws.workspace,
-        visible,
-        fullscreen: ws.fullscreen,
-        x,
-        y,
-        width: card_w,
-        screen_y,
-        screen_h,
-        content,
-        floats,
-        total_h,
+            .find(|card| inside(card.screen))
+            .map(|card| DropTarget::Desk(card.workspace))
     }
-}
 
-fn layout_fullscreen_deck(
-    ws: &UiSwitcherWorkspace,
-    card_x: f32,
-    screen_y: f32,
-    inner_w: f32,
-    inner_h: f32,
-    ring_targets: &mut Vec<(UiSwitcherSelection, RingTarget)>,
-) -> CardContent {
-    const DECK_GAP: f32 = 5.0;
-    const TOP_LEDGE: f32 = 3.0;
-    let hero_x = SCREEN_INSET + TILE_GAP;
-    let hero_y = SCREEN_INSET + TOP_LEDGE + TILE_GAP;
-    let hero_w = inner_w - 2.0 * TILE_GAP;
-    let hero_h = (inner_h - TOP_LEDGE - 2.0 * TILE_GAP - DECK_GAP - STACK_CHIP_H).max(24.0);
-    let chips_y = hero_y + hero_h + DECK_GAP;
-    let count = ws.tiles.len();
-    let max_total = hero_w;
-    let chip_w = if count == 0 {
-        STACK_CHIP_W
-    } else {
-        let natural =
-            count as f32 * STACK_CHIP_W + (count.saturating_sub(1)) as f32 * STACK_CHIP_GAP;
-        if natural <= max_total {
+    fn layout_card(
+        &mut self,
+        ws: &UiSwitcherWorkspace,
+        portrait: bool,
+        x: f32,
+        y: f32,
+        width: f32,
+    ) -> CardLayout {
+        let screen = [x, y, width, SCREEN_H];
+        let inner_w = width - 2.0 * DESK_INSET;
+        let inner_h = SCREEN_H - 2.0 * DESK_INSET;
+        let preview = hud_preview_rect(portrait);
+        let workspace = ws.workspace;
+        self.ring(workspace, None, ring_of(screen, DESK_RADIUS));
+
+        let content = if ws.tiles.is_empty() {
+            CardContent::Empty
+        } else if ws.fullscreen && ws.tiles.len() == 1 {
+            let rect = [x + DESK_INSET, y + DESK_INSET, inner_w, inner_h];
+            CardContent::FullscreenSingle(self.tile(workspace, &ws.tiles[0], rect, TILE_RADIUS))
+        } else if ws.fullscreen {
+            self.fullscreen_deck(ws, x, y, inner_w, inner_h)
+        } else {
+            // `scale_tile_in` pads every tile by its gap on all four sides: widen the area by
+            // half a gap all round so tiles on an edge sit exactly `DESK_INSET` in, concentric
+            // with the capsule, and neighbours exactly `TILE_GAP` apart.
+            let half = TILE_GAP / 2.0;
+            CardContent::Split(
+                ws.tiles
+                    .iter()
+                    .map(|tile| {
+                        let (tx, ty, tw, th) = grow::scale_tile_in(
+                            tile.tile.rect,
+                            preview,
+                            DESK_INSET - half,
+                            inner_w + TILE_GAP,
+                            inner_h + TILE_GAP,
+                            half,
+                            12.0,
+                        );
+                        let rect = [x + tx, y + ty, tw, th];
+                        self.tile(workspace, tile, rect, TILE_RADIUS)
+                    })
+                    .collect(),
+            )
+        };
+        CardLayout {
+            workspace,
+            screen,
+            content,
+        }
+    }
+
+    fn fullscreen_deck(
+        &mut self,
+        ws: &UiSwitcherWorkspace,
+        card_x: f32,
+        card_y: f32,
+        inner_w: f32,
+        inner_h: f32,
+    ) -> CardContent {
+        let hero_x = card_x + DESK_INSET;
+        let hero_y = card_y + DESK_INSET;
+        let hero_w = inner_w;
+        let hero_h = (inner_h - TILE_GAP - STACK_CHIP_H).max(24.0);
+        let chips_y = hero_y + hero_h + TILE_GAP;
+        let count = ws.tiles.len();
+        let gaps = count.saturating_sub(1) as f32 * STACK_CHIP_GAP;
+        let natural = count as f32 * STACK_CHIP_W + gaps;
+        let chip_w = if natural <= hero_w {
             STACK_CHIP_W
         } else {
-            ((max_total - (count.saturating_sub(1)) as f32 * STACK_CHIP_GAP) / count as f32)
-                .max(14.0)
+            ((hero_w - gaps) / count.max(1) as f32).max(12.0)
+        };
+        let row_w = count as f32 * chip_w + gaps;
+        let start_x = hero_x + ((hero_w - row_w) / 2.0).max(0.0);
+        let chips = ws
+            .tiles
+            .iter()
+            .enumerate()
+            .map(|(index, tile)| {
+                let rect = [
+                    start_x + index as f32 * (chip_w + STACK_CHIP_GAP),
+                    chips_y,
+                    chip_w,
+                    STACK_CHIP_H,
+                ];
+                self.tile(ws.workspace, tile, rect, STACK_CHIP_RADIUS)
+            })
+            .collect();
+        CardContent::FullscreenDeck {
+            hero_rect: [hero_x, hero_y, hero_w, hero_h],
+            front_slot: ws.front_tile,
+            chips,
         }
-    };
-    let row_w = count as f32 * chip_w + (count.saturating_sub(1)) as f32 * STACK_CHIP_GAP;
-    let start_x = hero_x + ((hero_w - row_w) / 2.0).max(0.0);
-
-    let chips = ws
-        .tiles
-        .iter()
-        .enumerate()
-        .map(|(index, tile)| {
-            let cx = start_x + index as f32 * (chip_w + STACK_CHIP_GAP);
-            let rect = [cx, chips_y, chip_w, STACK_CHIP_H];
-            register_slot_ring(
-                ring_targets,
-                ws.workspace,
-                tile.tile.key,
-                card_x + cx,
-                screen_y + chips_y,
-                chip_w,
-                STACK_CHIP_H,
-                STACK_CHIP_RADIUS,
-            );
-            StackChipBox {
-                slot: tile.tile.key,
-                bundle: tile.tile.bundle.clone(),
-                rank: tile.rank,
-                active: tile.active,
-                rect,
-            }
-        })
-        .collect();
-
-    CardContent::FullscreenDeck {
-        hero_rect: [hero_x, hero_y, hero_w, hero_h],
-        chips,
-    }
-}
-
-fn layout_floats(
-    floating: &[UiSwitcherFloat],
-    workspace: WorkspaceId,
-    card_x: f32,
-    screen_y: f32,
-    card_w: f32,
-    ring_targets: &mut Vec<(UiSwitcherSelection, RingTarget)>,
-) -> (Vec<FloatChipBox>, f32) {
-    if floating.is_empty() {
-        return (Vec::new(), 0.0);
-    }
-    let start_y = CARD_H + FLOAT_TOP_GAP;
-    if floating.len() == 1 {
-        let float = &floating[0];
-        let rect = [0.0, start_y, card_w, FLOAT_H];
-        ring_targets.push((
-            UiSwitcherSelection {
-                workspace,
-                target: Some(SwitchWindowTarget::Window(float.window_id)),
-            },
-            RingTarget {
-                x: card_x,
-                y: screen_y + start_y,
-                w: card_w,
-                h: FLOAT_H,
-                radius: FLOAT_RADIUS,
-            },
-        ));
-        return (
-            vec![FloatChipBox {
-                window_id: float.window_id,
-                bundle: float.bundle.clone(),
-                rank: float.rank,
-                active: float.active,
-                labeled: true,
-                rect,
-            }],
-            FLOAT_TOP_GAP + FLOAT_H,
-        );
     }
 
-    let per_row = (((card_w + FLOAT_GAP) / (FLOAT_CHIP_W + FLOAT_GAP)).floor() as usize).max(1);
-    let mut chips = Vec::with_capacity(floating.len());
-    let mut max_bottom = start_y;
-    for (index, float) in floating.iter().enumerate() {
-        let row = index / per_row;
-        let col = index % per_row;
-        let fx = col as f32 * (FLOAT_CHIP_W + FLOAT_GAP);
-        let fy = start_y + row as f32 * (FLOAT_H + FLOAT_GAP);
-        let rect = [fx, fy, FLOAT_CHIP_W, FLOAT_H];
-        ring_targets.push((
-            UiSwitcherSelection {
-                workspace,
-                target: Some(SwitchWindowTarget::Window(float.window_id)),
-            },
-            RingTarget {
-                x: card_x + fx,
-                y: screen_y + fy,
-                w: FLOAT_CHIP_W,
-                h: FLOAT_H,
-                radius: FLOAT_RADIUS,
-            },
-        ));
-        max_bottom = max_bottom.max(fy + FLOAT_H);
-        chips.push(FloatChipBox {
-            window_id: float.window_id,
-            bundle: float.bundle.clone(),
-            rank: float.rank,
-            active: float.active,
-            labeled: false,
-            rect,
-        });
-    }
-    (chips, max_bottom - CARD_H)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn register_slot_ring(
-    ring_targets: &mut Vec<(UiSwitcherSelection, RingTarget)>,
-    workspace: WorkspaceId,
-    slot: u64,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    radius: f32,
-) {
-    ring_targets.push((
-        UiSwitcherSelection {
+    fn tile(
+        &mut self,
+        workspace: WorkspaceId,
+        tile: &UiSwitcherTile,
+        rect: [f32; 4],
+        radius: f32,
+    ) -> TileBox {
+        self.ring(
             workspace,
-            target: Some(SwitchWindowTarget::Slot(SlotId(slot))),
-        },
-        RingTarget { x, y, w, h, radius },
-    ));
+            Some(SwitchWindowTarget::Slot(SlotId(tile.tile.key))),
+            ring_of(rect, radius),
+        );
+        TileBox {
+            slot: tile.tile.key,
+            window: tile.window,
+            bundle: tile.tile.bundle.clone(),
+            rect,
+        }
+    }
+
+    fn ring(
+        &mut self,
+        workspace: WorkspaceId,
+        target: Option<SwitchWindowTarget>,
+        ring: RingTarget,
+    ) {
+        self.ring_targets
+            .push((UiSwitcherSelection { workspace, target }, ring));
+    }
 }
 
-fn tile_box(tile: &UiSwitcherTile, rect: [f32; 4]) -> TileBox {
-    TileBox {
-        slot: tile.tile.key,
-        bundle: tile.tile.bundle.clone(),
-        rank: tile.rank,
-        active: tile.active,
-        rect,
-    }
+const fn ring_of([x, y, w, h]: [f32; 4], radius: f32) -> RingTarget {
+    RingTarget { x, y, w, h, radius }
+}
+
+#[must_use]
+pub const fn screen_width(portrait: bool) -> f32 {
+    if portrait { PORTRAIT_W } else { LANDSCAPE_W }
+}
+
+/// A display's desks, rows of at most [`MAX_CARDS_PER_ROW`], as one block.
+fn block_size(display: &UiSwitcherDisplay) -> (f32, f32) {
+    let width = screen_width(display.portrait);
+    let rows = display.workspaces.len().div_ceil(MAX_CARDS_PER_ROW).max(1);
+    let per_row = display.workspaces.len().min(MAX_CARDS_PER_ROW);
+    let block_w = per_row as f32 * width + per_row.saturating_sub(1) as f32 * CARD_GAP;
+    let block_h = rows as f32 * SCREEN_H + (rows - 1) as f32 * ROW_GAP;
+    (block_w, block_h)
 }

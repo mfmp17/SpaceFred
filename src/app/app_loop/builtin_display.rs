@@ -185,7 +185,7 @@ impl MainThreadAgent {
 
     pub(super) fn tick_builtin_display(&mut self) {
         if self.exit_intent.is_some()
-            || self.startup_tiling.held()
+            || self.startup_tiling.prevents_startup()
             || (!self.pause_on_builtin_display && !self.builtin_display.auto_paused_for_builtin)
         {
             return;

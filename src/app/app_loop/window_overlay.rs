@@ -21,7 +21,13 @@ impl MainThreadAgent {
     /// A worker result while tiling: shows what it carries for the overlay (or keeps it for the
     /// reveal while the chord is still being held), or asks for a fresh reading, since the
     /// result may have moved the overlay's windows.
-    pub(super) fn window_overlay_result(&mut self, overlay: Option<&UiWindowOverlay>) {
+    pub(super) fn window_overlay_result(&mut self, result: Result<Option<&UiWindowOverlay>, ()>) {
+        let Ok(overlay) = result else {
+            if !self.pending_inputs.has_window_overlay_snapshot() {
+                self.window_overlay.snapshot_pending = false;
+            }
+            return;
+        };
         let hold = self.input.overlay_hold();
         match overlay {
             Some(overlay) => {
@@ -60,14 +66,26 @@ impl MainThreadAgent {
         let hold = self.input.overlay_hold();
         if !hold.is_armed() && !hold.is_shown() {
             // The hold went to a shortcut or was let go: what was read for it is stale.
+            self.window_overlay.snapshot_pending = false;
             self.window_overlay.warm = None;
         }
+        self.sync_focus_cues();
+    }
+
+    pub(super) fn reset_window_overlay(&mut self) {
+        self.window_overlay.snapshot_pending = false;
+        self.window_overlay.warm = None;
     }
 
     fn request_window_overlay(&mut self) {
         if !std::mem::replace(&mut self.window_overlay.snapshot_pending, true) {
             let snapshot = WorkerAction::WindowOverlay(WindowOverlayCommand::Snapshot);
-            self.queue_worker_input(QueuedInput::Action(snapshot));
+            if self
+                .admit_worker_input(QueuedInput::Action(snapshot))
+                .is_err()
+            {
+                self.window_overlay.snapshot_pending = false;
+            }
         }
     }
 }

@@ -4,15 +4,6 @@ use super::*;
 use crate::app::commands::{DISPLAY_EDGE_DROP_BAND, display_edge_bands};
 use crate::app::input::{GestureTracker, PointerBounds};
 
-fn rect(x: i32, y: i32, width: i32, height: i32) -> crate::Rect {
-    crate::Rect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
 // A landscape main display and a portrait display to its left.
 fn displays() -> macos::DisplayOutputs {
     let display = |id: &str, frame, is_main| macos::DisplayOutput {

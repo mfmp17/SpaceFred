@@ -530,23 +530,27 @@ fn sizing_parent(
     }
 }
 
-fn minimum_extent(node: &Node, axis: Axis, minimums: Minimums<'_>) -> i32 {
+fn split_extent(node: &Node, axis: Axis, leaf: &impl Fn(SlotId) -> i32) -> i32 {
     match node {
-        Node::Leaf(slot) => minimums.leaf(*slot, axis),
+        Node::Leaf(slot) => leaf(*slot),
         Node::Split {
             axis: split_axis,
             children,
             ..
         } if *split_axis == axis => children
             .iter()
-            .map(|child| minimum_extent(&child.node, axis, minimums))
+            .map(|child| split_extent(&child.node, axis, leaf))
             .sum(),
         Node::Split { children, .. } => children
             .iter()
-            .map(|child| minimum_extent(&child.node, axis, minimums))
+            .map(|child| split_extent(&child.node, axis, leaf))
             .max()
             .unwrap_or(0),
     }
+}
+
+fn minimum_extent(node: &Node, axis: Axis, minimums: Minimums<'_>) -> i32 {
+    split_extent(node, axis, &|slot| minimums.leaf(slot, axis))
 }
 
 /// Shortfalls this small are readback noise, not a refused size.
@@ -583,28 +587,15 @@ pub(super) fn required_extent(
     axis: Axis,
     minimums: &HashMap<SlotId, (i32, i32)>,
 ) -> i32 {
-    match node {
-        Node::Leaf(slot) => {
-            let known = minimums.get(slot).map_or(0, |&(width, height)| match axis {
+    split_extent(node, axis, &|slot| {
+        let known = minimums
+            .get(&slot)
+            .map_or(0, |&(width, height)| match axis {
                 Axis::Horizontal => width,
                 Axis::Vertical => height,
             });
-            known.max(MIN_TILE_EXTENT)
-        }
-        Node::Split {
-            axis: split_axis,
-            children,
-            ..
-        } if *split_axis == axis => children
-            .iter()
-            .map(|child| required_extent(&child.node, axis, minimums))
-            .sum(),
-        Node::Split { children, .. } => children
-            .iter()
-            .map(|child| required_extent(&child.node, axis, minimums))
-            .max()
-            .unwrap_or(0),
-    }
+        known.max(MIN_TILE_EXTENT)
+    })
 }
 
 /// Raise each extent short of its requirement and take the difference from

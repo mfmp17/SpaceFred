@@ -26,24 +26,39 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         bundle_id: &str,
         outgoing: &crate::PhysicalWindowId,
+        focused: Option<&crate::PhysicalWindowId>,
         windows: &[crate::ObservedWindow],
         server_frames: &HashMap<u32, crate::Rect>,
     ) -> bool {
-        let Some(&frame) = server_frames.get(&outgoing.window_id) else {
-            return false;
-        };
-        if self.space_slide_just_settled() {
+        let pending_summon = self.parked.summon_destination(outgoing);
+        let known_frames = [
+            server_frames.get(&outgoing.window_id).copied(),
+            pending_summon,
+        ];
+        if known_frames.iter().all(Option::is_none) || self.space_slide_just_settled() {
             return false;
         }
-        let mut incoming = windows
-            .iter()
-            .filter(|window| self.is_unowned_tab_at(bundle_id, window, frame));
+        let mut incoming = windows.iter().filter(|window| {
+            known_frames
+                .iter()
+                .flatten()
+                .any(|frame| self.is_unowned_tab_at(bundle_id, window, *frame))
+        });
         let (Some(incoming), None) = (incoming.next(), incoming.next()) else {
             return false;
         };
         let incoming = incoming.id.clone();
-        if !self.workspaces.hand_float_to(outgoing, &incoming) {
+        if !self.has_positive_tab_evidence(&incoming, focused)
+            || !self.workspaces.hand_float_to(outgoing, &incoming)
+        {
             return false;
+        }
+        if pending_summon.is_some() {
+            // The summoned group is already on screen showing `incoming`;
+            // retire `outgoing`'s pending summon recovery record so it is not
+            // left behind as an unowned parked window (#765).
+            let record = self.commit_unparked(outgoing);
+            self.persist_removals_or_rollback(record.map(|record| (outgoing.clone(), record)));
         }
         log_event!("native tab {incoming:?} takes the float of {outgoing:?}");
         self.tab_handoffs.remove(&incoming);
@@ -68,7 +83,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let float = windows.iter().find(|other| {
             other.id != window.id
                 && self.workspaces.floating_workspace_of(&other.id).is_some()
-                && !self.parked.contains_key(&other.id)
+                && (!self.parked.contains_key(&other.id)
+                    || self.parked.summon_destination(&other.id).is_some())
                 && other.frame.approximately_equals(window.frame, tolerance)
         })?;
         let now = self.backend.now();

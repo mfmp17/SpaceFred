@@ -36,19 +36,24 @@ fn focus_calls(runtime: &WorkspaceRuntime<FakeBackend>) -> Vec<u32> {
 #[test]
 fn quick_presses_step_on_while_accessibility_still_reports_the_old_window() {
     let (mut runtime, [first, second, _]) = three_columns();
+    let single = macos::DisplayOutputs::new(vec![outputs().main().clone()]).unwrap();
+    let focus_single = |rt: &mut WorkspaceRuntime<FakeBackend>, dir: Direction| {
+        rt.focus_relative(dir, single.clone(), &AtomicBool::new(false))
+            .unwrap();
+    };
 
-    focus(&mut runtime, Direction::Right);
+    focus_single(&mut runtime, Direction::Right);
     // The target app hasn't activated yet; Accessibility still reports the
     // window focus left.
     runtime.backend.focused = Some(first.clone());
-    focus(&mut runtime, Direction::Right);
+    focus_single(&mut runtime, Direction::Right);
     assert_eq!(focus_calls(&runtime), vec![20, 30]);
 
     // Accessibility catching up to the middle of the run is still stale.
     runtime.backend.focused = Some(second);
-    focus(&mut runtime, Direction::Right);
+    focus_single(&mut runtime, Direction::Right);
     assert_eq!(focus_calls(&runtime), vec![20, 30]);
-    focus(&mut runtime, Direction::Left);
+    focus_single(&mut runtime, Direction::Left);
     assert_eq!(focus_calls(&runtime), vec![20, 30, 20]);
 }
 
@@ -247,7 +252,7 @@ fn a_follow_cancelled_by_the_activation_it_answers_follows_on_the_next_cycle() {
     bind(&mut runtime, target, &notified);
 
     let error = runtime.cycle(outputs(), &cancelled).err().unwrap();
-    assert!(error.ends_with("cancelled"), "{error}");
+    assert_eq!(error, WorkerError::Cancelled);
     // The cancelled switch rolled back: the old workspace stays up and the
     // window keeps its recovery frame.
     assert_eq!(
@@ -293,7 +298,7 @@ fn a_follow_that_fails_while_an_activation_cancels_stays_suppressed() {
 
     let error = runtime.cycle(outputs(), &cancelled).err().unwrap();
 
-    assert!(!error.ends_with("cancelled"), "{error}");
+    assert!(!error.is_cancelled(), "{error}");
     assert!(cancelled.load(Ordering::Acquire));
     assert_eq!(runtime.focus.guarded_window().cloned(), Some(notified));
 }

@@ -25,9 +25,6 @@ pub struct Shortcuts {
     pub bindings: Vec<Binding>,
     /// Register the Scratchpad Lab's shortcuts. Set from `[labs] scratchpad`, not this table.
     pub scratchpad: bool,
-    /// Register `switch next|prev` and `move next|prev` bindings. Set from
-    /// `[labs] workspace_steps`, not this table.
-    pub workspace_steps: bool,
 }
 
 impl Default for Shortcuts {
@@ -38,7 +35,6 @@ impl Default for Shortcuts {
             option_click_keep_visible: true,
             bindings: Vec::new(),
             scratchpad: false,
-            workspace_steps: false,
         }
     }
 }
@@ -78,7 +74,6 @@ impl Shortcuts {
         self.defaults != other.defaults
             || self.modifier != other.modifier
             || self.scratchpad != other.scratchpad
-            || self.workspace_steps != other.workspace_steps
             || meaning(self) != meaning(other)
     }
 
@@ -292,6 +287,60 @@ pub fn retarget_built_in(chord: Chord, old: Modifiers, new: Modifiers) -> Chord 
     Chord { modifiers, ..chord }
 }
 
+/// Single source of truth for non-workspace built-in default shortcuts: `(command, shift, key)`.
+///
+/// Used by both [`is_built_in_chord`] and the Settings Shortcuts catalog so default chords never
+/// drift between the engine and the UI.
+pub const BUILT_IN_ACTION_DEFAULTS: &[(&str, bool, Key)] = &[
+    ("back-and-forth", false, Key::Code(0x30)),
+    ("move-workspace next", true, Key::Code(0x30)),
+    ("focus next", false, Key::Character('`')),
+    ("focus prev", true, Key::Character('`')),
+    ("focus left", false, Key::Character('h')),
+    ("focus down", false, Key::Character('j')),
+    ("focus up", false, Key::Character('k')),
+    ("focus right", false, Key::Character('l')),
+    ("move-direction left", true, Key::Character('h')),
+    ("move-direction down", true, Key::Character('j')),
+    ("move-direction up", true, Key::Character('k')),
+    ("move-direction right", true, Key::Character('l')),
+    ("layout", false, Key::Character('/')),
+    ("resize shrink", false, Key::Character('-')),
+    ("resize grow", false, Key::Character('=')),
+    ("float", true, Key::Code(0x31)),
+    ("fullscreen", true, Key::Character('f')),
+];
+
+/// Returns the built-in `(shift, Key)` default for `command`, if any.
+#[must_use]
+pub const fn built_in_action_default(command: &str) -> Option<(bool, Key)> {
+    let mut index = 0;
+    while index < BUILT_IN_ACTION_DEFAULTS.len() {
+        let (candidate, shift, key) = BUILT_IN_ACTION_DEFAULTS[index];
+        if str_eq(candidate, command) {
+            return Some((shift, key));
+        }
+        index += 1;
+    }
+    None
+}
+
+const fn str_eq(left: &str, right: &str) -> bool {
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < a.len() {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 /// Whether `chord` is a built-in default shortcut under `base` (with `named_workspaces`
 /// enabled) — i.e. a shortcut that moves when `[shortcuts] modifier` changes.
 ///
@@ -313,30 +362,22 @@ pub fn is_built_in_chord(chord: Chord, base: Modifiers, named_workspaces: &[Work
     } else {
         return false;
     };
-    match chord.key {
-        // Unshifted digits are Switch to space, handled above.
-        Key::Number(1..=10) => shift,
-        Key::Code(0x30) => true,
-        Key::Code(0x31) => shift,
-        Key::Character(character) => {
-            let is_named = named_workspaces.iter().any(|workspace| {
-                workspace
-                    .letter()
-                    .is_some_and(|letter| letter.eq_ignore_ascii_case(&character))
-            });
-            if is_named {
-                return true;
-            }
-            match character {
-                'h' | 'j' | 'k' | 'l' => true,
-                'f' => shift,
-                '`' => true,
-                '/' | '-' | '=' => !shift,
-                _ => false,
-            }
-        }
-        _ => false,
+    // Unshifted digits are Switch to space, handled above.
+    if matches!(chord.key, Key::Number(1..=10)) {
+        return shift;
     }
+    if let Key::Character(character) = chord.key
+        && named_workspaces.iter().any(|workspace| {
+            workspace
+                .letter()
+                .is_some_and(|letter| letter.eq_ignore_ascii_case(&character))
+        })
+    {
+        return true;
+    }
+    BUILT_IN_ACTION_DEFAULTS
+        .iter()
+        .any(|&(_, default_shift, default_key)| default_shift == shift && default_key == chord.key)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -368,6 +409,8 @@ pub enum Command {
     Focus(Direction),
     FocusNext,
     FocusPrev,
+    /// Focus the most recently focused other window on the focused workspace.
+    FocusRecent,
     MoveDirection(Direction),
     Layout,
     Fullscreen,
@@ -381,7 +424,7 @@ pub enum Command {
     Retile,
 }
 
-pub const COMMAND_USAGE: &str = "switch WORKSPACE|switch next|prev|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|back-and-forth|move-workspace [next|prev|DISPLAY]|focus DIR|focus next|focus prev|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|retile|none";
+pub const COMMAND_USAGE: &str = "switch WORKSPACE|switch next|prev|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|back-and-forth|move-workspace [next|prev|DISPLAY]|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|retile|none";
 
 /// `[shortcuts]` as written.
 #[derive(Deserialize)]
@@ -449,7 +492,6 @@ impl RawShortcuts {
             option_click_keep_visible: self.option_click_keep_visible,
             bindings,
             scratchpad: false,
-            workspace_steps: false,
         })
     }
 }
@@ -602,6 +644,7 @@ pub fn parse_command(source: &str) -> Result<Option<Command>, String> {
         ["back-and-forth"] => Command::BackAndForth,
         ["focus", "next"] => Command::FocusNext,
         ["focus", "prev"] => Command::FocusPrev,
+        ["focus", "recent"] => Command::FocusRecent,
         ["focus", direction] => Command::Focus(direction.parse()?),
         ["move-direction", direction] => Command::MoveDirection(direction.parse()?),
         ["layout"] => Command::Layout,
@@ -637,15 +680,6 @@ impl Command {
             | Self::MoveTabFollow(workspace) => Some(*workspace),
             _ => None,
         }
-    }
-
-    /// Whether this command belongs to the Workspace Steps Lab.
-    #[must_use]
-    pub const fn is_workspace_step(&self) -> bool {
-        matches!(
-            self,
-            Self::SwitchStep(_) | Self::MoveStep(_) | Self::MoveStepFollow(_)
-        )
     }
 
     /// A short description for logs, matching the built-in shortcuts' wording.
@@ -686,6 +720,7 @@ impl Command {
             Self::Focus(direction) => format!("focus {direction}"),
             Self::FocusNext => "cycle workspace windows".into(),
             Self::FocusPrev => "cycle workspace windows backward".into(),
+            Self::FocusRecent => "focus the last used window".into(),
             Self::MoveDirection(direction) => format!("move window {direction}"),
             Self::Layout => "toggle layout".into(),
             Self::Fullscreen => "toggle fullscreen layout".into(),
@@ -933,6 +968,7 @@ mod tests {
             ("focus left", Some(Command::Focus(Direction::Left))),
             ("focus next", Some(Command::FocusNext)),
             ("focus prev", Some(Command::FocusPrev)),
+            ("focus recent", Some(Command::FocusRecent)),
             (
                 "switch next",
                 Some(Command::SwitchStep(WorkspaceStep::Next)),

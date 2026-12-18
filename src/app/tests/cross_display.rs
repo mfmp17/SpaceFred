@@ -288,6 +288,7 @@ workspace = 2",
                     workspace: target,
                     frame: frame(1050),
                     floating: false,
+                    tile: None,
                     document: None,
                     title: None,
                 }],
@@ -351,6 +352,7 @@ fn a_recalled_window_keeps_its_placement_across_a_refused_first_park() {
                 workspace: target,
                 frame: remembered,
                 floating,
+                tile: None,
                 document: None,
                 title: None,
             }],
@@ -418,10 +420,10 @@ action = 'float'",
             Some(WorkspaceId::ONE)
         );
 
+        // Move the float's physical frame onto Secondary while workspace 1 still owns it
+        // (e.g. repositioned by its app or before a cross-display drop transfers ownership).
         rt.backend.frames.insert(floating.clone(), frame(1050));
         rt.backend.observation = Some(observation(&floating, frame(1050)));
-        rt.drop_window(floating.clone(), (1250, 30), false, outputs(), &cancelled)
-            .unwrap();
         assert_eq!(
             rt.workspaces.floating_workspace_of(&floating),
             Some(WorkspaceId::ONE)
@@ -770,11 +772,8 @@ fn display_pointer_follow_uses_dragged_floats_actual_display() {
             &mut rt,
             WorkerCommand::Action(WorkerAction::ToggleFloat, outputs()),
         );
+        // Keep workspace 1 owning the float while its physical frame sits on Secondary.
         rt.backend.frames.insert(window(30), frame(1050));
-        run(
-            &mut rt,
-            WorkerCommand::Gesture(FinalGesture::drop(window(30), (1250, 30)), false, outputs()),
-        );
         rt.backend.calls.clear();
         rt
     };
@@ -899,26 +898,22 @@ fn move_app_retires_confirmed_closed_hidden_window_and_moves_live_siblings() {
         assert!(!all_closed.parked.contains_key(&window(id)));
     }
 
-    // Control: transient AX Gone while the window server still lists the window must NOT retire it.
+    // Control: transient AX Gone while the window server still lists the window must NOT retire it
+    // (#844: already-parked unreachable windows stay parked and move to the target workspace).
     let mut transient = make_fixture();
     transient
         .backend
         .server_frames
         .insert(window(10), transient.backend.frames[&window(10)]);
     transient.backend.frames.remove(&window(10));
-    let err = transient
+    transient
         .move_app(
             "com.example.Test",
             third,
             outputs(),
             &AtomicBool::new(false),
         )
-        .err()
-        .unwrap();
-    assert_eq!(err, "Window could not be parked in the target workspace");
-    assert_eq!(
-        transient.workspaces.workspace_of(&window(10)),
-        Some(WorkspaceId::TWO)
-    );
+        .expect("unreachable parked window listed by window server stays parked and moves");
+    assert_eq!(transient.workspaces.workspace_of(&window(10)), Some(third));
     assert!(transient.parked.contains_key(&window(10)));
 }

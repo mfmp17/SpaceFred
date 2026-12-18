@@ -7,19 +7,27 @@ pub(super) fn is_update_failed_error(error: Option<&str>) -> bool {
     error.is_some_and(|error| error.starts_with(UPDATE_FAILED_PREFIX))
 }
 
+pub(super) fn is_update_reopen_error(error: Option<&str>) -> bool {
+    error.is_some_and(|error| error.starts_with(UPDATE_REOPEN_PREFIX))
+}
+
+pub(super) fn is_retained_update_error(error: Option<&str>) -> bool {
+    is_update_failed_error(error) || is_update_reopen_error(error)
+}
+
 pub(super) fn is_shortcuts_not_applied_error(error: Option<&str>) -> bool {
     error.is_some_and(|error| error.starts_with(live_shortcuts::NOT_APPLIED))
 }
 
 /// Updates `last_error` when automatic tiling starts and returns the status text
-/// to show in the menu bar. A failed update installation is unrelated to tiling
-/// and survives the automatic resume that follows it; an unapplied shortcut table
-/// also stays retained while the previous table remains active.
+/// to show in the menu bar. A failed update installation or manual-reopen notice
+/// is unrelated to tiling and survives automatic tiling start; an unapplied
+/// shortcut table also stays retained while the previous table remains active.
 pub(super) fn automatic_started_status<'a>(
     last_error: &'a mut Option<String>,
     automatic_status: &'a str,
 ) -> &'a str {
-    if is_update_failed_error(last_error.as_deref()) {
+    if is_retained_update_error(last_error.as_deref()) {
         last_error.as_deref().unwrap_or(automatic_status)
     } else {
         if !is_shortcuts_not_applied_error(last_error.as_deref()) {
@@ -29,8 +37,16 @@ pub(super) fn automatic_started_status<'a>(
     }
 }
 
-pub(super) fn is_cancelled_error(error: &str) -> bool {
-    error.ends_with("cancelled")
+/// Drops a retained missing-Accessibility error once Accessibility trust is granted,
+/// leaving unrelated diagnostics (`Update failed:`, `Shortcuts not applied:`, worker errors)
+/// intact.
+pub(super) fn clear_accessibility_required_error(last_error: &mut Option<String>) {
+    if last_error
+        .as_deref()
+        .is_some_and(|error| error == permission_guide::required_error())
+    {
+        *last_error = None;
+    }
 }
 
 /// Drops a retained window-operation failure when tiling stops: it described the
@@ -46,12 +62,17 @@ pub(super) fn clear_window_operations_failed_error(last_error: &mut Option<Strin
 
 /// Records a worker error that arrived after automatic tiling paused, ignoring
 /// routine cancellations caused by pausing or superseding input.
-pub(super) fn record_paused_worker_error(last_error: &mut Option<String>, error: String) -> bool {
-    if is_cancelled_error(&error) {
-        return false;
+pub(super) fn record_paused_worker_error(
+    last_error: &mut Option<String>,
+    error: WorkerError,
+) -> bool {
+    match error {
+        WorkerError::Cancelled => false,
+        WorkerError::Message(message) => {
+            *last_error = Some(message);
+            true
+        }
     }
-    *last_error = Some(error);
-    true
 }
 
 /// Applies a worker cycle result to `last_error` and returns the status line for
@@ -59,25 +80,25 @@ pub(super) fn record_paused_worker_error(last_error: &mut Option<String>, error:
 pub(super) fn worker_status_update(
     last_error: &mut Option<String>,
     keep_shortcuts: bool,
-    result: Result<usize, &str>,
+    result: Result<usize, &WorkerError>,
 ) -> Option<String> {
     match result {
-        Err(error) if is_cancelled_error(error) => {
+        Err(WorkerError::Cancelled) => {
             // Routine cancellation is not a failure: keep any retained status
             // error intact instead of overwriting it or flashing an error. A
             // retained window-operation failure stays in the menu too, so the
             // menu and `ctl status` agree (#694).
             let retained = last_error.as_deref().is_some_and(|error| {
-                is_update_failed_error(Some(error)) || is_window_operations_failed_error(error)
+                is_retained_update_error(Some(error)) || is_window_operations_failed_error(error)
             });
             retained.then(|| last_error.clone()).flatten()
         }
-        Err(error) => {
-            *last_error = Some(error.to_owned());
-            Some(error.to_owned())
+        Err(WorkerError::Message(error)) => {
+            *last_error = Some(error.clone());
+            Some(error.clone())
         }
         Ok(failed) => {
-            let keep_update = is_update_failed_error(last_error.as_deref());
+            let keep_update = is_retained_update_error(last_error.as_deref());
             let keep = keep_shortcuts || keep_update;
             if failed > 0 {
                 let status = window_operations_failed_status(failed);
@@ -218,8 +239,7 @@ mod tests {
         let mut last_error = None;
         worker_status_update(&mut last_error, false, Ok(2));
         assert_eq!(
-            worker_status_update(&mut last_error, false, Err("workspace operation cancelled"))
-                .as_deref(),
+            worker_status_update(&mut last_error, false, Err(&WorkerError::Cancelled)).as_deref(),
             Some("2 window operations failed")
         );
         assert_eq!(last_error.as_deref(), Some("2 window operations failed"));
@@ -232,7 +252,7 @@ mod tests {
 
         // Routine cancellation while automatic preserves the retained install failure.
         assert_eq!(
-            worker_status_update(&mut last_error, false, Err("workspace operation cancelled")),
+            worker_status_update(&mut last_error, false, Err(&WorkerError::Cancelled)),
             Some(reason.clone())
         );
         assert_eq!(last_error.as_deref(), Some(reason.as_str()));
@@ -247,32 +267,89 @@ mod tests {
         // Routine cancellation arriving after pause does not overwrite or populate last_error.
         assert!(!record_paused_worker_error(
             &mut last_error,
-            "workspace operation cancelled".into()
+            WorkerError::Cancelled
         ));
         assert_eq!(last_error.as_deref(), Some(reason.as_str()));
 
         let mut empty = None;
         assert_eq!(
-            worker_status_update(&mut empty, false, Err("workspace switch cancelled")),
+            worker_status_update(&mut empty, false, Err(&WorkerError::Cancelled)),
             None
         );
         assert_eq!(empty, None);
         assert!(!record_paused_worker_error(
             &mut empty,
-            "workspace operation cancelled".into()
+            WorkerError::Cancelled
         ));
         assert_eq!(empty, None);
 
         // Genuine failures still report and store their error in both states.
+        let obs_err = WorkerError::Message("Observation error: unavailable".into());
         assert_eq!(
-            worker_status_update(&mut empty, false, Err("Observation error: unavailable")),
+            worker_status_update(&mut empty, false, Err(&obs_err)),
             Some("Observation error: unavailable".into())
         );
         assert_eq!(empty.as_deref(), Some("Observation error: unavailable"));
         assert!(record_paused_worker_error(
             &mut empty,
-            "Restore error".into()
+            WorkerError::Message("Restore error".into())
         ));
         assert_eq!(empty.as_deref(), Some("Restore error"));
+    }
+
+    #[test]
+    fn clear_accessibility_required_error_clears_only_permission_required_error() {
+        let mut required = Some(permission_guide::required_error());
+        clear_accessibility_required_error(&mut required);
+        assert_eq!(required, None);
+
+        let update = format!("{UPDATE_FAILED_PREFIX}could not write update receipt");
+        let mut retained = Some(update.clone());
+        clear_accessibility_required_error(&mut retained);
+        assert_eq!(retained.as_deref(), Some(update.as_str()));
+
+        let mut shortcuts = Some("Shortcuts not applied: conflict".to_owned());
+        clear_accessibility_required_error(&mut shortcuts);
+        assert_eq!(
+            shortcuts.as_deref(),
+            Some("Shortcuts not applied: conflict")
+        );
+    }
+
+    #[test]
+    fn automatic_start_and_worker_cycles_retain_manual_reopen_notice() {
+        let notice = format!(
+            "{UPDATE_REOPEN_PREFIX}Spaceman 0.3.4 is installed; quit and reopen Spaceman (EAGAIN)"
+        );
+        let mut last_error = Some(notice.clone());
+        assert!(!is_update_failed_error(last_error.as_deref()));
+        assert!(is_retained_update_error(last_error.as_deref()));
+
+        assert_eq!(
+            automatic_started_status(
+                &mut last_error,
+                "Automatic tiling enabled · Workspaces 1 / 6",
+            ),
+            notice
+        );
+        assert_eq!(last_error.as_deref(), Some(notice.as_str()));
+
+        assert_eq!(
+            worker_status_update(&mut last_error, false, Ok(0)).as_deref(),
+            Some(notice.as_str())
+        );
+        assert_eq!(last_error.as_deref(), Some(notice.as_str()));
+
+        assert_eq!(
+            worker_status_update(&mut last_error, false, Err(&WorkerError::Cancelled)).as_deref(),
+            Some(notice.as_str())
+        );
+        assert_eq!(last_error.as_deref(), Some(notice.as_str()));
+
+        assert_eq!(
+            worker_status_update(&mut last_error, false, Ok(2)).as_deref(),
+            Some("2 window operations failed")
+        );
+        assert_eq!(last_error.as_deref(), Some(notice.as_str()));
     }
 }

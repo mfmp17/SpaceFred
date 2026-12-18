@@ -119,3 +119,40 @@ fn columns_still_joins_the_outer_split_after_switching_back_from_dwindle() {
     );
     assert_eq!(tree.root_axis(), Axis::Horizontal);
 }
+
+#[test]
+fn columns_keeps_horizontal_root_axis_when_sibling_closes_leaving_vertical_stack() {
+    let mut tree = LayoutTree::flat(Axis::Horizontal, [SlotId(1), SlotId(2), SlotId(3)]);
+    assert!(tree.move_relative(SlotId(2), SlotId(1), Direction::Down));
+    assert!(tree.sync_near(
+        Axis::Horizontal,
+        &[bound_slot(1), bound_slot(2)],
+        None,
+        LayoutMode::Columns,
+        OUTPUT,
+    ));
+    assert_eq!(tree.root_axis(), Axis::Horizontal);
+
+    // Unanchored append joins the outer horizontal root as a new column beside the stack.
+    let mut appended = tree.clone();
+    assert!(appended.sync_near(
+        Axis::Horizontal,
+        &[bound_slot(1), bound_slot(2), bound_slot(4)],
+        None,
+        LayoutMode::Columns,
+        OUTPUT,
+    ));
+    let placements = appended.placements(OUTPUT);
+    assert_eq!(placements[2].0, SlotId(4));
+    assert_eq!(placements[2].1.y, 0);
+    assert_eq!(placements[2].1.height, OUTPUT.height);
+
+    // Toggling root axis still flips the visible vertical stack into columns.
+    tree.toggle_root_axis();
+    assert_eq!(tree.root_axis(), Axis::Horizontal);
+    assert!(
+        tree.placements(OUTPUT)
+            .iter()
+            .all(|(_, frame)| frame.y == 0 && frame.height == OUTPUT.height)
+    );
+}

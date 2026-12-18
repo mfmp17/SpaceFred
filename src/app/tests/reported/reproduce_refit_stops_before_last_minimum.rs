@@ -37,10 +37,6 @@ fn displays() -> macos::DisplayOutputs {
     .unwrap()
 }
 
-fn ws(n: u8) -> WorkspaceId {
-    WorkspaceId::new(n).unwrap()
-}
-
 fn command<B: WorkspaceBackend>(rt: &mut WorkspaceRuntime<B>, action: WorkerAction) -> CycleStatus {
     let Some(WorkerResult::Status { result, .. }) = rt.execute(
         WorkerCommand::Action(action, displays()),

@@ -97,18 +97,16 @@ fn second_window_home(config: &str) -> Option<WorkspaceId> {
 }
 
 #[test]
-fn windows_all_sends_a_later_window_to_the_route_once_its_lab_is_on() {
+fn windows_all_sends_a_later_window_to_the_route() {
     const RULE: &str =
         "[[rules]]\nbundle_id = 'com.example.Test'\naction = 'route'\nworkspace = 6\n";
-    const LAB: &str = "[labs]\nroute_all_windows = true\n";
     let cases = [
-        ("", "windows = 'all'", WorkspaceId::ONE),
-        (LAB, "windows = 'first'", WorkspaceId::ONE),
-        (LAB, "", WorkspaceId::ONE),
-        (LAB, "windows = 'all'", WorkspaceId::SIX),
+        ("windows = 'first'", WorkspaceId::ONE),
+        ("", WorkspaceId::ONE),
+        ("windows = 'all'", WorkspaceId::SIX),
     ];
-    for (lab, windows, home) in cases {
-        let config = format!("version = 1\n{lab}{RULE}{windows}\n");
+    for (windows, home) in cases {
+        let config = format!("version = 1\n{RULE}{windows}\n");
         assert_eq!(second_window_home(&config), Some(home), "{config}");
     }
 }

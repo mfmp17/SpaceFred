@@ -27,10 +27,10 @@ pub(crate) use workspaces::{DisplayWorkspaces, MenuWorkspace};
 pub(crate) struct WorkspaceLayout {
     pub(crate) workspace: String,
     pub(crate) mode: UiHudLayout,
-    /// On a portrait display (`[labs] physical_displays`): the glyph is tall and `mode`'s tiles
-    /// are in [`crate::app::HUD_PORTRAIT_PREVIEW_RECT`] space.
+    /// On a portrait display: the glyph is tall and `mode`'s tiles are in
+    /// [`crate::app::HUD_PORTRAIT_PREVIEW_RECT`] space.
     pub(crate) portrait: bool,
-    /// The display's label for VoiceOver, with `[labs] physical_displays` on.
+    /// The display's label for VoiceOver.
     pub(crate) display: Option<String>,
 }
 
@@ -54,7 +54,7 @@ objc2::define_class!(
 
         #[unsafe(method(toggleAutomatic:))]
         fn toggle_automatic(&self, _sender: &NSObject) {
-            drop(self.ivars().actions.send(Action::ToggleAutomatic));
+            drop(self.ivars().actions.send(Action::Ui(crate::app::UiAction::ToggleAutomatic)));
         }
 
         #[unsafe(method(toggleHud:))]
@@ -64,7 +64,7 @@ objc2::define_class!(
 
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: &NSObject) {
-            drop(self.ivars().actions.send(Action::OpenSettings));
+            drop(self.ivars().actions.send(Action::Ui(crate::app::UiAction::OpenSettings)));
         }
 
         #[unsafe(method(openShortcuts:))]
@@ -75,18 +75,18 @@ objc2::define_class!(
         /// Checks and opens Settings, whose sidebar shows the check's progress.
         #[unsafe(method(checkForUpdates:))]
         fn check_for_updates(&self, _sender: &NSObject) {
-            drop(self.ivars().actions.send(Action::CheckForUpdates));
-            drop(self.ivars().actions.send(Action::OpenSettings));
+            drop(self.ivars().actions.send(Action::Ui(crate::app::UiAction::CheckForUpdates)));
+            drop(self.ivars().actions.send(Action::Ui(crate::app::UiAction::OpenSettings)));
         }
 
         #[unsafe(method(installUpdate:))]
         fn install_update(&self, _sender: &NSObject) {
-            drop(self.ivars().actions.send(Action::InstallUpdate));
+            drop(self.ivars().actions.send(Action::Ui(crate::app::UiAction::InstallUpdate)));
         }
 
         #[unsafe(method(toggleLaunchAtLogin:))]
         fn toggle_launch_at_login(&self, _sender: &NSObject) {
-            drop(self.ivars().actions.send(Action::ToggleLaunchAtLogin));
+            drop(self.ivars().actions.send(Action::Ui(crate::app::UiAction::ToggleLaunchAtLogin)));
         }
 
         #[unsafe(method(switchWorkspace:))]
@@ -100,7 +100,7 @@ objc2::define_class!(
 
         #[unsafe(method(quit:))]
         fn quit(&self, _sender: &NSObject) {
-            drop(self.ivars().actions.send(Action::Quit));
+            drop(self.ivars().actions.send(Action::Ui(crate::app::UiAction::Quit)));
         }
     }
 );
@@ -246,8 +246,8 @@ pub fn set_update(ready: Option<&str>) {
     });
 }
 
-/// Shows or hides the whole menu bar icon: hidden for `settings.menu_bar_icon = "off"`
-/// (with `[labs] menu_bar_icon_style`). Settings stays reachable by opening Spaceman again.
+/// Shows or hides the whole menu bar icon: hidden for `settings.menu_bar_icon = "off"`.
+/// Settings stays reachable by opening Spaceman again.
 pub fn set_visible(visible: bool) {
     CONTROLLER.with(|controller| {
         if let Some(controller) = controller.borrow().as_ref()
@@ -413,13 +413,13 @@ pub fn set_workspace_menu(displays: &[DisplayWorkspaces]) {
         if controller.workspace_menu == displays {
             return;
         }
+        if controller.menu.indexOfItem(&controller.automatic) < 0 {
+            return;
+        }
         for item in controller.workspace_items.drain(..) {
             controller.menu.removeItem(&item);
         }
         let start = controller.menu.indexOfItem(&controller.automatic);
-        if usize::try_from(start).is_err() {
-            return;
-        }
         let items = workspaces::items(displays, &controller.target, marker);
         for (offset, item) in (start..).zip(&items) {
             controller.menu.insertItem_atIndex(item, offset);

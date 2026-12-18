@@ -94,6 +94,7 @@ pub(crate) fn reset_fixture(ui: &mut Ui, pane: Pane) {
     ui.hud_preview = None;
     ui.overlay_preview = None;
     ui.switcher_preview = None;
+    ui.ghost_preview = None;
     ui.spacing_draft = None;
     ui.per_edge = None;
     ui.displays = panes::workspaces::fixture_pair();
@@ -119,8 +120,10 @@ pub(crate) fn reset_fixture(ui: &mut Ui, pane: Pane) {
             WorkspaceId::named('M').unwrap_or(WorkspaceId::SIX),
         ],
         last_error: None,
+        secure_input: None,
         running_shortcuts: None,
         shortcut_workspaces: None,
+        undo_ack: 0,
     });
 }
 
@@ -136,6 +139,9 @@ fn group(ui: &Ui) -> (usize, &'static str) {
     }
     if ui.switcher_preview.is_some() {
         return (Pane::ALL.len() + 3, "Switcher");
+    }
+    if ui.ghost_preview.is_some() {
+        return (Pane::ALL.len() + 4, "Ghost slots");
     }
     let rank = Pane::ALL
         .iter()
@@ -214,6 +220,8 @@ mod tests {
             "Switcher/switcher-multi-display",
             "Switcher/switcher-floats",
             "Switcher/switcher-current-only",
+            "Ghost slots/ghost-slots",
+            "Ghost slots/ghost-slots-single",
         ] {
             assert!(
                 grouped.contains(&expected),
@@ -225,10 +233,9 @@ mod tests {
     #[test]
     fn command_shortcuts_follow_sidebar_pane_order() {
         // Every pane is registered; a Lab pane takes a digit only while its switch is on.
-        let labs = spaceman::config::LabsConfig {
-            activity: true,
-            ..spaceman::config::LabsConfig::default()
-        };
+        let labs = spaceman::config::LabsConfig::from_fn(|feature| {
+            feature == spaceman::config::LabFeature::Activity
+        });
         assert_eq!(Pane::from_shortcut('0', labs), None);
         for (index, expected) in Pane::ALL.into_iter().enumerate() {
             let digit = char::from_digit((index + 1) as u32, 10).unwrap();

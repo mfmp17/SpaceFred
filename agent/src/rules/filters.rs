@@ -53,7 +53,10 @@ impl Doc {
     ) -> Option<Rule> {
         self.rules().into_iter().find(|rule| {
             Some(rule.index) != except
-                && rule.bundle_id.as_deref() == Some(bundle_id)
+                && rule
+                    .bundle_id
+                    .as_deref()
+                    .is_some_and(|id| spaceman::config::same_bundle_id(id, bundle_id))
                 && rule.title.is_none()
                 && same_filter(rule.title_contains.as_deref(), filter)
         })
@@ -108,7 +111,11 @@ impl Doc {
             let rules: Vec<Rule> = self
                 .rules()
                 .into_iter()
-                .filter(|rule| rule.bundle_id.as_deref() == Some(bundle_id))
+                .filter(|rule| {
+                    rule.bundle_id
+                        .as_deref()
+                        .is_some_and(|id| spaceman::config::same_bundle_id(id, bundle_id))
+                })
                 .collect();
             let Some(last_filtered) = rules.iter().rev().find(|rule| !rule.app_wide()) else {
                 return;

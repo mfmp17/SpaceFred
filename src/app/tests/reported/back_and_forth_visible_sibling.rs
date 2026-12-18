@@ -4,24 +4,11 @@
 
 use super::super::*;
 
-fn ws(n: u8) -> WorkspaceId {
-    WorkspaceId::new(n).unwrap()
-}
-
 /// B1 (10) and B2 (61) are windows of one app; every other window has its own.
 fn win(n: u32) -> crate::PhysicalWindowId {
     let mut window = window(n);
     window.app.pid = if n == 61 { 10 } else { n as i32 };
     window
-}
-
-fn rect(x: i32, y: i32, width: i32, height: i32) -> crate::Rect {
-    crate::Rect {
-        x,
-        y,
-        width,
-        height,
-    }
 }
 
 fn side_by_side() -> macos::DisplayOutputs {
@@ -210,4 +197,47 @@ fn a_pinned_sibling_on_another_display_is_reclaimed_once() {
             "pin on display {pin_display}"
         );
     }
+}
+
+/// Clicking a visible sibling of the same app while a focus request is still
+/// in flight (< 250 ms) is the user's choice and must not be stolen back.
+#[test]
+fn in_flight_click_on_visible_sibling_is_not_reclaimed() {
+    let displays = side_by_side();
+    let mut rt = runtime(FakeBackend::default());
+    for (id, workspace) in [(10, 1), (61, 6)] {
+        bind(&mut rt, ws(workspace), &win(id));
+    }
+    rt.workspaces.switch(ws(6));
+    rt.workspaces.switch(ws(1));
+    let shown = rt.visible_workspaces(&displays);
+
+    assert!(rt.request_focus(&win(10), [None]));
+    rt.backend.calls.clear();
+    rt.backend.advance(Duration::from_millis(80));
+    rt.backend.recent_input = Some(macos::RecentInput {
+        key_down: 60.0,
+        mouse_down: 0.02,
+        modifiers_changed: 60.0,
+        command_held: false,
+    });
+    report(&mut rt, 61);
+    rt.reclaim_from_sibling(&win(61), &shown);
+    assert_eq!(focus_calls(&rt, 10), 0);
+    assert_eq!(rt.backend.focused, Some(win(61)));
+
+    // Without input since the request, the in-flight sibling is still reclaimed once.
+    assert!(rt.request_focus(&win(10), [None]));
+    rt.backend.calls.clear();
+    rt.backend.advance(Duration::from_millis(80));
+    rt.backend.recent_input = Some(macos::RecentInput {
+        key_down: 60.0,
+        mouse_down: 60.0,
+        modifiers_changed: 60.0,
+        command_held: false,
+    });
+    report(&mut rt, 61);
+    rt.reclaim_from_sibling(&win(61), &shown);
+    assert_eq!(focus_calls(&rt, 10), 1);
+    assert_eq!(rt.backend.focused, Some(win(10)));
 }

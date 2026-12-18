@@ -201,7 +201,8 @@ impl Board {
         }
     }
 
-    /// One phase of a tile's drag. A press that never travels is a click.
+    /// One phase of a tile's drag. Clicks (unmoved presses, keyboard Return, and VoiceOver
+    /// activation) go through `.on_press` so pointer releases do not double-fire.
     #[allow(clippy::too_many_arguments)]
     pub fn drag_step(
         &mut self,
@@ -232,7 +233,7 @@ impl Board {
                     return;
                 };
                 drag.delta = delta;
-                drag.moved |= delta.0.abs().max(delta.1.abs()) >= SLOP;
+                drag.moved |= delta.0.abs().max(delta.1.abs()) > SLOP;
                 drag.target = geometry.target_at(
                     drag.origin.0 + drag.grab.0 + delta.0,
                     drag.origin.1 + drag.grab.1 + delta.1,
@@ -242,18 +243,15 @@ impl Board {
                 let Some(drag) = self.drag.take().filter(same) else {
                     return;
                 };
-                if cancelled {
+                if cancelled || !drag.moved {
                     return;
                 }
-                match (drag.moved, drag.target) {
-                    (false, _) => {
-                        self.click(drag.from, drag.index);
-                    }
-                    (true, Some(Target::Workspace(to))) => {
+                match drag.target {
+                    Some(Target::Workspace(to)) => {
                         self.plan.move_tile(drag.from, drag.index, to);
                     }
-                    (true, Some(Target::Float)) => self.set_floating(&drag.bundle_id, true),
-                    (true, None) => {}
+                    Some(Target::Float) => self.set_floating(&drag.bundle_id, true),
+                    None => {}
                 }
             }
         }
@@ -522,9 +520,11 @@ fn tile_view(ui: &Ui, p: Paint, tile: &Tile, geometry: &Geometry, radius: f32, h
     let c = &p.k.c;
     let [x, y, w, h] = tile.frame;
     let name = app_name(ui, &tile.bundle_id);
+    let workspace = tile.workspace;
+    let index = tile.index;
     let source = tile.clone();
     let geometry = geometry.clone();
-    el().key(format!("tile-{}-{}", tile.workspace, tile.index))
+    el().key(format!("tile-{workspace}-{index}"))
         .absolute(x, y)
         .size(w, h)
         .radius(radius.max(2.0))
@@ -532,11 +532,18 @@ fn tile_view(ui: &Ui, p: Paint, tile: &Tile, geometry: &Geometry, radius: f32, h
         .border(p.hair, c.border_muted)
         .center()
         .role("button")
-        .label(format!("{name}, workspace {}", tile.workspace))
+        .label(format!("{name}, workspace {workspace}"))
         .help("Click to send it to the next workspace, or drag it to another")
         .cursor(Cursor::Grab)
         .opacity(if held { 0.3 } else { 1.0 })
         .motion(SETTLE)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .on_press(move |ui: &mut Ui| {
+            if let Some(tour) = &mut ui.tour {
+                tour.board.click(workspace, index);
+            }
+        })
         .on_drag(move |ui: &mut Ui, d: &mut rune::Drag, _: &mut Tx| {
             if let Some(tour) = &mut ui.tour {
                 tour.board.drag_step(
@@ -574,7 +581,7 @@ fn strip(ui: &Ui, p: Paint, board: &Board, geometry: &Geometry, aimed: bool) -> 
         // One window or none: say so where the Floating line would be.
         return Some(
             line.child(
-                text("Nothing to arrange yet. New windows tile on the workspace you're on.")
+                text("Nothing to arrange yet. New windows tile on the workspace you\u{2019}re on.")
                     .key("starter")
                     .font(p.row_title())
                     .color(p.muted()),
@@ -618,4 +625,51 @@ fn strip(ui: &Ui, p: Paint, board: &Board, geometry: &Geometry, aimed: bool) -> 
         );
     }
     Some(line)
+}
+
+#[cfg(test)]
+mod tile_a11y_tests {
+    use super::*;
+
+    #[test]
+    fn unmoved_drag_release_defers_click_to_on_press_without_double_moving() {
+        let mut board = Board::fixture_laptop();
+        let geometry = Geometry::new(&board.plan);
+        let card = &geometry.cards[0];
+        let tile = Tile {
+            workspace: card.workspace,
+            index: 0,
+            bundle_id: board.plan.workspaces[0].tiles[0].clone(),
+            frame: geometry.tiles(card, board.plan.workspaces[0].tiles.len())[0],
+        };
+        let before = board.plan.workspaces[0].tiles.len();
+        board.drag_step(
+            rune::Phase::Down,
+            (8.0, 8.0),
+            (0.0, 0.0),
+            false,
+            &tile,
+            &geometry,
+        );
+        board.drag_step(
+            rune::Phase::Move,
+            (8.0, 8.0),
+            (SLOP, 0.0),
+            false,
+            &tile,
+            &geometry,
+        );
+        board.drag_step(
+            rune::Phase::Up,
+            (8.0, 8.0),
+            (SLOP, 0.0),
+            false,
+            &tile,
+            &geometry,
+        );
+        assert!(board.drag.is_none());
+        assert_eq!(board.plan.workspaces[0].tiles.len(), before);
+        assert!(board.click(tile.workspace, tile.index));
+        assert_eq!(board.plan.workspaces[0].tiles.len(), before - 1);
+    }
 }

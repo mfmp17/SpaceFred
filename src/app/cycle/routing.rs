@@ -1,8 +1,9 @@
 //! Routing before reconciliation: a newly seen window bound for another workspace (a `route`
 //! rule, the setup tour's arrangement, a detached tab, a remembered placement on a hidden
-//! workspace) joins that workspace directly, before any display's reconciliation runs. It is
-//! never inserted into the workspace on screen and then pulled back out, so a park that fails
-//! leaves it unowned (and routed again next cycle) instead of tiled on the wrong workspace.
+//! workspace, the hidden workspace a window left for native fullscreen) joins that workspace
+//! directly, before any display's reconciliation runs. It is never inserted into the workspace
+//! on screen and then pulled back out, so a park that fails leaves it unowned (and routed again
+//! next cycle) instead of tiled on the wrong workspace.
 //!
 //! Floats bound for another workspace move onto that workspace's display here too: on screen
 //! now when it shows, or parked with a recovery frame on its display when it is hidden.
@@ -69,13 +70,42 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
             let anchor = self.insertion_anchor(target);
             let canvas = self.layout_settings(target_output).canvas();
-            self.workspaces.adopt_tile(
-                window.clone(),
-                target,
-                self.config.layout(),
-                canvas,
-                anchor,
-            );
+            let recalled_tile = self.recalled_tile(&window, target);
+            if let Some(tile) = recalled_tile {
+                let slot_bundles: HashMap<crate::SlotId, String> = self
+                    .workspaces
+                    .engine(target)
+                    .model()
+                    .workspace
+                    .slots
+                    .iter()
+                    .filter_map(|slot| {
+                        let bundle = self.bundle_id(&slot.identity_window().app)?;
+                        Some((slot.id, bundle.to_owned()))
+                    })
+                    .collect();
+                let slot_bundle_refs: HashMap<crate::SlotId, &str> = slot_bundles
+                    .iter()
+                    .map(|(&id, bundle)| (id, bundle.as_str()))
+                    .collect();
+                self.workspaces.adopt_recalled_tile(
+                    window.clone(),
+                    target,
+                    self.config.layout(),
+                    canvas,
+                    anchor,
+                    Some(&tile),
+                    &slot_bundle_refs,
+                );
+            } else {
+                self.workspaces.adopt_tile(
+                    window.clone(),
+                    target,
+                    self.config.layout(),
+                    canvas,
+                    anchor,
+                );
+            }
             log_event!("route {window:?} -> workspace {target} ({affinity:?})");
             match affinity {
                 FrozenWindowAffinity::ExplicitRoute(_) => {
@@ -99,12 +129,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         for home in std::mem::take(&mut policy.float_homes) {
             if !self.place_float_home(&home, &policy.visible_workspaces, outputs) {
                 *failed += 1;
-                if home.remembered.is_some() && !policy.visible_workspaces.contains(&home.workspace)
-                {
-                    // A recalled float whose park failed is unowned again, so a later cycle
-                    // parks it with its remembered frame, not wherever it opened (#689).
+                if home.rollback_on_fail && !policy.visible_workspaces.contains(&home.workspace) {
+                    // A float whose park to a hidden workspace failed is unowned again, so a
+                    // later cycle parks it (keeping any remembered frame, #689) instead of
+                    // stranding it visible on the wrong display with hidden-workspace residency.
+                    let kind = if home.remembered.is_some() {
+                        "recall"
+                    } else {
+                        "route"
+                    };
                     log_event!(
-                        "recall float {:?} -> workspace {}: park failed; retrying",
+                        "{kind} float {:?} -> workspace {}: park failed; retrying",
                         home.window,
                         home.workspace
                     );
@@ -115,13 +150,27 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 }
             }
         }
+        policy
+            .launch_candidates
+            .retain(|(bundle_id, claimant, target)| {
+                if self.workspaces.workspace_of_any(claimant) == Some(*target) {
+                    let canvas = self
+                        .layout_settings(output_for(&self.workspaces, *target, outputs))
+                        .canvas();
+                    self.claim_and_sync_ghost_stage(*target, canvas);
+                    self.satisfy_pending_launch(bundle_id);
+                    false
+                } else {
+                    true
+                }
+            });
     }
 
     /// Where a window routed to `workspace` joins its tiles: the tile a window opened there
     /// would split — in dwindle, the workspace's focused tile (a click on a shown workspace
     /// included, #603), else the one remembered from its last visit; in columns, that tile's
     /// split, else the root (#494).
-    fn insertion_anchor(&self, workspace: WorkspaceId) -> Option<crate::SlotId> {
+    pub(in crate::app) fn insertion_anchor(&self, workspace: WorkspaceId) -> Option<crate::SlotId> {
         let engine = self.workspaces.engine(workspace);
         match self.config.layout() {
             crate::config::LayoutMode::Dwindle => engine.insertion_focus().or_else(|| {
@@ -134,8 +183,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     /// Brings a float its observation sent to another workspace onto that workspace's display:
-    /// to its remembered frame or the same place on that display when the workspace shows,
-    /// else parked with that as its recovery frame (#415, #416, #560).
+    /// to its remembered frame (clamped onto that display, size included) or the same place on
+    /// that display when the workspace shows, else parked with that as its recovery frame
+    /// (#415, #416, #560, #785, #825).
     fn place_float_home(
         &mut self,
         home: &FloatHome,
@@ -147,7 +197,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             return true;
         };
         let to = output_for(&self.workspaces, home.workspace, outputs);
-        let remembered = home.remembered.filter(|frame| to.contains_center(*frame));
+        let remembered = home.remembered.map(|frame| {
+            let placed = if crate::geometry::shows_on(frame, &[to]) {
+                frame
+            } else if let Some(saved_from) = Self::display_for_frame(frame, &displays) {
+                super::super::move_workspace::translate_frame_to_output(frame, saved_from, to)
+            } else {
+                frame
+            };
+            if home.resizable {
+                crate::geometry::clamp_to(placed, to)
+            } else {
+                let sized = crate::Rect {
+                    width: home.observed.width,
+                    height: home.observed.height,
+                    ..placed
+                };
+                crate::geometry::onto_displays(sized, &[], to)
+            }
+        });
         if !visible.contains(&home.workspace) {
             let outcome = match remembered {
                 Some(frame) => self.park_window_at(&home.window, from, frame, outputs),
@@ -159,7 +227,27 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             );
         }
         match remembered {
-            Some(frame) if !frame.position_approximately_equals(home.observed, 1) => {
+            Some(frame) if home.resizable => {
+                self.float_frames.insert(home.window.clone(), frame);
+                if frame.approximately_equals(home.observed, 1) {
+                    return true;
+                }
+                let outcome = self.backend.set_float_frame(&home.window, frame);
+                log_event!(
+                    "float home: {:?} to {:?} ({:?})",
+                    home.window,
+                    frame,
+                    outcome
+                );
+                matches!(
+                    outcome,
+                    macos::ApplyOutcome::Applied | macos::ApplyOutcome::Gone
+                )
+            }
+            Some(frame) => {
+                if frame.position_approximately_equals(home.observed, 1) {
+                    return true;
+                }
                 let outcome = self.backend.set_position(&home.window, frame);
                 log_event!(
                     "float home: {:?} to {:?} ({:?})",
@@ -172,7 +260,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     macos::ApplyOutcome::Applied | macos::ApplyOutcome::Gone
                 )
             }
-            Some(_) => true,
             None if from == to => true,
             None => self.carry_floating_window(&home.window, from, to),
         }

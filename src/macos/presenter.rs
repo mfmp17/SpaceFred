@@ -31,9 +31,12 @@ use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, Type};
 
 use crate::{AppInstanceId, PhysicalWindowId, Rect};
 
-use super::ax::{
-    application_element, attribute, cf_array_items, physical_window_id, set_attribute,
-    set_ax_timeout, set_position,
+use super::{
+    ax::{
+        application_element, attribute, cf_array_items, physical_window_id, set_attribute,
+        set_ax_timeout, set_position,
+    },
+    process_incarnation_matches,
 };
 
 /// A window's top-left corner in global display coordinates.
@@ -621,9 +624,57 @@ impl PresenterBackend for AxBackend {
         AxAppSink {
             app: app.clone(),
             application: application_element(app.pid),
-            windows: HashMap::new(),
-            enumerated: false,
+            windows: WindowHandleCache::default(),
         }
+    }
+}
+
+/// Per-hold window handle cache that enumerates `AXWindows` at most once per unseen window ID
+/// and remembers closed/missing IDs for the rest of the hold so a closed window never triggers
+/// repeated 120 Hz Accessibility IPC walks while a newly opened window still resolves once.
+struct WindowHandleCache<H> {
+    handles: HashMap<u32, H>,
+    missing: HashSet<u32>,
+}
+
+impl<H> Default for WindowHandleCache<H> {
+    fn default() -> Self {
+        Self {
+            handles: HashMap::new(),
+            missing: HashSet::new(),
+        }
+    }
+}
+
+impl<H> WindowHandleCache<H> {
+    fn clear(&mut self) {
+        self.handles.clear();
+        self.missing.clear();
+    }
+
+    fn get_or_enumerate(
+        &mut self,
+        window_id: u32,
+        enumerate: impl FnOnce() -> Vec<(u32, H)>,
+    ) -> Option<&H> {
+        if self.missing.contains(&window_id) {
+            return None;
+        }
+        if !self.handles.contains_key(&window_id) {
+            for (found_id, handle) in enumerate() {
+                self.missing.remove(&found_id);
+                self.handles.insert(found_id, handle);
+            }
+            if !self.handles.contains_key(&window_id) {
+                self.missing.insert(window_id);
+            }
+        }
+        self.handles.get(&window_id)
+    }
+
+    fn mark_gone(&mut self, window_id: u32) {
+        self.handles.remove(&window_id);
+        self.missing.insert(window_id);
     }
 }
 
@@ -631,30 +682,46 @@ impl PresenterBackend for AxBackend {
 pub struct AxAppSink {
     app: AppInstanceId,
     application: CFRetained<AXUIElement>,
-    windows: HashMap<u32, CFRetained<AXUIElement>>,
-    /// The app's window list is read at most once per hold, the first time a window is unknown.
-    enumerated: bool,
+    windows: WindowHandleCache<CFRetained<AXUIElement>>,
 }
 
 impl AxAppSink {
-    fn window(&mut self, id: &PhysicalWindowId) -> Option<&AXUIElement> {
-        if !self.windows.contains_key(&id.window_id) && !self.enumerated {
-            self.enumerated = true;
-            if let Ok(windows) = attribute::<CFArray>(&self.application, "AXWindows") {
-                for window in cf_array_items::<AXUIElement>(&windows) {
-                    if let Some(found) = physical_window_id(&self.app, window) {
-                        set_ax_timeout(window);
-                        self.windows.insert(found.window_id, window.retain());
-                    }
-                }
-            }
+    fn incarnation_live(&mut self) -> bool {
+        if process_incarnation_matches(&self.app) {
+            return true;
         }
-        self.windows.get(&id.window_id).map(|window| &**window)
+        self.windows.clear();
+        false
+    }
+
+    fn window(&mut self, id: &PhysicalWindowId) -> Option<&AXUIElement> {
+        if !self.incarnation_live() {
+            return None;
+        }
+        let app = &self.app;
+        let application = &self.application;
+        self.windows
+            .get_or_enumerate(id.window_id, || {
+                let Ok(windows) = attribute::<CFArray>(application, "AXWindows") else {
+                    return Vec::new();
+                };
+                cf_array_items::<AXUIElement>(&windows)
+                    .filter_map(|window| {
+                        let found = physical_window_id(app, window)?;
+                        set_ax_timeout(window);
+                        Some((found.window_id, window.retain()))
+                    })
+                    .collect()
+            })
+            .map(|window| &**window)
     }
 }
 
 impl AppSink for AxAppSink {
     fn suspend_enhanced_ui(&mut self) -> EnhancedUi {
+        if !self.incarnation_live() {
+            return EnhancedUi::AlreadyOff;
+        }
         match attribute::<CFBoolean>(&self.application, ENHANCED_UI) {
             Ok(value) if value.value() => {
                 if set_attribute(&self.application, ENHANCED_UI, CFBoolean::new(false))
@@ -671,11 +738,14 @@ impl AppSink for AxAppSink {
     }
 
     fn restore_enhanced_ui(&mut self) {
+        if !self.incarnation_live() {
+            return;
+        }
         let _: AXError = set_attribute(&self.application, ENHANCED_UI, CFBoolean::new(true));
     }
 
     fn set_position(&mut self, window: &PhysicalWindowId, (x, y): Point) -> WriteOutcome {
-        if window.app != self.app {
+        if window.app != self.app || !self.incarnation_live() {
             return WriteOutcome::Gone;
         }
         let Some(element) = self.window(window) else {
@@ -691,7 +761,7 @@ impl AppSink for AxAppSink {
         ) {
             AXError::Success => WriteOutcome::Written,
             AXError::InvalidUIElement => {
-                self.windows.remove(&window.window_id);
+                self.windows.mark_gone(window.window_id);
                 WriteOutcome::Gone
             }
             _ => WriteOutcome::Failed,

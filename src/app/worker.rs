@@ -1,5 +1,6 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_worker(
     commands: Receiver<WorkerCommand>,
     results: Sender<WorkerResult>,
@@ -8,14 +9,24 @@ pub(super) fn spawn_worker(
     parked: HashMap<crate::PhysicalWindowId, crate::Rect>,
     config: Config,
     workspace_state: Option<crate::workspace::WorkspaceState>,
+    initial_outputs: Option<macos::DisplayOutputs>,
+    bridge: UiBridge,
 ) {
     thread::spawn(move || {
         let mut config_stamp = crate::config::modified();
         let restore_on_start = workspace_state.is_none();
         let mut runtime = objc2::rc::autoreleasepool(|_| {
-            let mut runtime = WorkspaceRuntime::new(scope, parked, config, workspace_state);
+            let mut runtime = Box::new(WorkspaceRuntime::new(
+                scope,
+                parked,
+                config,
+                workspace_state,
+            ));
             runtime.restore_window_memory(load_window_memory());
             runtime.journal_start(!restore_on_start);
+            if let Some(outputs) = initial_outputs {
+                runtime.note_outputs(&outputs);
+            }
             // Windows still parked afterwards are retried by the paused loop's
             // restore or, while tiling, by each cycle's unowned-window recovery.
             if restore_on_start {
@@ -50,6 +61,12 @@ pub(super) fn spawn_worker(
             else {
                 return;
             };
+            if let Some(kept) = runtime.take_undo_kept()
+                && let Some(message) = arrange::undo_partial_restore_message(kept)
+            {
+                bridge.publish_toast(UiHudToast::paused(message));
+                bridge.publish_undo_kept(kept);
+            }
             let elapsed = started.elapsed();
             if elapsed >= SLOW_WORKER_COMMAND {
                 log_event!(

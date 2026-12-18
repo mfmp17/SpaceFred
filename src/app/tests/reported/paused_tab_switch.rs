@@ -208,3 +208,35 @@ fn a_window_parked_before_resume_keeps_its_tile_and_recovery_frame() {
         Some(WorkspaceId::TWO)
     );
 }
+
+#[test]
+fn hidden_tab_claim_requires_positive_tab_evidence_when_tracking_window_ids() {
+    let cancelled = AtomicBool::new(false);
+    let mut runtime = hidden_group();
+    runtime.backend.tracks_all_window_ids = true;
+    select_tab_while_paused(&mut runtime, false, &[&third_tab()]);
+    runtime.cycle(one_output(), &cancelled).unwrap();
+    assert_eq!(
+        runtime.workspaces.workspace_of(&first_tab()),
+        Some(WorkspaceId::TWO)
+    );
+    assert_eq!(
+        runtime.workspaces.workspace_of(&third_tab()),
+        Some(WorkspaceId::THREE)
+    );
+
+    // Pre-existing inactive tab known to WindowServer before Pause claims the tile.
+    let mut runtime = hidden_group();
+    runtime.backend.tracks_all_window_ids = true;
+    runtime.backend.server_frames.insert(third_tab(), frame(0));
+    runtime.backend.ordered_out.insert(third_tab().window_id);
+    runtime.cycle(one_output(), &cancelled).unwrap();
+    runtime.backend.server_frames.remove(&third_tab());
+    runtime.backend.ordered_out.remove(&third_tab().window_id);
+    select_tab_while_paused(&mut runtime, false, &[&third_tab()]);
+    runtime.cycle(one_output(), &cancelled).unwrap();
+    assert_eq!(
+        runtime.workspaces.workspace_of(&third_tab()),
+        Some(WorkspaceId::TWO)
+    );
+}

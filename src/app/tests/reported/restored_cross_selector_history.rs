@@ -11,7 +11,7 @@ fn action(
     rt: &mut WorkspaceRuntime<FakeBackend>,
     outputs: &macos::DisplayOutputs,
     action: WorkerAction,
-) -> Result<CycleStatus, String> {
+) -> Result<CycleStatus, WorkerError> {
     let Some(WorkerResult::Status { result, .. }) = rt.execute(
         WorkerCommand::Action(action, outputs.clone()),
         &AtomicBool::new(false),

@@ -1,13 +1,15 @@
+mod bands;
+mod cross_display;
+
 use super::super::input::PointerBounds;
 use super::super::*;
-use super::gesture::{GestureOverlay, OverlayKind, ShownDrop};
+use super::gesture::{GestureOverlay, OverlayKind, ShownDrop, TargetSnapshot};
+#[cfg(test)]
+pub(in crate::app) use bands::{DISPLAY_EDGE_DROP_BAND, display_edge_bands, display_row_bands};
+use bands::{display_edge_or_row_drop, drop_direction};
+pub(in crate::app) use cross_display::{CrossDisplayDrop, apply_cross_display_drop};
 
-/// Depth inside the tiled area (in addition to any outer gap) of the display's
-/// left and right full-height column drop bands, and of the top and bottom
-/// full-width row bands on portrait displays (`[labs] portrait_edge_rows`).
-pub(in crate::app) const DISPLAY_EDGE_DROP_BAND: i32 = 64;
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::app) enum DropTarget {
     /// Dock into a full-height half-width column on the display's left or right
     /// edge, or a full-width half-height row on a portrait display's top or bottom.
@@ -18,7 +20,10 @@ pub(in crate::app) enum DropTarget {
         direction: Option<Direction>,
     },
     /// Move to another display's active workspace.
-    OtherWorkspace(WorkspaceId),
+    OtherWorkspace {
+        workspace: WorkspaceId,
+        drop: CrossDisplayDrop,
+    },
     /// The drag started in Fullscreen Layout; toggling Split mid-drag must not
     /// turn its release into an accidental drop.
     IgnoredFullscreen,
@@ -35,7 +40,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         preview: bool,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         self.drop_window_tracked(window, point, None, None, preview, outputs, cancelled)
     }
 
@@ -49,9 +54,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         preview: bool,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let Some(source) = self.workspaces.workspace_of(&window) else {
-            self.gesture = None;
+            let _ = self.take_and_restore_superseded_gesture(None, preview, &outputs, cancelled);
             if !preview
                 && let Some(moved) =
                     self.drop_floating_window(window.clone(), outputs.clone(), cancelled)
@@ -60,75 +65,117 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
             return self.cycle(outputs, cancelled);
         };
-        if !self.is_visible(source, &outputs) || self.parked.contains_key(&window) {
-            self.gesture = None;
-            return Ok(self.status(0, &outputs));
+        if !self.is_visible(source, &outputs)
+            || !self
+                .scope
+                .manages_selector(self.workspaces.assignment(source))
+            || self.parked.contains_key(&window)
+        {
+            let failed =
+                self.take_and_restore_superseded_gesture(None, preview, &outputs, cancelled);
+            return Ok(self.status(failed, &outputs));
         }
         let source_output = output_for(&self.workspaces, source, &outputs);
-        let marked_fullscreen = matches!(
+        let gesture_started_fullscreen = matches!(
             self.gesture.as_ref(),
             Some(GestureOverlay {
                 window: dragged,
+                workspace,
                 kind: OverlayKind::Drag {
-                    shown: Some((_, DropTarget::IgnoredFullscreen)),
+                    started_in_fullscreen: true,
                     ..
                 },
-                ..
-            }) if *dragged == window
+            }) if *dragged == window && *workspace == source
         );
         // Fullscreen Layout left after the button went down, possibly before
         // the worker saw any preview of this drag (#619).
-        let started_in_fullscreen = marked_fullscreen
-            || pressed_at
-                .zip(self.fullscreen_left_at.get(&source))
-                .is_some_and(|(pressed, left)| pressed <= *left);
-        if self.workspaces.deck(source).is_monocle() || started_in_fullscreen {
-            // Fullscreen Layout ignores pointer drags: remember that the drag
-            // started in Fullscreen so toggling back to Split mid-drag never
-            // commits an accidental drop, and on release restore the tile
-            // wherever it was let go (#392).
+        let left_fullscreen_after_press = pressed_at
+            .zip(self.fullscreen_left_at.get(&source))
+            .is_some_and(|(pressed, left)| pressed <= *left);
+        let source_is_monocle = self.workspaces.deck(source).is_monocle();
+        let started_in_fullscreen =
+            source_is_monocle || gesture_started_fullscreen || left_fullscreen_after_press;
+        let cross_display_from_monocle = source_is_monocle
+            && self
+                .shown_at(point, &outputs)
+                .is_some_and(|target| target != source);
+        if (source_is_monocle && !cross_display_from_monocle)
+            || (!source_is_monocle && started_in_fullscreen)
+        {
+            // Same-display Fullscreen Layout ignores pointer drags, and leaving
+            // Fullscreen mid-drag never commits an accidental drop (#392, #619).
+            let (merged_bounds, mut failed) = self
+                .take_fullscreen_drag_state(&window, source, bounds, preview, &outputs, cancelled);
             if preview {
-                if !marked_fullscreen {
-                    self.gesture = Some(GestureOverlay {
-                        window,
-                        workspace: source,
-                        kind: OverlayKind::Drag {
-                            layout: self.workspaces.engine(source).layout().clone(),
-                            pointer_bounds: bounds,
-                            shown: Some((point, DropTarget::IgnoredFullscreen)),
-                        },
-                    });
-                }
-                return Ok(self.status(0, &outputs));
+                self.gesture = Some(GestureOverlay {
+                    window,
+                    workspace: source,
+                    kind: OverlayKind::Drag {
+                        layout: self.workspaces.engine(source).layout().clone(),
+                        pointer_bounds: merged_bounds,
+                        shown: Some((point, DropTarget::IgnoredFullscreen)),
+                        target_snapshot: None,
+                        previewed_target: None,
+                        drop_outline: None,
+                        started_in_fullscreen: true,
+                    },
+                });
+                return Ok(self.status(failed, &outputs));
             }
-            self.gesture = None;
             self.forget_readback(source, &window);
             // A tile let go a point or two from its frame is still inside the
             // write tolerance, so restore it exactly (#613).
             self.exact_spacing_workspaces.insert(source);
             let layout = self.layout_workspace(source, source_output, cancelled);
-            return Ok(self.status(layout.failed, &outputs));
+            failed += layout.failed;
+            return Ok(self.status(failed, &outputs));
         }
         self.forget_readback(source, &window);
         if let Some(left) = self.moved_mid_drag(&window, source, point, bounds) {
-            return self.settle_moved_mid_drag(left, source, preview, &outputs, cancelled);
+            return self.settle_moved_mid_drag(&window, left, source, preview, &outputs, cancelled);
         }
 
-        let (pre_drag_layout, effective_bounds, shown) = self.drag_overlay(&window, source, bounds);
+        let (
+            pre_drag_layout,
+            effective_bounds,
+            shown,
+            target_snapshot,
+            prev_target,
+            mut restored_failed,
+        ) = self.drag_overlay(&window, source, bounds, preview, &outputs, cancelled);
         let source_settings = self.layout_settings(source_output);
         // Released where the last preview was shown, with the pointer nowhere
         // new since, the drop is what that preview showed, even if settings
         // changed in between (#390). A destination workspace that stopped
         // being shown on the display under the pointer while the button was
-        // held no longer stands, whether it was hidden (#550) or moved to
-        // another display (#605).
+        // held no longer stands, whether it was hidden (#550), moved to
+        // another display (#605), or changed deck/layout/tile bindings.
         let shown = shown.filter(|(at, target)| {
             *at == point
                 && match target {
-                    DropTarget::OtherWorkspace(workspace) => {
+                    DropTarget::OtherWorkspace { workspace, drop } => {
                         self.shown_at(point, &outputs) == Some(*workspace)
+                            && target_snapshot.as_ref().is_some_and(
+                                |(snap_ws, snap_deck, snap_layout)| {
+                                    *snap_ws == *workspace
+                                        && *snap_deck == self.workspaces.deck(*workspace)
+                                        && snap_layout
+                                            == self.workspaces.engine(*workspace).layout()
+                                },
+                            )
+                            && match drop {
+                                CrossDisplayDrop::Tile { target, .. } => self
+                                    .workspaces
+                                    .engine(*workspace)
+                                    .slot_for_window(target)
+                                    .is_some(),
+                                CrossDisplayDrop::DisplayEdge(_) | CrossDisplayDrop::Default => {
+                                    true
+                                }
+                            }
                     }
-                    _ => true,
+                    DropTarget::IgnoredFullscreen => false,
+                    _ => !source_is_monocle,
                 }
         });
         let target = match shown {
@@ -143,26 +190,65 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 &outputs,
             ),
         };
-        if preview {
-            self.gesture = Some(GestureOverlay {
-                window: window.clone(),
-                workspace: source,
-                kind: OverlayKind::Drag {
-                    layout: pre_drag_layout.clone(),
-                    pointer_bounds: effective_bounds,
-                    shown: Some((point, target.clone())),
-                },
-            });
+        let next_other_workspace = match &target {
+            DropTarget::OtherWorkspace { workspace, .. } => Some(*workspace),
+            _ => None,
+        };
+        if let Some(prev) = prev_target.filter(|&prev| prev != source) {
+            let switched_away = next_other_workspace != Some(prev)
+                || (preview && self.workspaces.deck(prev).is_monocle());
+            if switched_away {
+                restored_failed +=
+                    self.restore_previewed_workspace(prev, &window, preview, &outputs, cancelled);
+            }
         }
 
         match target {
-            DropTarget::OtherWorkspace(target) => {
+            DropTarget::OtherWorkspace {
+                workspace: target_ws,
+                drop,
+            } => {
                 if preview {
-                    let failed =
-                        self.preview_saved_layout(source, &source_settings, &window, cancelled);
-                    return Ok(self.status(failed, &outputs));
+                    let target_snapshot = Some((
+                        target_ws,
+                        self.workspaces.deck(target_ws),
+                        self.workspaces.engine(target_ws).layout().clone(),
+                    ));
+                    let (preview_failed, previewed_target, drop_outline) = self
+                        .preview_cross_display_drop(
+                            &window,
+                            source,
+                            &source_settings,
+                            target_ws,
+                            &drop,
+                            &outputs,
+                            cancelled,
+                        );
+                    self.gesture = Some(GestureOverlay {
+                        window,
+                        workspace: source,
+                        kind: OverlayKind::Drag {
+                            layout: pre_drag_layout,
+                            pointer_bounds: effective_bounds,
+                            shown: Some((
+                                point,
+                                DropTarget::OtherWorkspace {
+                                    workspace: target_ws,
+                                    drop,
+                                },
+                            )),
+                            target_snapshot,
+                            previewed_target,
+                            drop_outline,
+                            started_in_fullscreen,
+                        },
+                    });
+                    return Ok(self.status(restored_failed + preview_failed, &outputs));
                 }
-                self.move_window(window, target, outputs, cancelled)
+                let mut status =
+                    self.move_window_with_drop(window, target_ws, Some(drop), outputs, cancelled)?;
+                status.failed += restored_failed;
+                Ok(status)
             }
             DropTarget::DisplayEdge(direction) => {
                 let mut candidate = pre_drag_layout.clone();
@@ -174,20 +260,28 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.finish_local_drop(
                     source,
                     &window,
+                    pre_drag_layout,
+                    effective_bounds,
+                    (point, DropTarget::DisplayEdge(direction)),
+                    started_in_fullscreen,
                     changed.then_some(candidate),
                     preview,
+                    restored_failed,
                     source_output,
                     &source_settings,
                     &outputs,
                     cancelled,
                 )
             }
-            DropTarget::LocalTile { target, direction } => {
+            DropTarget::LocalTile {
+                target: tile_target,
+                direction,
+            } => {
                 let mut candidate = pre_drag_layout.clone();
                 let engine = self.workspaces.engine(source);
                 let changed = match (
                     engine.slot_for_window(&window),
-                    engine.slot_for_window(&target),
+                    engine.slot_for_window(&tile_target),
                 ) {
                     (Some(moved), Some(target_slot)) => match direction {
                         Some(direction) => candidate.move_relative(moved, target_slot, direction),
@@ -198,8 +292,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.finish_local_drop(
                     source,
                     &window,
+                    pre_drag_layout,
+                    effective_bounds,
+                    (
+                        point,
+                        DropTarget::LocalTile {
+                            target: tile_target,
+                            direction,
+                        },
+                    ),
+                    started_in_fullscreen,
                     changed.then_some(candidate),
                     preview,
+                    restored_failed,
                     source_output,
                     &source_settings,
                     &outputs,
@@ -209,13 +314,65 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             DropTarget::None | DropTarget::IgnoredFullscreen => self.finish_local_drop(
                 source,
                 &window,
+                pre_drag_layout,
+                effective_bounds,
+                (point, DropTarget::None),
+                started_in_fullscreen,
                 None,
                 preview,
+                restored_failed,
                 source_output,
                 &source_settings,
                 &outputs,
                 cancelled,
             ),
+        }
+    }
+
+    fn take_fullscreen_drag_state(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        source: WorkspaceId,
+        bounds: Option<PointerBounds>,
+        preview: bool,
+        outputs: &macos::DisplayOutputs,
+        cancelled: &AtomicBool,
+    ) -> (Option<PointerBounds>, usize) {
+        match self.gesture.take() {
+            Some(GestureOverlay {
+                window: dragged,
+                workspace,
+                kind:
+                    OverlayKind::Drag {
+                        mut pointer_bounds,
+                        previewed_target,
+                        ..
+                    },
+            }) if dragged == *window && workspace == source => {
+                if let Some(bounds) = bounds {
+                    match &mut pointer_bounds {
+                        Some(existing) => existing.merge(bounds),
+                        None => pointer_bounds = Some(bounds),
+                    }
+                }
+                let failed = previewed_target
+                    .filter(|&prev| prev != source)
+                    .map_or(0, |prev| {
+                        self.restore_previewed_workspace(prev, window, preview, outputs, cancelled)
+                    });
+                (pointer_bounds, failed)
+            }
+            Some(other) => (
+                bounds,
+                self.restore_superseded_overlay(
+                    other,
+                    (!preview).then_some(source),
+                    preview,
+                    outputs,
+                    cancelled,
+                ),
+            ),
+            None => (bounds, 0),
         }
     }
 
@@ -258,17 +415,50 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// workspace the window left and the one it joined.
     fn settle_moved_mid_drag(
         &mut self,
+        window: &crate::PhysicalWindowId,
         left: WorkspaceId,
         source: WorkspaceId,
         preview: bool,
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         if preview {
-            return Ok(self.status(0, outputs));
+            let mut failed = 0;
+            let stale_target = match &mut self.gesture {
+                Some(GestureOverlay {
+                    kind:
+                        OverlayKind::Drag {
+                            previewed_target,
+                            drop_outline,
+                            ..
+                        },
+                    ..
+                }) => {
+                    *drop_outline = None;
+                    previewed_target
+                        .take()
+                        .filter(|&prev| prev != left && prev != source)
+                }
+                _ => None,
+            };
+            if let Some(prev) = stale_target {
+                failed += self.restore_previewed_workspace(prev, window, true, outputs, cancelled);
+            }
+            return Ok(self.status(failed, outputs));
         }
-        self.gesture = None;
+        let prev_target = match self.gesture.take() {
+            Some(GestureOverlay {
+                kind: OverlayKind::Drag {
+                    previewed_target, ..
+                },
+                ..
+            }) => previewed_target.filter(|&prev| prev != left && prev != source),
+            _ => None,
+        };
         let mut failed = 0;
+        if let Some(prev) = prev_target {
+            failed += self.restore_previewed_workspace(prev, window, false, outputs, cancelled);
+        }
         if self.is_visible(left, outputs) {
             let output = output_for(&self.workspaces, left, outputs);
             failed += self.layout_workspace(left, output, cancelled).failed;
@@ -279,21 +469,26 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         Ok(self.status(failed, outputs))
     }
 
-    /// The drag's layout at its start, the pointer's extent so far, and the
-    /// target its last preview showed. A drag of another window starts over,
-    /// and so does one whose workspace layout an earlier command already edited
-    /// (a layout toggle while the button was held): the drop applies to that
-    /// edited layout and is classified afresh instead of replaying a preview
-    /// shown against the old one (#524).
+    /// The drag's layout at its start, the pointer's extent so far, the target
+    /// its last preview showed, and any destination workspace whose siblings
+    /// were previewed. A drag of another window starts over, and so does one
+    /// whose workspace layout an earlier command already edited (#524).
+    #[allow(clippy::type_complexity)]
     fn drag_overlay(
         &mut self,
         window: &crate::PhysicalWindowId,
         source: WorkspaceId,
         bounds: Option<PointerBounds>,
+        preview: bool,
+        outputs: &macos::DisplayOutputs,
+        cancelled: &AtomicBool,
     ) -> (
         crate::layout_tree::LayoutTree,
         Option<PointerBounds>,
         Option<ShownDrop>,
+        Option<TargetSnapshot>,
+        Option<WorkspaceId>,
+        usize,
     ) {
         match self.gesture.take() {
             Some(GestureOverlay {
@@ -304,6 +499,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         layout,
                         mut pointer_bounds,
                         shown,
+                        target_snapshot,
+                        previewed_target,
+                        ..
                     },
             }) if dragged == *window && workspace == source => {
                 let shown_with = pointer_bounds;
@@ -319,14 +517,48 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 let shown = shown.filter(|_| pointer_bounds == shown_with);
                 let current = self.workspaces.engine(source).layout();
                 if *current != layout {
-                    return (current.clone(), pointer_bounds, None);
+                    return (
+                        current.clone(),
+                        pointer_bounds,
+                        None,
+                        None,
+                        previewed_target,
+                        0,
+                    );
                 }
-                (layout, pointer_bounds, shown)
+                (
+                    layout,
+                    pointer_bounds,
+                    shown,
+                    target_snapshot,
+                    previewed_target,
+                    0,
+                )
             }
-            _ => (
+            Some(other) => {
+                let failed = self.restore_superseded_overlay(
+                    other,
+                    Some(source),
+                    preview,
+                    outputs,
+                    cancelled,
+                );
+                (
+                    self.workspaces.engine(source).layout().clone(),
+                    bounds,
+                    None,
+                    None,
+                    None,
+                    failed,
+                )
+            }
+            None => (
                 self.workspaces.engine(source).layout().clone(),
                 bounds,
                 None,
+                None,
+                None,
+                0,
             ),
         }
     }
@@ -342,42 +574,54 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         bounds: Option<PointerBounds>,
         outputs: &macos::DisplayOutputs,
     ) -> DropTarget {
-        let rows = self.config.labs().portrait_edge_rows;
-        // With row bands, a side band also covers the menu bar and Dock strips at its
-        // ends, so a pointer that only crossed into them has not left the side (#612).
-        let strips =
-            (rows && usable.height > usable.width).then(|| display_screen(source_output, outputs));
-        if let Some(direction) = display_edge_drop(point, source_output, usable, bounds, strips) {
-            return DropTarget::DisplayEdge(direction);
-        }
-        if rows
-            && let Some(direction) = display_row_drop(point, source_output, usable, bounds, outputs)
+        let source_is_monocle = self.workspaces.deck(source).is_monocle();
+        if !source_is_monocle
+            && let Some(direction) =
+                display_edge_or_row_drop(point, source_output, usable, bounds, outputs)
         {
             return DropTarget::DisplayEdge(direction);
         }
-        if let Some(tile) = self
-            .navigation_tiles(outputs)
-            .into_iter()
-            .find(|tile| tile.window != *window && tile.frame.contains(point.0, point.1))
+        let tiles = self.navigation_tiles(outputs);
+        if !source_is_monocle
+            && let Some(tile) = tiles.iter().find(|tile| {
+                tile.workspace == source
+                    && tile.window != *window
+                    && tile.frame.contains(point.0, point.1)
+            })
         {
-            return if tile.workspace != source {
-                DropTarget::OtherWorkspace(tile.workspace)
-            } else {
-                DropTarget::LocalTile {
-                    direction: drop_direction(point, tile.frame),
-                    target: tile.window,
-                }
+            return DropTarget::LocalTile {
+                direction: drop_direction(point, tile.frame),
+                target: tile.window.clone(),
             };
         }
-        if let Some(target) = self.shown_at(point, outputs)
-            && target != source
-        {
-            return DropTarget::OtherWorkspace(target);
+        let other = self
+            .shown_at(point, outputs)
+            .filter(|&ws| ws != source)
+            .or_else(|| {
+                tiles
+                    .iter()
+                    .find(|tile| {
+                        tile.workspace != source
+                            && tile.window != *window
+                            && self
+                                .scope
+                                .manages_selector(self.workspaces.assignment(tile.workspace))
+                            && tile.frame.contains(point.0, point.1)
+                    })
+                    .map(|tile| tile.workspace)
+            });
+        if let Some(target) = other {
+            let drop =
+                self.resolve_cross_display_drop(window, target, point, bounds, &tiles, outputs);
+            return DropTarget::OtherWorkspace {
+                workspace: target,
+                drop,
+            };
         }
         DropTarget::None
     }
 
-    /// The workspace shown on the display under `point`, if any.
+    /// The managed workspace shown on the display under `point`, if any.
     pub(in crate::app) fn shown_at(
         &self,
         point: (i32, i32),
@@ -386,7 +630,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let display = outputs.display_at(point)?;
         self.visible_workspaces(outputs)
             .into_iter()
-            .find(|resolved| resolved.display_id == display.id)
+            .find(|resolved| {
+                resolved.display_id == display.id && self.scope.manages_selector(&resolved.selector)
+            })
             .map(|resolved| resolved.workspace)
     }
 
@@ -395,42 +641,82 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         source: WorkspaceId,
         window: &crate::PhysicalWindowId,
+        pre_drag_layout: crate::layout_tree::LayoutTree,
+        effective_bounds: Option<PointerBounds>,
+        shown: ShownDrop,
+        started_in_fullscreen: bool,
         candidate: Option<crate::layout_tree::LayoutTree>,
         preview: bool,
+        restored_failed: usize,
         source_output: crate::Rect,
         source_settings: &Settings,
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         if preview {
-            let failed = match candidate {
+            let (failed, drop_outline) = match candidate {
                 Some(candidate) => {
                     let placements = self.workspaces.engine(source).placements_for_tree(
                         &candidate,
                         source_settings,
                         &self.minimum_sizes,
                     );
-                    self.apply_gesture_preview(
+                    let outline = self
+                        .visible_workspaces(outputs)
+                        .into_iter()
+                        .find(|resolved| resolved.workspace == source)
+                        .zip(
+                            placements
+                                .iter()
+                                .find(|placement| placement.window.as_ref() == Some(window))
+                                .map(|placement| placement.frame),
+                        )
+                        .map(|(resolved, frame)| UiDragOutline {
+                            display_id: resolved.display_id,
+                            screen: resolved.screen,
+                            frame,
+                        });
+                    let failed = self.apply_gesture_preview(
                         placements,
                         source,
                         source_settings,
                         window,
                         cancelled,
-                    )
+                    );
+                    (failed, outline)
                 }
-                None => self.preview_saved_layout(source, source_settings, window, cancelled),
+                None => (
+                    self.preview_saved_layout(source, source_settings, window, cancelled),
+                    None,
+                ),
             };
-            return Ok(self.status(failed, outputs));
+            self.gesture = Some(GestureOverlay {
+                window: window.clone(),
+                workspace: source,
+                kind: OverlayKind::Drag {
+                    layout: pre_drag_layout,
+                    pointer_bounds: effective_bounds,
+                    shown: Some(shown),
+                    target_snapshot: None,
+                    previewed_target: None,
+                    drop_outline,
+                    started_in_fullscreen,
+                },
+            });
+            return Ok(self.status(restored_failed + failed, outputs));
         }
         if let Some(candidate) = candidate {
             self.workspaces
                 .engine_mut(source)
                 .commit_layout_tree(candidate);
+            self.space_transition
+                .departed_layouts
+                .forget_active_return(source);
         }
         self.note_tab_selected_mid_drag(source, window);
         let layout = self.layout_workspace(source, source_output, cancelled);
         self.persist_workspace_state_if_changed()?;
-        Ok(self.status(layout.failed, outputs))
+        Ok(self.status(restored_failed + layout.failed, outputs))
     }
 
     /// A native tab selected while the button was held: the incoming tab is
@@ -461,7 +747,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
 
     /// Show the siblings where the saved layout puts them, a minimum-size fit
     /// and any resize of it included (#388).
-    fn preview_saved_layout(
+    pub(in crate::app) fn preview_saved_layout(
         &mut self,
         workspace: WorkspaceId,
         settings: &Settings,
@@ -471,184 +757,4 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let placements = self.workspaces.engine(workspace).placements(settings);
         self.apply_gesture_preview(placements, workspace, settings, dragged, cancelled)
     }
-}
-
-/// Left and right full-height edge bands on `output`. Each band runs the full
-/// height of `output`, includes the outer gap on that edge, and lies strictly
-/// inside `output`.
-pub(in crate::app) fn display_edge_bands(
-    output: crate::Rect,
-    usable: crate::Rect,
-) -> (crate::Rect, crate::Rect) {
-    let inset = DISPLAY_EDGE_DROP_BAND.min(usable.width / 6).max(0);
-    let left_end = (usable.x + inset).clamp(output.x, output.x + output.width);
-    let right_start = (usable.x + usable.width - inset).clamp(output.x, output.x + output.width);
-    let left = crate::Rect {
-        x: output.x,
-        y: output.y,
-        width: left_end - output.x,
-        height: output.height,
-    };
-    let right = crate::Rect {
-        x: right_start,
-        y: output.y,
-        width: output.x + output.width - right_start,
-        height: output.height,
-    };
-    (left, right)
-}
-
-/// The full bounds of the display whose tiled area is `output`, or `output` itself.
-fn display_screen(output: crate::Rect, outputs: &macos::DisplayOutputs) -> crate::Rect {
-    outputs
-        .displays()
-        .iter()
-        .zip(outputs.screens())
-        .find(|(display, _)| display.frame == output)
-        .map_or(output, |(_, screen)| screen)
-}
-
-/// `strips`, when given, is the display's full bounds: a side band then arms only once
-/// the pointer has left it together with the menu bar and Dock strips at its ends.
-fn display_edge_drop(
-    point: (i32, i32),
-    output: crate::Rect,
-    usable: crate::Rect,
-    bounds: Option<PointerBounds>,
-    strips: Option<crate::Rect>,
-) -> Option<Direction> {
-    if !output.contains(point.0, point.1) {
-        return None;
-    }
-    let (left, right) = display_edge_bands(output, usable);
-    let arming = |side: crate::Rect| {
-        strips.map_or(side, |screen| {
-            let y = screen.y.min(side.y);
-            let end = (screen.y + screen.height).max(side.y + side.height);
-            crate::Rect {
-                y,
-                height: end - y,
-                ..side
-            }
-        })
-    };
-    for (side, direction) in [(left, Direction::Left), (right, Direction::Right)] {
-        if side.contains(point.0, point.1) {
-            let armed = bounds.is_none_or(|bounds| !bounds.entirely_inside(arming(side)));
-            return armed.then_some(direction);
-        }
-    }
-    None
-}
-
-/// Top and bottom full-width edge bands on a portrait `output`, `None` when the
-/// tiled area is not taller than it is wide. Each band reaches `DISPLAY_EDGE_DROP_BAND`
-/// into the tiled area, includes the outer gap on that edge, and extends over the
-/// menu bar or Dock strip between `output` and the edge of `screen` (the display's
-/// full bounds). A corner belongs to the side band, armed or not, in the strips too.
-pub(in crate::app) fn display_row_bands(
-    output: crate::Rect,
-    usable: crate::Rect,
-    screen: crate::Rect,
-) -> Option<(crate::Rect, crate::Rect)> {
-    if usable.height <= usable.width {
-        return None;
-    }
-    let inset = DISPLAY_EDGE_DROP_BAND.min(usable.height / 6).max(0);
-    let output_bottom = output.y + output.height;
-    let top_end = (usable.y + inset).clamp(output.y, output_bottom);
-    let bottom_start = (usable.y + usable.height - inset).clamp(output.y, output_bottom);
-    let top_start = screen.y.min(output.y);
-    let bottom_end = (screen.y + screen.height).max(output_bottom);
-    let left = screen.x.min(output.x);
-    let width = (screen.x + screen.width).max(output.x + output.width) - left;
-    let top = crate::Rect {
-        x: left,
-        y: top_start,
-        width,
-        height: top_end - top_start,
-    };
-    let bottom = crate::Rect {
-        x: left,
-        y: bottom_start,
-        width,
-        height: bottom_end - bottom_start,
-    };
-    Some((top, bottom))
-}
-
-fn display_row_drop(
-    point: (i32, i32),
-    output: crate::Rect,
-    usable: crate::Rect,
-    bounds: Option<PointerBounds>,
-    outputs: &macos::DisplayOutputs,
-) -> Option<Direction> {
-    // A corner belongs to the side band even before that band is armed.
-    let (left, right) = display_edge_bands(output, usable);
-    if left.contains(point.0, point.1) || right.contains(point.0, point.1) {
-        return None;
-    }
-    let screen = display_screen(output, outputs);
-    let (top, bottom) = display_row_bands(output, usable, screen)?;
-    let (band, row) = [(top, Direction::Up), (bottom, Direction::Down)]
-        .into_iter()
-        .find(|(band, _)| band.contains(point.0, point.1))?;
-    // Past `output`, a row band's ends over the menu bar or Dock strip are corners
-    // too, and belong to the side band (#504). A side Dock strip outside the row
-    // bands stays no band at all.
-    let corner = |from: i32, to: i32| crate::Rect {
-        x: from,
-        y: band.y,
-        width: to - from,
-        height: band.height,
-    };
-    // A corner arms with its side band: a pointer that has only been in the two
-    // has not left the side.
-    let with_side = |corner: crate::Rect, side: crate::Rect| {
-        let y = corner.y.min(side.y);
-        let end = (corner.y + corner.height).max(side.y + side.height);
-        crate::Rect {
-            height: end - y,
-            y,
-            ..corner
-        }
-    };
-    let (arming, direction) = [
-        (corner(band.x, left.x + left.width), left, Direction::Left),
-        (
-            corner(right.x, band.x + band.width),
-            right,
-            Direction::Right,
-        ),
-    ]
-    .into_iter()
-    .find(|(end, _, _)| end.contains(point.0, point.1))
-    .map_or((band, row), |(end, side, direction)| {
-        (with_side(end, side), direction)
-    });
-    let armed = bounds.is_none_or(|bounds| !bounds.entirely_inside(arming));
-    armed.then_some(direction)
-}
-
-fn drop_direction(point: (i32, i32), frame: crate::Rect) -> Option<Direction> {
-    let distances = [
-        (point.0 - frame.x, Direction::Left, frame.width),
-        (
-            frame.x + frame.width - point.0,
-            Direction::Right,
-            frame.width,
-        ),
-        (point.1 - frame.y, Direction::Up, frame.height),
-        (
-            frame.y + frame.height - point.1,
-            Direction::Down,
-            frame.height,
-        ),
-    ];
-    distances
-        .into_iter()
-        .filter(|(distance, _, extent)| *distance <= *extent / 4)
-        .min_by_key(|(distance, _, _)| *distance)
-        .map(|(_, direction, _)| direction)
 }

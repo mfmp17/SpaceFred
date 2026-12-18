@@ -2,12 +2,19 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use rune::Pixels;
 
-/// Icons draw at this many pixels square, enough for the largest at 2x.
+/// Icons draw at this many pixels square, enough for every small icon (up to 32 pt) at 2x.
 const ICON_PX: u32 = 64;
+
+/// The Desk Switcher's top row draws icons at up to 128 pt, so its icons are rasterized
+/// separately at this many pixels square (128 pt at 2x) instead of stretching [`ICON_PX`].
+const LARGE_ICON_PX: u32 = 256;
 
 #[derive(Clone)]
 pub struct App {
@@ -16,18 +23,51 @@ pub struct App {
     pub icon: Option<Pixels>,
 }
 
+/// Process-wide cache of looked-up app names and rasterized icons shared across
+/// Settings, HUD, Window Overlay, and Desk Switcher so each bundle ID is only
+/// queried and rasterized once on the main thread.
+#[derive(Clone, Default)]
+pub struct SharedCatalog(Arc<Mutex<HashMap<String, App>>>);
+
 #[derive(Default)]
 pub struct Catalog {
     apps: HashMap<String, App>,
+    /// [`LARGE_ICON_PX`] icons, looked up only for the surfaces that draw them that big.
+    large: HashMap<String, Option<Pixels>>,
+    /// Display names cached without rasterizing a small [`ICON_PX`] icon first.
+    names: HashMap<String, String>,
+    shared: SharedCatalog,
 }
 
 impl Catalog {
-    /// The app with `bundle_id`, looked up once.
+    #[must_use]
+    pub fn with_shared(shared: SharedCatalog) -> Self {
+        Self {
+            apps: HashMap::new(),
+            large: HashMap::new(),
+            names: HashMap::new(),
+            shared,
+        }
+    }
+
+    /// The app with `bundle_id`, looked up once across all surfaces sharing this catalog.
     pub fn get(&mut self, bundle_id: &str) -> App {
-        self.apps
-            .entry(bundle_id.to_owned())
-            .or_insert_with(|| lookup(bundle_id))
-            .clone()
+        if let Some(app) = self.apps.get(bundle_id) {
+            return app.clone();
+        }
+        if let Ok(guard) = self.shared.0.lock()
+            && let Some(app) = guard.get(bundle_id)
+        {
+            let app = app.clone();
+            self.apps.insert(bundle_id.to_owned(), app.clone());
+            return app;
+        }
+        let app = lookup(bundle_id);
+        if let Ok(mut guard) = self.shared.0.lock() {
+            guard.insert(bundle_id.to_owned(), app.clone());
+        }
+        self.apps.insert(bundle_id.to_owned(), app.clone());
+        app
     }
 
     /// Already looked up, for the view (which can't look anything up).
@@ -55,7 +95,81 @@ impl Catalog {
         (icons, names)
     }
 
+    /// 256 px icons for the installed apps among `bundle_ids`, each rasterized once, for views
+    /// that draw icons bigger than the 64 px ones cover at 2x.
+    pub fn large_icons<'a>(
+        &mut self,
+        bundle_ids: impl IntoIterator<Item = &'a String>,
+    ) -> HashMap<String, Pixels> {
+        let mut icons = HashMap::new();
+        for bundle_id in bundle_ids {
+            let icon = self
+                .large
+                .entry(bundle_id.clone())
+                .or_insert_with(|| lookup_icon(bundle_id, LARGE_ICON_PX));
+            if let Some(pixels) = icon {
+                icons.insert(bundle_id.clone(), pixels.clone());
+            }
+        }
+        icons
+    }
+
+    /// 256 px icons and display names for `bundle_ids`, avoiding redundant 64 px icon rasterization
+    /// when a surface only renders large icons (such as Ghost Slots).
+    pub fn large_icons_and_names<'a>(
+        &mut self,
+        bundle_ids: impl IntoIterator<Item = &'a String>,
+    ) -> (HashMap<String, Pixels>, HashMap<String, String>) {
+        let mut icons = HashMap::new();
+        let mut names = HashMap::new();
+        for bundle_id in bundle_ids {
+            if names.contains_key(bundle_id) {
+                continue;
+            }
+            let cached_name = self
+                .names
+                .get(bundle_id)
+                .cloned()
+                .or_else(|| self.apps.get(bundle_id).map(|app| app.name.clone()))
+                .or_else(|| {
+                    self.shared
+                        .0
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.get(bundle_id).map(|app| app.name.clone()))
+                });
+            let cached_large = self.large.get(bundle_id).cloned();
+            let (name, large_icon) = match (cached_name, cached_large) {
+                (Some(name), Some(icon)) => (name, icon),
+                (Some(name), None) => {
+                    let icon = lookup_icon(bundle_id, LARGE_ICON_PX);
+                    self.large.insert(bundle_id.clone(), icon.clone());
+                    (name, icon)
+                }
+                (None, Some(icon)) => {
+                    let name = lookup_name(bundle_id);
+                    self.names.insert(bundle_id.clone(), name.clone());
+                    (name, icon)
+                }
+                (None, None) => {
+                    let app = lookup_at(bundle_id, LARGE_ICON_PX);
+                    self.names.insert(bundle_id.clone(), app.name.clone());
+                    self.large.insert(bundle_id.clone(), app.icon.clone());
+                    (app.name, app.icon)
+                }
+            };
+            names.insert(bundle_id.clone(), name);
+            if let Some(pixels) = large_icon {
+                icons.insert(bundle_id.clone(), pixels);
+            }
+        }
+        (icons, names)
+    }
+
     pub fn insert(&mut self, bundle_id: &str, app: App) {
+        if let Ok(mut guard) = self.shared.0.lock() {
+            guard.insert(bundle_id.to_owned(), app.clone());
+        }
         self.apps.insert(bundle_id.to_owned(), app);
     }
 }
@@ -215,6 +329,11 @@ pub fn category(_: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn lookup(bundle_id: &str) -> App {
+    lookup_at(bundle_id, ICON_PX)
+}
+
+#[cfg(target_os = "macos")]
+fn lookup_at(bundle_id: &str, px: u32) -> App {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSFileManager, NSString};
     objc2::rc::autoreleasepool(|_| {
@@ -232,7 +351,7 @@ fn lookup(bundle_id: &str) -> App {
             .displayNameAtPath(&path)
             .to_string();
         let name = name.strip_suffix(".app").unwrap_or(&name).to_owned();
-        let icon = raster::fitted(&workspace.iconForFile(&path), ICON_PX).map(|(w, h, rgba)| {
+        let icon = raster::fitted(&workspace.iconForFile(&path), px).map(|(w, h, rgba)| {
             let pixels = Pixels::new();
             pixels.set(w, h, rgba);
             pixels
@@ -241,12 +360,62 @@ fn lookup(bundle_id: &str) -> App {
     })
 }
 
+#[cfg(target_os = "macos")]
+fn lookup_name(bundle_id: &str) -> String {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSFileManager, NSString};
+    objc2::rc::autoreleasepool(|_| {
+        let Some(path) = NSWorkspace::sharedWorkspace()
+            .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))
+            .and_then(|url| url.path())
+        else {
+            return fallback_name(bundle_id);
+        };
+        let name = NSFileManager::defaultManager()
+            .displayNameAtPath(&path)
+            .to_string();
+        name.strip_suffix(".app").unwrap_or(&name).to_owned()
+    })
+}
+
+/// The installed app's icon drawn `px` pixels square, `None` when it isn't installed here.
+#[cfg(target_os = "macos")]
+fn lookup_icon(bundle_id: &str, px: u32) -> Option<Pixels> {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::NSString;
+    objc2::rc::autoreleasepool(|_| {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let path = workspace
+            .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))?
+            .path()?;
+        let (w, h, rgba) = raster::fitted(&workspace.iconForFile(&path), px)?;
+        let pixels = Pixels::new();
+        pixels.set(w, h, rgba);
+        Some(pixels)
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn lookup_icon(_: &str, _: u32) -> Option<Pixels> {
+    None
+}
+
 #[cfg(not(target_os = "macos"))]
 fn lookup(bundle_id: &str) -> App {
+    lookup_at(bundle_id, ICON_PX)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn lookup_at(bundle_id: &str, _: u32) -> App {
     App {
         name: fallback_name(bundle_id),
         icon: None,
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn lookup_name(bundle_id: &str) -> String {
+    fallback_name(bundle_id)
 }
 
 /// `com.tinyspeck.slackmacgap` → `Slackmacgap`: the last part of the ID, for apps not installed.
@@ -290,16 +459,21 @@ mod raster {
         for line in bytes.chunks_exact(stride) {
             out.extend_from_slice(&line[..row]);
         }
-        // The bitmap is premultiplied.
+        // The bitmap is premultiplied. Headless SSH sessions without an active iconservices
+        // cache can yield an all-transparent buffer; return None so views draw their fallback.
+        let mut any_visible = false;
         for pixel in out.as_chunks_mut::<4>().0 {
             let alpha = u16::from(pixel[3]);
+            if alpha > 0 {
+                any_visible = true;
+            }
             if alpha > 0 && alpha < 255 {
                 for channel in &mut pixel[..3] {
                     *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
                 }
             }
         }
-        Some((px, px, out))
+        any_visible.then_some((px, px, out))
     }
 
     fn draw(edge: isize, paint: impl FnOnce()) -> Option<Retained<NSBitmapImageRep>> {

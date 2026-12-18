@@ -210,10 +210,10 @@ fn a_single_window_workspace_stays_put_on_a_repeat_press() {
     }
 }
 
-/// A floating window of the workspace can hold focus but has no place in the
-/// tile order, so a repeat press steps onto the remembered tile.
+/// Repeat presses walk the same live ring as Option+backtick: tiles in stable
+/// order, then owned floats, wrapping back to the first tile.
 #[test]
-fn a_repeat_press_from_a_float_lands_on_the_remembered_tile() {
+fn repeat_presses_cycle_through_tiles_and_floats_wrapping() {
     let two = WorkspaceId::new(2).unwrap();
     let first = window(10);
     let second = window(20);
@@ -230,10 +230,69 @@ fn a_repeat_press_from_a_float_lands_on_the_remembered_tile() {
     press(&mut runtime, WorkerAction::SwitchWorkspace(two));
     assert_eq!(runtime.backend.focused, Some(first.clone()));
 
-    runtime.workspaces.remember_focus(two, &second);
-    runtime.backend.focused = Some(floating);
     press(&mut runtime, WorkerAction::SwitchWorkspace(two));
     assert_eq!(runtime.backend.focused, Some(second));
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(two));
+    assert_eq!(runtime.backend.focused, Some(floating));
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(two));
+    assert_eq!(runtime.backend.focused, Some(first));
+}
+
+/// With a single tiled window (including under Fullscreen Layout) and a float on
+/// the same workspace, repeat presses toggle back and forth instead of burying
+/// the float behind the tile.
+#[test]
+fn repeat_press_toggles_between_lone_fullscreen_tile_and_float() {
+    let four = WorkspaceId::new(4).unwrap();
+    let tile = window(10);
+    let floating = window(20);
+    let mut backend = FakeBackend::default();
+    backend.frames.insert(tile.clone(), frame(50));
+    backend.frames.insert(floating.clone(), frame(300));
+    let mut runtime = runtime(backend);
+    bind(&mut runtime, four, &tile);
+    runtime.workspaces.own_floating(floating.clone(), four);
+    press(&mut runtime, WorkerAction::SwitchWorkspace(four));
+    assert_eq!(runtime.backend.focused, Some(tile.clone()));
+    press(&mut runtime, WorkerAction::ToggleFullscreenLayout);
+    assert!(runtime.workspaces.deck(four).is_monocle());
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(four));
+    assert_eq!(runtime.backend.focused, Some(floating.clone()));
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(four));
+    assert_eq!(runtime.backend.focused, Some(tile));
+}
+
+/// Repeat presses skip minimized or hidden (set-aside) windows instead of
+/// bringing them back.
+#[test]
+fn repeat_press_skips_set_aside_windows() {
+    let two = WorkspaceId::new(2).unwrap();
+    let first = window(10);
+    let minimized = window(20);
+    let floating = window(30);
+    let mut backend = FakeBackend::default();
+    backend.frames.insert(first.clone(), frame(50));
+    backend.frames.insert(minimized.clone(), frame(300));
+    backend.frames.insert(floating.clone(), frame(600));
+    backend.set_aside.insert(minimized.clone());
+    backend.ordered_out.insert(minimized.window_id);
+    let mut runtime = runtime(backend);
+    bind(&mut runtime, two, &first);
+    bind(&mut runtime, two, &minimized);
+    runtime.workspaces.own_floating(floating.clone(), two);
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(two));
+    assert_eq!(runtime.backend.focused, Some(first.clone()));
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(two));
+    assert_eq!(runtime.backend.focused, Some(floating));
+
+    press(&mut runtime, WorkerAction::SwitchWorkspace(two));
+    assert_eq!(runtime.backend.focused, Some(first));
 }
 
 /// Cycling is an explicit keyboard focus move, so it warps the pointer onto the

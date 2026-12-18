@@ -14,6 +14,15 @@ fn tile(on: u8, slot: u64) -> Choice {
         workspace: workspace(on),
         target: SwitchWindowTarget::Slot(SlotId(slot)),
         bundle: Some(format!("app.{slot}")),
+        window: u32::try_from(slot).unwrap(),
+    }
+}
+
+/// `tile` belonging to `bundle`.
+fn of(bundle: &str, choice: Choice) -> Choice {
+    Choice {
+        bundle: Some(bundle.into()),
+        ..choice
     }
 }
 
@@ -25,6 +34,7 @@ fn choices() -> Choices {
         active: Some(0),
         workspaces: vec![workspace(1), workspace(2), workspace(3), workspace(4)],
         current: Some(workspace(1)),
+        shown: vec![workspace(1), workspace(2)],
     }
 }
 
@@ -218,11 +228,11 @@ fn escape_and_holds_cancel_without_switching() {
 }
 
 #[test]
-fn grave_keeps_only_the_current_workspace_and_toggles_back() {
+fn d_keeps_only_the_current_workspace_and_toggles_back() {
     let start = Instant::now();
     let mut switcher = opened(start);
     assert_eq!(selected_slot(&switcher), Some(20));
-    switcher.key(ms(start, 200), SwitcherKey::Grave);
+    switcher.key(ms(start, 200), SwitcherKey::ThisDesk);
     assert!(switcher.current_only());
     // Window 20 is on workspace 2: the selection moves to workspace 1's other window.
     assert_eq!(selected_slot(&switcher), Some(30));
@@ -230,7 +240,7 @@ fn grave_keeps_only_the_current_workspace_and_toggles_back() {
     assert_eq!(selected_slot(&switcher), Some(10));
     switcher.key(ms(start, 260), SwitcherKey::Tab { backward: false });
     assert_eq!(selected_slot(&switcher), Some(30));
-    switcher.key(ms(start, 290), SwitcherKey::Grave);
+    switcher.key(ms(start, 290), SwitcherKey::ThisDesk);
     assert!(!switcher.current_only());
     assert_eq!(
         selected_slot(&switcher),
@@ -271,17 +281,38 @@ fn left_and_right_walk_workspaces_including_empty_ones() {
 }
 
 #[test]
-fn up_and_down_stay_on_one_workspace() {
+fn down_enters_the_desk_tray_then_steps_one_workspace_and_up_goes_back() {
     let start = Instant::now();
     let mut switcher = opened(start);
+    assert_eq!(switcher.zone(), Zone::Apps);
+    assert_eq!(
+        switcher.key(ms(start, 190), SwitcherKey::Up),
+        Outcome::default(),
+        "nothing above the apps"
+    );
     switcher.key(ms(start, 200), SwitcherKey::Left);
+    assert_eq!(
+        switcher.zone(),
+        Zone::Desks,
+        "arrows across desks wake the tray"
+    );
     assert_eq!(selected_slot(&switcher), Some(10));
     switcher.key(ms(start, 230), SwitcherKey::Down);
     assert_eq!(selected_slot(&switcher), Some(30));
     switcher.key(ms(start, 260), SwitcherKey::Down);
     assert_eq!(selected_slot(&switcher), Some(10));
-    switcher.key(ms(start, 290), SwitcherKey::Up);
-    assert_eq!(selected_slot(&switcher), Some(30));
+    assert!(switcher.key(ms(start, 290), SwitcherKey::Up).changed);
+    assert_eq!(switcher.zone(), Zone::Apps);
+    assert_eq!(selected_slot(&switcher), Some(10), "the selection stays");
+    switcher.key(ms(start, 320), SwitcherKey::Down);
+    assert_eq!(switcher.zone(), Zone::Desks);
+    assert_eq!(
+        selected_slot(&switcher),
+        Some(10),
+        "the first ↓ only enters"
+    );
+    switcher.key(ms(start, 350), SwitcherKey::Tab { backward: false });
+    assert_eq!(switcher.zone(), Zone::Apps, "Tab is the app row's");
 }
 
 #[test]
@@ -351,8 +382,11 @@ fn a_newer_snapshot_keeps_the_same_window_selected() {
     newer.windows.insert(0, tile(2, 50));
     newer.active = Some(1);
     assert!(switcher.refresh(newer).changed);
-    assert_eq!(switcher.selection(), Some(Selection::Window(3)));
+    // The session keeps its order: the new window joins at the end, and nothing shifts.
+    assert_eq!(switcher.selection(), Some(Selection::Window(2)));
     assert_eq!(selected_slot(&switcher), Some(30));
+    assert_eq!(switcher.choices().windows[4].window, 50);
+    assert_eq!(switcher.choices().active, Some(0));
     // A selected window that closed hands the selection to the most recent other one.
     let mut gone = choices();
     gone.windows.remove(2);
@@ -369,6 +403,7 @@ fn nothing_to_switch_to_commits_nothing() {
         active: Some(0),
         workspaces: vec![workspace(1)],
         current: Some(workspace(1)),
+        shown: vec![workspace(1)],
     };
     lone.press(start, false, true, one);
     assert_eq!(lone.command_up().command, None);
@@ -419,4 +454,173 @@ fn hovering_moves_selection_and_clicking_commits_immediately() {
     assert!(clicked.changed);
     assert_eq!(clicked.command, switch(1, 30));
     assert!(!switcher.is_active());
+}
+
+/// Terminal has two windows (10 focused on 1, 30 on 1) and a third (50 on 3); Mail has 20 on 2.
+fn grouped() -> Choices {
+    Choices {
+        windows: vec![
+            of("terminal", tile(1, 10)),
+            of("mail", tile(2, 20)),
+            of("terminal", tile(1, 30)),
+            tile(3, 40),
+            of("terminal", tile(3, 50)),
+        ],
+        ..choices()
+    }
+}
+
+fn opened_with(start: Instant, choices: fn() -> Choices) -> Switcher {
+    let mut switcher = Switcher::default();
+    switcher.press(start, false, true, choices);
+    switcher.tick(ms(start, 130), true);
+    switcher
+}
+
+#[test]
+fn apps_group_windows_by_bundle_in_order_of_their_most_recent_window() {
+    let switcher = opened_with(Instant::now(), grouped);
+    let apps = switcher.apps();
+    let bundles: Vec<_> = apps.iter().map(|app| app.bundle.as_deref()).collect();
+    assert_eq!(
+        bundles,
+        vec![Some("terminal"), Some("mail"), Some("app.40")]
+    );
+    assert_eq!(apps[0].windows, vec![0, 2, 4], "most recent first");
+}
+
+#[test]
+fn tab_steps_apps_and_grave_steps_the_selected_app_s_windows() {
+    let start = Instant::now();
+    let mut switcher = opened_with(start, grouped);
+    assert_eq!(
+        selected_slot(&switcher),
+        Some(20),
+        "the previous window: Mail"
+    );
+    switcher.key(ms(start, 200), SwitcherKey::Tab { backward: false });
+    assert_eq!(
+        selected_slot(&switcher),
+        Some(40),
+        "the next app, not Terminal's 30"
+    );
+    switcher.key(ms(start, 230), SwitcherKey::Tab { backward: false });
+    assert_eq!(
+        selected_slot(&switcher),
+        Some(10),
+        "wraps to Terminal's most recent"
+    );
+    switcher.key(ms(start, 260), SwitcherKey::Grave { backward: false });
+    assert_eq!(selected_slot(&switcher), Some(30));
+    switcher.key(ms(start, 290), SwitcherKey::Grave { backward: false });
+    assert_eq!(selected_slot(&switcher), Some(50));
+    switcher.key(ms(start, 320), SwitcherKey::Grave { backward: true });
+    assert_eq!(selected_slot(&switcher), Some(30));
+    switcher.key(ms(start, 350), SwitcherKey::Tab { backward: true });
+    assert_eq!(selected_slot(&switcher), Some(40), "back past Terminal");
+}
+
+#[test]
+fn a_quick_tap_ping_pongs_between_two_windows_of_one_app() {
+    let two = || Choices {
+        windows: vec![of("terminal", tile(1, 10)), of("terminal", tile(1, 30))],
+        active: Some(0),
+        workspaces: vec![workspace(1)],
+        current: Some(workspace(1)),
+        shown: vec![workspace(1)],
+    };
+    let mut switcher = Switcher::default();
+    switcher.press(Instant::now(), false, false, two);
+    assert_eq!(switcher.command_up(), Outcome::default());
+    let mut tapped = Switcher::default();
+    assert_eq!(
+        tapped.press(Instant::now(), false, false, two).command,
+        switch(1, 30)
+    );
+}
+
+#[test]
+fn f_floats_or_tiles_the_selection_in_place_and_stays_open() {
+    let start = Instant::now();
+    let mut switcher = opened(start);
+    let floated = switcher.key(ms(start, 200), SwitcherKey::Float);
+    assert_eq!(
+        floated.command,
+        Some(SwitcherCommand::Place {
+            workspace: workspace(2),
+            target: SwitchWindowTarget::Slot(SlotId(20)),
+            to: workspace(2),
+            float: Some(true),
+        })
+    );
+    assert!(switcher.is_open());
+    // The worker floats it: its target becomes the window, and the selection follows it.
+    let mut after = choices();
+    after.windows[1].target = SwitchWindowTarget::Window(20);
+    assert!(switcher.refresh(after).changed);
+    assert_eq!(
+        switcher.selected(),
+        Some((workspace(2), Some(SwitchWindowTarget::Window(20))))
+    );
+    assert_eq!(
+        switcher.key(ms(start, 260), SwitcherKey::Float).command,
+        Some(SwitcherCommand::Place {
+            workspace: workspace(2),
+            target: SwitchWindowTarget::Window(20),
+            to: workspace(2),
+            float: Some(false),
+        }),
+        "a float tiles again"
+    );
+    // Workspace 3 is not on screen: its windows cannot float from here.
+    switcher.key(ms(start, 280), SwitcherKey::Tab { backward: false });
+    switcher.key(ms(start, 290), SwitcherKey::Tab { backward: false });
+    assert_eq!(selected_slot(&switcher), Some(40));
+    assert_eq!(
+        switcher.key(ms(start, 320), SwitcherKey::Float).command,
+        None
+    );
+}
+
+#[test]
+fn a_drop_moves_a_window_keeps_the_switcher_open_and_follows_it() {
+    let start = Instant::now();
+    let mut closed = Switcher::default();
+    let target = SwitchWindowTarget::Slot(SlotId(40));
+    assert_eq!(
+        closed.place(workspace(3), target, workspace(4), Some(false)),
+        Outcome::default()
+    );
+    let mut switcher = opened(start);
+    let dropped = switcher.place(workspace(3), target, workspace(4), Some(false));
+    assert_eq!(
+        dropped.command,
+        Some(SwitcherCommand::Place {
+            workspace: workspace(3),
+            target,
+            to: workspace(4),
+            float: Some(false),
+        })
+    );
+    assert!(dropped.changed && switcher.is_open());
+    assert_eq!(
+        selected_slot(&switcher),
+        Some(40),
+        "the dropped window is selected"
+    );
+    // Moved, it is a new slot on workspace 4 and the most recent window: the row keeps its
+    // order and the selection stays on it.
+    let mut after = choices();
+    let mut moved = after.windows.remove(3);
+    moved.workspace = workspace(4);
+    moved.target = SwitchWindowTarget::Slot(SlotId(41));
+    after.windows.insert(0, moved);
+    after.active = Some(0);
+    switcher.refresh(after);
+    assert_eq!(switcher.choices().windows[3].window, 40);
+    assert_eq!(
+        switcher.selected(),
+        Some((workspace(4), Some(SwitchWindowTarget::Slot(SlotId(41)))))
+    );
+    assert_eq!(switcher.zone(), Zone::Desks);
 }

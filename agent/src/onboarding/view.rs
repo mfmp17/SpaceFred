@@ -1,10 +1,8 @@
 //! The four-step Rune setup tour view: Welcome, Accessibility, Your workspaces, and Try it.
 
-use rune::{
-    Color, El, Icon, Shadow, Spring, SpringPair, TextStyle, Transition, Tx, col, el, icon, row,
-    text,
-};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, glyphs};
+use rune::{Color, El, Shadow, Spring, SpringPair, TextStyle, Transition, Tx, col, el, row, text};
+use rune_kit::{Checkbox, ControlSize, IconButton, IconButtonVariant};
+use spaceman::app::UiLaunchAtLogin;
 
 use super::{
     Input, Step, arrange, arrange::Board, conflicts::Conflict, flow::View, input, resolve, stage,
@@ -20,12 +18,6 @@ const LEAD: TextStyle = TextStyle::new(15.0, 400.0).lh(22.0);
 const STEP_ENTER: Spring = Spring::new(0.3, 0.0);
 const STEP_EXIT: Spring = Spring::new(0.25, 0.0);
 
-static ACCESSIBILITY_ICON: Icon = Icon {
-    name: "spaceman-accessibility",
-    view: 16.0,
-    body: include_str!("../../assets/layout.svg"),
-};
-
 fn title_style(dark: bool) -> TextStyle {
     TextStyle::new(26.0, if dark { 540.0 } else { 600.0 })
         .lh(32.0)
@@ -39,7 +31,14 @@ pub fn overlay(ui: &Ui, p: Paint, still: bool) -> Option<El> {
     let step_body = match view.step {
         Step::Welcome => welcome(p),
         Step::Setup => setup(p, &view, &tour.conflicts),
-        Step::Arrange => workspaces(ui, p, &tour.board),
+        Step::Arrange => workspaces(
+            ui,
+            p,
+            &view,
+            &tour.board,
+            &tour.conflicts,
+            tour.undo_notice.as_deref(),
+        ),
         Step::TryIt => try_it::view(ui, p, &view, &tour.play, still),
     };
     let width = step_width(view.step);
@@ -132,33 +131,14 @@ fn primary_label(view: &View, nothing_to_arrange: bool) -> (&'static str, bool) 
 fn footer(p: Paint, view: &View, nothing_to_arrange: bool, width: f32) -> El {
     let (label, forward) = primary_label(view, nothing_to_arrange);
     let enabled = view.step != Step::Setup || view.ready;
-    let mut btn = Button::new(label)
-        .variant(ButtonVariant::Contrast)
-        .control_size(ControlSize::Large);
-    if forward {
-        btn = btn.label_with(move |font, ink| {
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(text(label).key("label").font(font).color(ink))
-                .child(icon(&glyphs::ARROW_RIGHT, 16.0).key("arrow").color(ink))
-        });
-    }
-    let primary = if enabled {
-        btn.on_press_tx(|ui: &mut Ui, tx: &mut Tx| advance(ui, Input::Continue, tx))
-            .build(p.k)
-            .px(12.0)
-            .radius(p.k.radius.md)
-            .key("tour-continue")
-            .default_button()
-    } else {
-        btn.disabled(true)
-            .build(p.k)
-            .px(12.0)
-            .radius(p.k.radius.md)
-            .opacity(if p.k.dark { 0.3 } else { 1.0 })
-            .key("tour-continue")
-    };
+    let primary = controls::forward_button_enabled(
+        p,
+        "tour-continue",
+        label,
+        forward,
+        enabled,
+        |ui: &mut Ui, tx: &mut Tx| advance(ui, Input::Continue, tx),
+    );
     let start = match view.step {
         Step::TryIt => Some(controls::quiet_button(
             p,
@@ -176,10 +156,15 @@ fn footer(p: Paint, view: &View, nothing_to_arrange: bool, width: f32) -> El {
         _ => None,
     };
     let skip = (view.step == Step::Arrange).then(|| {
+        let help = if !view.tiling && !view.manual {
+            "Start tiling without moving windows across workspaces"
+        } else {
+            "Leave every window where it is"
+        };
         controls::button(p, "tour-skip", "Skip", ButtonKind::Secondary, |ui, tx| {
             advance(ui, Input::Skip, tx);
         })
-        .help("Leave every window where it is")
+        .help(help)
     });
     row()
         .key("tour-footer")
@@ -324,39 +309,13 @@ fn welcome_hero(p: Paint) -> El {
     )
 }
 
-/// The permission step asks for one thing. Under it, one quiet row for each thing that would
-/// fight Spaceman for the same windows and is really on; nothing when none is.
-fn setup(p: Paint, view: &View, conflicts: &[Conflict]) -> El {
-    let waiting = view.accessibility == controls::PermissionControl::Waiting;
-    let access_desc = if view.ready {
-        (
-            "Moves windows and listens for global shortcuts.".to_owned(),
-            p.muted(),
-        )
-    } else if waiting {
-        (spaceman::permission_guide::add_instructions(), p.warning())
-    } else {
-        (
-            "Needed to move windows and register global shortcuts.".to_owned(),
-            p.muted(),
-        )
-    };
-    let access_kind = if view.ready {
-        ButtonKind::Secondary
-    } else {
-        ButtonKind::Primary
-    };
-    let access_row = controls::icon_row(
-        p,
-        "setup-accessibility",
-        &ACCESSIBILITY_ICON,
-        spaceman::permission_guide::list_name(),
-        Some(access_desc),
-        controls::permission_control(p, "setup-grant", view.accessibility, access_kind, |ui| {
-            input(ui, Input::GrantAccessibility);
-        }),
-    );
-    let conflict_rows: Vec<El> = conflicts
+/// One quiet row for each thing that would fight Spaceman for the same windows and is really on;
+/// nothing when none is.
+fn conflict_card(p: Paint, conflicts: &[Conflict]) -> Option<El> {
+    if conflicts.is_empty() {
+        return None;
+    }
+    let rows = conflicts
         .iter()
         .enumerate()
         .map(|(index, conflict)| {
@@ -375,6 +334,41 @@ fn setup(p: Paint, view: &View, conflicts: &[Conflict]) -> El {
             )
         })
         .collect();
+    Some(controls::card(p, "conflict-card", rows))
+}
+
+/// The permission step asks for one thing. Under it, one quiet row for each thing that would
+/// fight Spaceman for the same windows and is really on; nothing when none is.
+fn setup(p: Paint, view: &View, conflicts: &[Conflict]) -> El {
+    let waiting = view.accessibility == controls::PermissionControl::Waiting;
+    let access_desc = if view.ready {
+        (
+            "Moves windows and runs your shortcuts.".to_owned(),
+            p.muted(),
+        )
+    } else if waiting {
+        (spaceman::permission_guide::add_instructions(), p.warning())
+    } else {
+        (
+            "Needed to move windows and run your shortcuts.".to_owned(),
+            p.muted(),
+        )
+    };
+    let access_kind = if view.ready {
+        ButtonKind::Secondary
+    } else {
+        ButtonKind::Primary
+    };
+    let access_row = controls::icon_row(
+        p,
+        "setup-accessibility",
+        &rune_theme_opencode::icons::LOCK,
+        spaceman::permission_guide::list_name(),
+        Some(access_desc),
+        controls::permission_control(p, "setup-grant", view.accessibility, access_kind, |ui| {
+            input(ui, Input::GrantAccessibility);
+        }),
+    );
     col()
         .key("setup")
         .gap(24.0)
@@ -384,18 +378,53 @@ fn setup(p: Paint, view: &View, conflicts: &[Conflict]) -> El {
                 .key("setup-cards")
                 .gap(12.0)
                 .child(controls::card(p, "setup-card", vec![access_row]))
-                .children(
-                    (!conflict_rows.is_empty())
-                        .then(|| controls::card(p, "conflict-card", conflict_rows)),
-                ),
+                .children(conflict_card(p, conflicts)),
         )
 }
 
-fn workspaces(ui: &Ui, p: Paint, board: &Board) -> El {
+pub(super) fn launch_at_login_checkbox(
+    ui: &Ui,
+    p: Paint,
+    checked: bool,
+    key: &str,
+    on_toggle: impl Fn(&mut Ui, &mut Tx) + 'static,
+) -> El {
+    let mut login = Checkbox::new(checked).label("Launch at login");
+    match ui.agent.as_ref().map(|agent| &agent.launch_at_login) {
+        Some(UiLaunchAtLogin::NeedsApproval) if checked => {
+            login =
+                login.description("Approve SpaceFred in System Settings › General › Login Items.");
+        }
+        Some(UiLaunchAtLogin::Failed(error)) => login = login.description(error.clone()),
+        _ => {}
+    }
+    login.on_toggle_tx(on_toggle).build(p.k).key(key)
+}
+
+fn workspaces(
+    ui: &Ui,
+    p: Paint,
+    view: &View,
+    board: &Board,
+    conflicts: &[Conflict],
+    undo_notice: Option<&str>,
+) -> El {
+    let login = launch_at_login_checkbox(ui, p, view.launch_at_login, "arrange-login", |ui, _| {
+        input(ui, Input::ToggleLaunchAtLogin)
+    });
     col()
         .key("workspaces")
-        .gap(24.0)
+        .gap(16.0)
         .center()
         .child(title_block(p, "Your workspaces", None))
         .child(arrange::view(ui, p, board))
+        .children(undo_notice.map(|notice| {
+            text(notice)
+                .key("undo-notice")
+                .font(p.description())
+                .color(p.warning())
+                .align(rune::Align::Center)
+        }))
+        .children(conflict_card(p, conflicts).map(|card| card.w(WIDTH)))
+        .child(login)
 }

@@ -1,24 +1,34 @@
-use super::switching::RepeatSwitch;
 use super::*;
 
 mod debug;
+mod outputs;
+mod per_display;
+mod status;
 pub(super) use debug::RuntimeDebug;
+use outputs::selector_available;
+pub(super) use outputs::{failed_results, output_for};
 
 pub(super) struct CycleStatus {
-    pub(super) missing_frontmost_window: Option<AppInstanceId>,
+    pub(super) missing_frontmost_window: Option<Box<AppInstanceId>>,
     pub(super) close_recheck: Option<Instant>,
+    pub(super) space_hold_until: Option<Instant>,
     pub(super) active: Vec<WorkspaceId>,
-    pub(super) layouts: Vec<status_item::WorkspaceLayout>,
-    pub(super) menu: Vec<status_item::DisplayWorkspaces>,
+    pub(super) layouts: Box<[status_item::WorkspaceLayout]>,
+    pub(super) menu: Box<[status_item::DisplayWorkspaces]>,
     pub(super) failed: usize,
-    pub(super) hud: Option<UiHudEvent>,
+    pub(super) hud: Option<Box<UiHudEvent>>,
     /// What the window overlay shows, when it asked.
-    pub(super) window_overlay: Option<UiWindowOverlay>,
+    pub(super) window_overlay: Option<Box<UiWindowOverlay>>,
+    /// Drop-slot outline for an active tile drag preview, if any.
+    pub(super) drag_outline: Option<UiDragOutline>,
+    /// Reserved Ghost Slots on currently visible managed displays.
+    pub(super) ghost_displays: Box<[UiGhostDisplay]>,
 }
 
 pub(super) struct LayoutStatus {
     pub(super) failed: usize,
     pub(super) blocked: bool,
+    pub(super) unavailable: Vec<crate::PhysicalWindowId>,
 }
 
 #[derive(Clone)]
@@ -35,23 +45,22 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     pub(super) backend: B,
     pub(super) scope: ManagementScope,
     pub(super) workspaces: Workspaces,
-    pub(super) known_apps: [HashMap<AppInstanceId, String>; WorkspaceId::COUNT],
-    pub(super) constrained:
-        [HashMap<crate::PhysicalWindowId, (crate::Rect, crate::Rect)>; WorkspaceId::COUNT],
-    /// Target frames reported as `Applied` on the latest layout pass, awaiting
-    /// observation readback. Electron apps accept `AXSize` writes synchronously
-    /// and clamp to their aspect-ratio or size limits asynchronously afterward.
-    pub(super) applied: [HashMap<crate::PhysicalWindowId, cycle::AppliedFrame>; WorkspaceId::COUNT],
-    /// Consecutive bounced or rejected applications per window for the same
-    /// target frame; past `APPLY_ATTEMPT_LIMIT` the target is frozen.
-    pub(super) apply_attempts:
-        [HashMap<crate::PhysicalWindowId, (crate::Rect, u8)>; WorkspaceId::COUNT],
+    pub(super) known_apps: [HashMap<AppInstanceId, String>; WorkspaceId::TOTAL_SLOTS],
+    /// Per-workspace constrained, applied, and apply-attempt tracking kept in sync.
+    pub(super) frame_state: [super::frame_state::WorkspaceFrameState; WorkspaceId::TOTAL_SLOTS],
     /// Parked windows' recovery frames and parking phases, and the windows
     /// exempt from parking because they keep un-parking themselves.
     pub(super) parked: ParkTable,
-    /// Bound windows omitted from the AX snapshot but still listed by CG,
-    /// with their settling and close-recheck state.
+    /// Apps whose parked window(s) were recently restored, keeping them eligible for off-screen
+    /// modal dialog rescue across retry passes and brief post-restore ordering delays (#894).
+    pub(super) recently_restored_apps: HashMap<AppInstanceId, (crate::Rect, Instant)>,
+    /// Unmanaged dialogs that were on-screen alongside an app window when it parked (while a
+    /// sibling of the same app remained visible or restoring), keyed to that parked parent so
+    /// background modal rescue never yanks a parked window's departing child dialog (#894).
+    pub(super) parked_app_dialogs: HashMap<u32, crate::PhysicalWindowId>,
+    /// Bound windows AX omits while CG still lists them, with settling and close-recheck state.
     pub(super) omitted_windows: HashMap<crate::PhysicalWindowId, cycle::Omission>,
+    pub(super) settled_omissions: HashMap<crate::PhysicalWindowId, cycle::SettledOmission>,
     /// Incoming native tabs held from a route mid-handoff, and since when (#706).
     pub(super) tab_handoffs: HashMap<crate::PhysicalWindowId, Instant>,
     /// Tiles just moved to another workspace, by the tab they took, and where they were (#759).
@@ -59,6 +68,8 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     /// Owned windows Accessibility reports gone while the window server still
     /// lists them, and when that began.
     pub(super) inaccessible_since: HashMap<crate::PhysicalWindowId, Instant>,
+    /// When each `inaccessible_since` window was last checked; a longer gap restarts its grace.
+    pub(super) inaccessible_checked: HashMap<crate::PhysicalWindowId, Instant>,
     /// Smallest width and height each window has refused to shrink below.
     pub(super) minimum_sizes: HashMap<crate::PhysicalWindowId, (i32, i32)>,
     /// Where each window last floated, for Toggle Float to restore instead of
@@ -78,8 +89,13 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     /// Fullscreen Layout tiles each workspace lost to a hide or minimize,
     /// whose return brings the mode back once it emptied (#668).
     pub(super) fullscreen_set_aside: HashMap<WorkspaceId, cycle::SetAsideTiles>,
+    /// Live tiled windows released when minimized (`⌘M`) or hidden (`⌘H`), kept until they
+    /// return to a tile or disappear from the window server so `settings.float_new_windows`
+    /// restores them as tiles and preserves Fullscreen Layout resumption (#668, #905).
+    pub(super) released_set_aside_tiles: HashSet<crate::PhysicalWindowId>,
     pub(super) exact_spacing_workspaces: HashSet<WorkspaceId>,
     pub(super) persisted_workspace_state: crate::workspace::WorkspaceState,
+    last_state_error: Option<String>,
     /// Title-free placements that survive application relaunches and reboots.
     pub(super) memory: MemoryState,
     pub(super) journal: JournalState,
@@ -91,6 +107,21 @@ pub(super) struct WorkspaceRuntime<B = MacWorkspaceBackend> {
     pub(super) last_tab_detach_handoff: Option<super::detach_tab::TabDetachHandoff>,
     /// The setup tour's arrangement: where it sends unowned windows, and how to undo it.
     pub(super) arranging: super::arrange::ArrangeState,
+    pub(super) space_transition: space_transition::SpaceTransitionState,
+    /// Workspace-switch launches awaiting their initial window or debounce expiry.
+    pub(super) pending_launches: HashMap<String, switching::PendingLaunch>,
+    pub(super) next_launch_seq: u64,
+    /// Transient per-cycle snapshot reused by `focus_cues` in `published_status`
+    /// so steady-state cycles avoid duplicate CG window-list and MC queries.
+    pub(super) cycle_cues_cache: Option<CycleCuesCache>,
+}
+
+pub(super) struct CycleCuesCache {
+    /// On-screen frames captured during `run_cycle`, kept only when no layout,
+    /// scratchpad, or tab-detach writes moved windows afterward.
+    pub(super) onscreen_frames: Option<HashMap<u32, crate::Rect>>,
+    /// `active_space_hold` already verified Mission Control was not active.
+    pub(super) mission_control_clear: bool,
 }
 
 impl WorkspaceRuntime<MacWorkspaceBackend> {
@@ -110,15 +141,22 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// New named workspaces get their hotkeys at the next restart.
     pub(super) fn replace_config(&mut self, config: Config) {
         if config.spacing() != self.config.spacing() {
-            self.exact_spacing_workspaces.extend(WorkspaceId::all());
+            self.exact_spacing_workspaces
+                .extend(WorkspaceId::all_slots());
         }
         // An edit that only renames the selector a display is known by (its
         // UUID instead of secondary) keeps that display's workspace in front
         // (#423). Only a workspace a display shows qualifies: a hidden one
         // that is still its own selector's last workspace stays hidden (#542).
         let known = self.displays.known_outputs().cloned();
+        if !config.per_display_workspaces() && self.workspaces.is_per_display() {
+            let named: HashSet<_> = config.named_workspaces().collect();
+            self.workspaces
+                .retain_named(|workspace| named.contains(&workspace));
+            self.disable_per_display_pools(known.as_ref(), &config);
+        }
         let homes_before: Vec<_> = known.as_ref().map_or_else(Vec::new, |outputs| {
-            WorkspaceId::all()
+            WorkspaceId::all_slots()
                 .map(|workspace| output_for(&self.workspaces, workspace, outputs))
                 .collect()
         });
@@ -139,6 +177,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         self.config = config;
         self.unmovable_stale.forget_ignored();
         if let Some(outputs) = &known {
+            self.sync_display_pools(outputs);
             self.carry_floats_to_new_homes(&homes_before, outputs);
         }
     }
@@ -151,45 +190,70 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if let WorkerCommand::Action(_, outputs) | WorkerCommand::Gesture(_, _, outputs) = &command
         {
             self.follow_displays(outputs);
+            self.sync_display_pools(outputs);
             self.settle_empty_choice(outputs);
         }
         // Once the button is up, a gesture whose mouse-up never arrived (an
-        // unreadable final frame, #395) is over: its previews are undone.
-        if let WorkerCommand::Action(_, outputs) = &command
-            && !self.backend.mouse_down()
-        {
-            self.abandon_gesture(Some(outputs), cancelled);
+        // unreadable final frame, #395) is over: its previews are undone once
+        // no Space slide or Mission Control hold is active. While held, explicit
+        // actions restore previewed siblings first so switches never park a
+        // temporary preview frame, while keeping the gesture's release context.
+        if let WorkerCommand::Action(action, outputs) = &command {
+            if !self.backend.mouse_down() {
+                if !matches!(action, WorkerAction::Retile)
+                    && (!matches!(action, WorkerAction::FocusHovered { .. })
+                        || self.active_space_hold(outputs).is_none())
+                {
+                    self.abandon_gesture(Some(outputs), cancelled);
+                }
+            } else if !matches!(
+                action,
+                WorkerAction::Retile
+                    | WorkerAction::FocusHovered { .. }
+                    | WorkerAction::MarkWrong(_)
+            ) {
+                self.suspend_gesture_preview(outputs, cancelled);
+            }
         }
+        self.cycle_cues_cache = None;
+        let is_drag_preview = matches!(command, WorkerCommand::Gesture(_, true, _));
+        let is_pure_retile = matches!(command, WorkerCommand::Action(WorkerAction::Retile, _));
         let (result, outputs) = match command {
             WorkerCommand::Action(action, outputs) => (
                 self.execute_action(action, outputs.clone(), cancelled),
                 outputs,
             ),
             WorkerCommand::Gesture(gesture, preview, outputs) => {
-                let window = match &gesture {
-                    FinalGesture::Drop { window, .. } | FinalGesture::Resize(window, _) => window,
-                };
-                for attempts in &mut self.apply_attempts {
-                    attempts.remove(window);
-                }
-                // Gestures never move the pointer: their moves run as passive.
-                let result = match gesture {
-                    FinalGesture::Drop {
-                        window,
-                        point,
-                        bounds,
-                        pressed_at,
-                    } => self.drop_window_tracked(
-                        window,
-                        point,
-                        bounds,
-                        pressed_at,
-                        preview,
-                        outputs.clone(),
-                        cancelled,
-                    ),
-                    FinalGesture::Resize(window, frame) => {
-                        self.resize_window(window, frame, preview, outputs.clone(), cancelled)
+                let result = if let Some(until) = self.mission_control_until(&outputs) {
+                    Ok(self.defer_for_space_transition(until, &outputs))
+                } else {
+                    let window = match &gesture {
+                        FinalGesture::Drop { window, .. } | FinalGesture::Resize(window, _) => {
+                            window
+                        }
+                    };
+                    for state in &mut self.frame_state {
+                        state.apply_attempts.remove(window);
+                    }
+                    // Gestures never move the pointer: their moves run as passive.
+                    match gesture {
+                        FinalGesture::Drop {
+                            window,
+                            point,
+                            bounds,
+                            pressed_at,
+                        } => self.drop_window_tracked(
+                            window,
+                            point,
+                            bounds,
+                            pressed_at,
+                            preview,
+                            outputs.clone(),
+                            cancelled,
+                        ),
+                        FinalGesture::Resize(window, frame) => {
+                            self.resize_window(window, frame, preview, outputs.clone(), cancelled)
+                        }
                     }
                 };
                 (result, outputs)
@@ -203,6 +267,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 let requested = self.parked.len();
                 // Restored scratchpad windows are ordinary windows when tiling resumes.
                 self.clear_scratchpad();
+                self.clear_all_pending_launches();
+                self.space_transition.departed_layouts.clear();
                 let failed = self.restore_all();
                 self.journal_restore("restore all", requested, failed);
                 // Pause, quit and restart all restore first; the layout they
@@ -216,20 +282,27 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             WorkerCommand::Inventory(outputs) => {
                 return Some(WorkerResult::Inventory(Box::new(self.inventory(&outputs))));
             }
+            WorkerCommand::Debug(outputs) => {
+                let debug = outputs
+                    .or_else(|| self.displays.known_outputs().cloned())
+                    .map(|outputs| Box::new(self.debug_state(&outputs)));
+                return Some(WorkerResult::Debug(debug));
+            }
             WorkerCommand::Stop => {
                 self.journal_event(crate::journal::JournalEvent::Stop);
                 self.flush_workspace_state();
                 return None;
             }
         };
-        self.sync_scratchpad(&outputs);
+        if !is_pure_retile {
+            self.cycle_cues_cache = None;
+        }
+        if self.sync_scratchpad(&outputs) {
+            self.cycle_cues_cache = None;
+        }
         self.check_arrangement(&outputs);
         self.reconcile_mru();
-        Some(WorkerResult::Status {
-            result,
-            debug: Box::new(self.debug_state(&outputs)),
-            switcher: Box::new(self.switcher_snapshot(&outputs)),
-        })
+        Some(self.published_status(result, &outputs, !is_drag_preview))
     }
 
     fn execute_action(
@@ -237,7 +310,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         action: WorkerAction,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let origin = super::commands::CommandOrigin::of(&action);
         match action {
             WorkerAction::Retile => {
@@ -249,33 +322,38 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     for r in self.visible_workspaces(&outputs) {
                         if self.scope.manages_selector(&r.selector)
                             && self.exact_spacing_workspaces.contains(&r.workspace)
-                            && !self.workspaces.windows(r.workspace).is_empty()
                         {
-                            status.failed += self
-                                .layout_workspace(r.workspace, r.output, cancelled)
-                                .failed;
+                            if !self.workspaces.windows(r.workspace).is_empty() {
+                                self.cycle_cues_cache = None;
+                                status.failed += self
+                                    .layout_workspace(r.workspace, r.output, cancelled)
+                                    .failed;
+                            } else {
+                                self.exact_spacing_workspaces.remove(&r.workspace);
+                            }
                         }
                     }
+                    status.ghost_displays = self
+                        .ghost_displays(&self.visible_workspaces(&outputs))
+                        .into_boxed_slice();
                 }
                 Ok(status)
             }
             WorkerAction::SwitchWorkspace(workspace) => {
-                let status = self.switch_with(
-                    workspace,
-                    outputs.clone(),
-                    cancelled,
-                    RepeatSwitch::CycleFocus,
-                    origin,
-                )?;
-                self.note_workspace_choice(workspace, &outputs);
-                Ok(status)
+                self.switch_workspace(workspace, outputs, cancelled, origin)
             }
             // A menu-bar or HUD click on the workspace already up re-focuses it;
             // clicking it again must not jump to another window.
             WorkerAction::SelectWorkspace(workspace) => {
                 self.switch_target(workspace, None, outputs, cancelled, origin)
             }
-            WorkerAction::SwitchTarget { workspace, target } => {
+            WorkerAction::SwitchTarget {
+                workspace,
+                target,
+                from_control,
+            } => {
+                let workspace =
+                    self.resolve_switch_target(workspace, target, from_control, &outputs);
                 self.switch_target(workspace, target, outputs, cancelled, origin)
             }
             WorkerAction::SwitcherBring {
@@ -283,6 +361,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 target,
                 to,
             } => self.switcher_bring(workspace, target, to, outputs, cancelled, origin),
+            WorkerAction::SwitcherPlace(place) => self.switcher_place(place, outputs, cancelled),
             WorkerAction::WorkspaceBackAndForth => {
                 self.workspace_back_and_forth(outputs, cancelled)
             }
@@ -293,6 +372,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.swipe(swipe, fingers, point, outputs, cancelled)
             }
             WorkerAction::MoveFocused(workspace) => {
+                let workspace = self.resolve_move_workspace(workspace, &outputs, cancelled);
                 self.move_focused(workspace, outputs, cancelled)
             }
             WorkerAction::StepWorkspace(step) => self.step_workspace(step, outputs, cancelled),
@@ -300,16 +380,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.move_focused_step(step, follow, outputs, cancelled)
             }
             WorkerAction::MoveFocusedFollow(workspace) => {
+                let workspace = self.resolve_move_workspace(workspace, &outputs, cancelled);
                 self.move_focused_follow(workspace, outputs, cancelled)
             }
             WorkerAction::MoveApp(bundle_id, workspace) => {
+                let workspace = self.resolve_switch_workspace(workspace, &outputs);
                 self.move_app(&bundle_id, workspace, outputs, cancelled)
             }
             WorkerAction::MoveTab { target, follow } => {
+                let target = self.resolve_move_workspace(target, &outputs, cancelled);
                 self.move_tab(target, follow, outputs, cancelled)
             }
             WorkerAction::CycleFocus => self.cycle_focus(outputs, cancelled),
             WorkerAction::CycleFocusPrevious => self.cycle_focus_previous(outputs, cancelled),
+            WorkerAction::FocusRecent => self.focus_recent(outputs, cancelled),
             WorkerAction::Focus(direction) => self.focus_relative(direction, outputs, cancelled),
             WorkerAction::Reorder(direction) => self.reorder_focused(direction, outputs, cancelled),
             WorkerAction::ToggleLayout => self.toggle_layout(outputs, cancelled),
@@ -371,9 +455,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         config.configure_workspaces(&mut workspaces);
         if let Some(state) = workspace_state {
             workspaces.restore(state);
+            let named: HashSet<_> = config.named_workspaces().collect();
+            workspaces.retain_named(|workspace| named.contains(&workspace));
         }
         let fullscreen_restore = if restored_workspace_state {
-            WorkspaceId::all()
+            WorkspaceId::all_slots()
                 .filter(|workspace| {
                     workspaces.deck(*workspace).is_monocle()
                         && scope.manages_selector(workspaces.assignment(*workspace))
@@ -395,14 +481,18 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             scope,
             workspaces,
             known_apps,
-            constrained: std::array::from_fn(|_| HashMap::new()),
-            applied: std::array::from_fn(|_| HashMap::new()),
-            apply_attempts: std::array::from_fn(|_| HashMap::new()),
+            frame_state: std::array::from_fn(|_| {
+                super::frame_state::WorkspaceFrameState::default()
+            }),
             parked: parked.into(),
+            recently_restored_apps: HashMap::new(),
+            parked_app_dialogs: HashMap::new(),
             omitted_windows: HashMap::new(),
+            settled_omissions: HashMap::new(),
             tab_handoffs: HashMap::new(),
             departed_tiles: HashMap::new(),
             inaccessible_since: HashMap::new(),
+            inaccessible_checked: HashMap::new(),
             minimum_sizes: HashMap::new(),
             float_frames: HashMap::new(),
             unmovable_stale: super::stale_parked::UnmovableStale::default(),
@@ -411,14 +501,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             gesture: None,
             fullscreen_left_at: HashMap::new(),
             fullscreen_set_aside: HashMap::new(),
-            exact_spacing_workspaces: WorkspaceId::all().filter(|_| has_spacing).collect(),
+            released_set_aside_tiles: HashSet::new(),
+            exact_spacing_workspaces: WorkspaceId::all_slots().filter(|_| has_spacing).collect(),
             persisted_workspace_state,
+            last_state_error: None,
             memory: MemoryState::default(),
             journal: JournalState::default(),
             displays: super::displays::DisplayWatch::default(),
             tab_detach: None,
             last_tab_detach_handoff: None,
             arranging: super::arrange::ArrangeState::default(),
+            space_transition: space_transition::SpaceTransitionState::default(),
+            pending_launches: HashMap::new(),
+            next_launch_seq: 1,
+            cycle_cues_cache: None,
         }
     }
 
@@ -462,9 +558,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     .or_else(|| {
                         candidates()
                             .filter(|(selector, _)| selector_available(selector, outputs))
-                            .min_by_key(|(_, workspace)| *workspace)
+                            .min_by_key(|(_, workspace)| (workspace.canonical(), *workspace))
                     })
-                    .or_else(|| candidates().min_by_key(|(_, workspace)| *workspace))?;
+                    .or_else(|| {
+                        candidates()
+                            .min_by_key(|(_, workspace)| (workspace.canonical(), *workspace))
+                    })?;
                 Some(ResolvedWorkspace {
                     workspace: selected.1,
                     selector: selected.0.clone(),
@@ -530,35 +629,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .filter(|slot| slot.bound_window().is_some())
                 .count()
                 > 1
-    }
-
-    pub(super) fn spatial_target(
-        &mut self,
-        focused: &crate::PhysicalWindowId,
-        direction: Direction,
-        outputs: &macos::DisplayOutputs,
-    ) -> Option<(WorkspaceId, crate::PhysicalWindowId)> {
-        let tiles = self.navigation_tiles(outputs);
-        // `[labs] recent_focus`: of the tiles whose accepted frames border the
-        // focused one (#648), the most recently focused wins (#374).
-        let eligible = if self.config.labs().recent_focus {
-            let frames = self.backend.window_server_frames().unwrap_or_default();
-            crate::navigation::bordering_accepted(&tiles, focused, direction, |window| {
-                frames.get(&window.window_id).copied()
-            })
-        } else {
-            Vec::new()
-        };
-        let engine = self
-            .workspaces
-            .workspace_of(focused)
-            .map(|workspace| self.workspaces.engine(workspace));
-        crate::navigation::target_by_recency(&tiles, focused, direction, |window| {
-            engine
-                .filter(|_| eligible.contains(window))
-                .and_then(|engine| engine.focus_recency(window))
-        })
-        .map(|target| (target.workspace, target.window.clone()))
     }
 
     pub(super) fn navigation_tiles(&self, outputs: &macos::DisplayOutputs) -> Vec<NavigationTile> {
@@ -638,6 +708,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if dragged.is_none() && self.exact_spacing_workspaces.contains(&workspace) {
             settings.frame_tolerance = 0;
         }
+        self.claim_and_sync_ghost_stage(workspace, settings.canvas());
         let engine = self.workspaces.engine_mut(workspace);
         engine.fit_minimums(&settings, &self.minimum_sizes);
         let mut placements = engine.placements(&settings);
@@ -648,7 +719,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             engine.record_placement_target(placement.slot, placement.frame);
         }
         self.project_deck(workspace, &mut placements, &settings);
-        let attempts = &mut self.apply_attempts[workspace.index()];
+        let attempts = &mut self.frame_state[workspace.index()].apply_attempts;
         for placement in &placements {
             if let Some(window) = placement.window.as_ref() {
                 attempts.remove(window);
@@ -676,7 +747,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     macos::ApplyOutcome::Gone | macos::ApplyOutcome::Unavailable
                 )
             });
-        (LayoutStatus { failed, blocked }, results)
+        let unavailable = results
+            .iter()
+            .filter(|result| result.outcome == macos::ApplyOutcome::Unavailable)
+            .map(|result| result.window.clone())
+            .collect();
+        (
+            LayoutStatus {
+                failed,
+                blocked,
+                unavailable,
+            },
+            results,
+        )
     }
 
     pub(super) fn forget_window(
@@ -698,24 +781,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .forget_window_with(workspace, window, self.config.layout(), canvas);
         self.clear_fullscreen_restore_if_inactive(workspace);
         self.workspaces.forget_floating(window);
-        self.constrained[workspace.index()].remove(window);
-        self.applied[workspace.index()].remove(window);
-        self.apply_attempts[workspace.index()].remove(window);
+        self.frame_state[workspace.index()].remove_window(window);
         self.omitted_windows.remove(window);
         self.parked.forget_heals(window);
         self.inaccessible_since.remove(window);
         self.minimum_sizes.remove(window);
         self.float_frames.remove(window);
-    }
-
-    pub(super) fn status(&self, failed: usize, outputs: &macos::DisplayOutputs) -> CycleStatus {
-        self.status_for_visible(failed, &self.visible_workspaces(outputs), outputs)
+        self.space_transition.departed_layouts.forget_window(window);
     }
 
     pub(super) fn flush_workspace_state(&mut self) {
-        if let Err(error) = self.persist_workspace_state_if_changed() {
-            log_event!("failed to persist workspace state: {error}");
-        }
+        drop(self.persist_workspace_state_if_changed());
         self.backend.flush_state();
     }
 
@@ -724,92 +800,18 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if state == self.persisted_workspace_state {
             return Ok(());
         }
-        self.backend.persist_workspace_state(&state)?;
+        let persisted = state
+            .validate()
+            .map_err(|error| format!("invalid workspace state: {error}"))
+            .and_then(|()| self.backend.persist_workspace_state(&state));
+        if let Err(msg) = persisted {
+            if self.last_state_error.replace(msg.clone()).as_deref() != Some(&msg) {
+                log_event!("failed to persist workspace state: {msg}");
+            }
+            return Err(msg);
+        }
+        self.last_state_error = None;
         self.persisted_workspace_state = state;
         Ok(())
     }
-
-    fn preview_layout(&self, workspace: WorkspaceId, output: crate::Rect) -> Vec<crate::Rect> {
-        let mut layout = self.workspaces.engine(workspace).preview(output);
-        if self.workspaces.deck(workspace).is_monocle() {
-            layout.fill(output);
-        }
-        layout
-    }
-
-    pub(super) fn status_for_visible(
-        &self,
-        failed: usize,
-        visible: &[ResolvedWorkspace],
-        outputs: &macos::DisplayOutputs,
-    ) -> CycleStatus {
-        let active: Vec<_> = visible
-            .iter()
-            .filter(|resolved| self.scope.manages_selector(&resolved.selector))
-            .map(|resolved| resolved.workspace)
-            .collect();
-        CycleStatus {
-            missing_frontmost_window: None,
-            close_recheck: None,
-            layouts: self.status_layouts(visible, outputs),
-            menu: self.workspace_menu(visible, outputs),
-            active,
-            failed,
-            hud: None,
-            window_overlay: None,
-        }
-    }
-
-    /// A display's visible workspace and every other one holding windows, in order:
-    /// the rows of its menu section and the stops of a swipe.
-    pub(super) fn listed_workspaces(
-        &self,
-        display_id: &str,
-        current: Option<WorkspaceId>,
-        outputs: &macos::DisplayOutputs,
-    ) -> Vec<WorkspaceId> {
-        self.config
-            .ordered_workspaces()
-            .filter(|workspace| {
-                let selector = self.workspaces.assignment(*workspace);
-                self.workspaces.is_enabled(*workspace)
-                    && self.scope.manages_selector(selector)
-                    && outputs.resolve(selector).id == display_id
-                    && (current == Some(*workspace)
-                        || !self.workspaces.windows(*workspace).is_empty())
-            })
-            .collect()
-    }
-
-    /// `workspace`'s menu-bar glyph, its tiles in `preview` space.
-    pub(super) fn workspace_preview(
-        &self,
-        workspace: WorkspaceId,
-        preview: crate::Rect,
-    ) -> UiHudLayout {
-        if self.workspaces.deck(workspace).is_monocle() {
-            UiHudLayout::Fullscreen
-        } else {
-            UiHudLayout::Split(self.preview_layout(workspace, preview))
-        }
-    }
-}
-
-pub(super) fn output_for(
-    workspaces: &Workspaces,
-    workspace: WorkspaceId,
-    outputs: &macos::DisplayOutputs,
-) -> crate::Rect {
-    outputs.resolve(workspaces.assignment(workspace)).frame
-}
-
-fn selector_available(selector: &DisplaySelector, outputs: &macos::DisplayOutputs) -> bool {
-    outputs.resolve_exact(selector).is_some()
-}
-
-pub(super) fn failed_results(results: &[macos::ApplyResult]) -> usize {
-    results
-        .iter()
-        .filter(|r| r.outcome != macos::ApplyOutcome::Applied)
-        .count()
 }

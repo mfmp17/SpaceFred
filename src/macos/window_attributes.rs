@@ -13,7 +13,7 @@ use objc2_core_foundation::{
 
 use crate::Rect;
 
-use super::ax::attribute;
+use super::ax::{attribute, is_settable as ax_is_settable};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum WindowAttribute {
@@ -32,10 +32,11 @@ pub(super) enum WindowAttribute {
     Identifier,
     CancelButton,
     DefaultButton,
+    TitleUiElement,
 }
 
 /// Indexed by `WindowAttribute as usize`.
-const NAMES: [&str; 15] = [
+const NAMES: [&str; 16] = [
     "AXRole",
     "AXSubrole",
     "AXMinimized",
@@ -51,6 +52,7 @@ const NAMES: [&str; 15] = [
     "AXIdentifier",
     "AXCancelButton",
     "AXDefaultButton",
+    "AXTitleUIElement",
 ];
 
 impl WindowAttribute {
@@ -118,35 +120,56 @@ impl<'a> WindowAttributes<'a> {
         }
     }
 
+    /// Returns the batch failure when `copy_multiple` already timed out or could not complete,
+    /// avoiding a second Accessibility timeout on the same hung app.
+    pub(super) fn is_settable(&self, attribute_name: &'static str) -> Result<bool, AXError> {
+        if let Values::Failed(error) = self.values {
+            return Err(error);
+        }
+        ax_is_settable(self.element, attribute_name)
+    }
+
     /// The same result [`super::ax::window_frame`] gives.
     pub(super) fn frame(&self) -> Option<Rect> {
-        let position = self.ax_value(
+        self.frame_result().ok().flatten()
+    }
+
+    /// Reads position and size while preserving any Accessibility error on either attribute.
+    pub(super) fn frame_result(&self) -> Result<Option<Rect>, AXError> {
+        let position = match self.ax_value_result(
             WindowAttribute::Position,
             AXValueType::CGPoint,
             CGPoint::ZERO,
-        )?;
-        let size = self.ax_value(WindowAttribute::Size, AXValueType::CGSize, CGSize::ZERO)?;
-        Some(Rect {
+        )? {
+            Some(position) => position,
+            None => return Ok(None),
+        };
+        let size =
+            match self.ax_value_result(WindowAttribute::Size, AXValueType::CGSize, CGSize::ZERO)? {
+                Some(size) => size,
+                None => return Ok(None),
+            };
+        Ok(Some(Rect {
             x: position.x.round() as i32,
             y: position.y.round() as i32,
             width: size.width.round() as i32,
             height: size.height.round() as i32,
-        })
+        }))
     }
 
-    fn ax_value<T: Copy>(
+    fn ax_value_result<T: Copy>(
         &self,
         attribute_name: WindowAttribute,
         kind: AXValueType,
         mut zero: T,
-    ) -> Option<T> {
-        let value = self.get::<AXValue>(attribute_name).ok()?;
+    ) -> Result<Option<T>, AXError> {
+        let value = self.get::<AXValue>(attribute_name)?;
         // SAFETY: `zero` matches the layout expected by `kind` (`CGPoint` or `CGSize`).
-        unsafe {
+        Ok(unsafe {
             value
                 .value(kind, NonNull::from(&mut zero).cast::<c_void>())
                 .then_some(zero)
-        }
+        })
     }
 }
 
@@ -196,4 +219,24 @@ fn embedded_error(value: &AXValue) -> Option<AXError> {
     } else {
         AXError::Failure
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_settable_short_circuits_after_batch_cannot_complete() {
+        // SAFETY: Creating the singleton system-wide element performs no IPC.
+        let element = unsafe { AXUIElement::new_system_wide() };
+        let attrs = WindowAttributes {
+            element: &element,
+            values: Values::Failed(AXError::CannotComplete),
+        };
+        assert_eq!(
+            attrs.is_settable("AXPosition"),
+            Err(AXError::CannotComplete)
+        );
+        assert_eq!(attrs.is_settable("AXSize"), Err(AXError::CannotComplete));
+    }
 }

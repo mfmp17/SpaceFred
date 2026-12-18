@@ -203,6 +203,8 @@ fn undoing_an_arrangement_puts_every_window_back_and_forgets_it() {
         assert!(runtime.workspaces.windows(workspace).is_empty());
     }
 
+    assert_eq!(runtime.take_undo_kept(), None);
+
     // A second undo has nothing left to put back.
     let again = runtime.execute(
         WorkerCommand::UndoArrangement(Some(outputs())),
@@ -213,6 +215,39 @@ fn undoing_an_arrangement_puts_every_window_back_and_forgets_it() {
         Some(WorkerResult::Restored { failed: 0, .. })
     ));
     assert_eq!(runtime.backend.frames, originals);
+    assert_eq!(runtime.take_undo_kept(), None);
+}
+
+#[test]
+fn undo_arrangement_reports_windows_that_kept_their_tiled_size() {
+    let (backend, arrangement) = first_run();
+    let mut runtime = runtime(backend);
+    runtime
+        .arrange(&arrangement, outputs(), &AtomicBool::new(false))
+        .unwrap();
+
+    // Simulate windows rejecting their pre-arrangement frames on undo.
+    runtime.backend.managed_outcome = Some(macos::ApplyOutcome::Constrained);
+    let result = runtime.execute(
+        WorkerCommand::UndoArrangement(Some(outputs())),
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(
+        result,
+        Some(WorkerResult::Restored { failed: 0, .. })
+    ));
+    let kept = runtime.take_undo_kept();
+    assert!(kept.is_some_and(|count| count > 0), "got {kept:?}");
+    assert_eq!(runtime.take_undo_kept(), None, "consumed once");
+    assert_eq!(super::arrange::undo_partial_restore_message(0), None);
+    assert_eq!(
+        super::arrange::undo_partial_restore_message(1).as_deref(),
+        Some("1 window kept its tiled size")
+    );
+    assert_eq!(
+        super::arrange::undo_partial_restore_message(3).as_deref(),
+        Some("3 windows kept their tiled size")
+    );
 }
 
 #[test]

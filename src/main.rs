@@ -366,12 +366,12 @@ fn run_retile(should_apply: bool) -> Result<SnapshotOutput, String> {
     {
         return Err("refusing to apply an incomplete window observation".into());
     }
-    let reconciliation = reconcile(
-        &Model::default(),
-        &observation,
-        &ReconciliationEvidence::default(),
-        &settings,
-    );
+    let mut engine = spaceman::Engine::default();
+    let ticket = engine.begin_cycle();
+    let mut reconciliation = engine
+        .accept(ticket, &observation, &settings)
+        .map_err(|error| format!("reconciliation rejected stale cycle: {error:?}"))?;
+    reconciliation.placements = engine.placements(&settings);
     let apply_results =
         should_apply.then(|| spaceman::macos::apply(&reconciliation.placements, &settings));
     Ok(SnapshotOutput {
@@ -461,9 +461,10 @@ fn run_persistent(should_apply: bool) -> Result<String, String> {
         let (mut observation, mut settings) = match spaceman::macos::snapshot(ticket.cycle) {
             Ok(snapshot) => snapshot,
             Err(spaceman::macos::SnapshotError::AccessibilityPermissionRequired) => {
-                return Err(
-                    "Accessibility permission is required for the persistent runtime".into(),
-                );
+                return Err(format!(
+                    "{} permission is required for the persistent runtime",
+                    spaceman::permission_guide::list_name()
+                ));
             }
             Err(error) => {
                 eprintln!(

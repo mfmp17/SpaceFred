@@ -359,7 +359,7 @@ fn early_open_event_rechecks_until_the_new_window_can_split_its_sibling() {
             now,
             until,
             Some(&opening.app),
-            status.missing_frontmost_window.as_ref(),
+            status.missing_frontmost_window.as_deref(),
         )
         .unwrap();
     }
@@ -377,7 +377,7 @@ fn early_open_event_rechecks_until_the_new_window_can_split_its_sibling() {
             now,
             until,
             Some(&opening.app),
-            status.missing_frontmost_window.as_ref()
+            status.missing_frontmost_window.as_deref()
         )
         .is_none()
     );
@@ -657,7 +657,9 @@ fn asynchronously_clamped_window_settles_without_reapplying_every_cycle() {
         assert_eq!(runtime.backend.observed_apply_count, 1);
         assert_eq!(runtime.backend.frames[&huddle], clamped);
         assert_eq!(
-            runtime.constrained[WorkspaceId::ONE.index()].get(&huddle),
+            runtime.frame_state[WorkspaceId::ONE.index()]
+                .constrained
+                .get(&huddle),
             Some(&(target, clamped))
         );
     }
@@ -685,7 +687,11 @@ fn asynchronously_clamped_window_settles_without_reapplying_every_cycle() {
         }
     );
     runtime.cycle(outputs, &cancelled).unwrap();
-    assert!(!runtime.constrained[WorkspaceId::ONE.index()].contains_key(&huddle));
+    assert!(
+        !runtime.frame_state[WorkspaceId::ONE.index()]
+            .constrained
+            .contains_key(&huddle)
+    );
 }
 
 #[test]
@@ -731,10 +737,16 @@ fn varying_async_bounces_freeze_after_attempt_limit_and_clear_on_target_change()
     let limit = usize::from(super::super::cycle::APPLY_ATTEMPT_LIMIT);
     assert_eq!(runtime.backend.observed_apply_count, limit);
     assert_eq!(
-        runtime.apply_attempts[WorkspaceId::ONE.index()].get(&huddle),
+        runtime.frame_state[WorkspaceId::ONE.index()]
+            .apply_attempts
+            .get(&huddle),
         Some(&(target, super::super::cycle::APPLY_ATTEMPT_LIMIT))
     );
-    assert!(runtime.constrained[WorkspaceId::ONE.index()].contains_key(&huddle));
+    assert!(
+        runtime.frame_state[WorkspaceId::ONE.index()]
+            .constrained
+            .contains_key(&huddle)
+    );
 
     // Frozen windows do not spam Misplaced anomalies.
     let visible = runtime.visible_workspaces(&outputs);
@@ -760,8 +772,16 @@ fn varying_async_bounces_freeze_after_attempt_limit_and_clear_on_target_change()
         }
     );
     runtime.cycle(outputs, &cancelled).unwrap();
-    assert!(!runtime.apply_attempts[WorkspaceId::ONE.index()].contains_key(&huddle));
-    assert!(!runtime.constrained[WorkspaceId::ONE.index()].contains_key(&huddle));
+    assert!(
+        !runtime.frame_state[WorkspaceId::ONE.index()]
+            .apply_attempts
+            .contains_key(&huddle)
+    );
+    assert!(
+        !runtime.frame_state[WorkspaceId::ONE.index()]
+            .constrained
+            .contains_key(&huddle)
+    );
 }
 
 #[test]
@@ -801,7 +821,9 @@ fn varying_constrained_rejections_freeze_and_clear_on_user_gesture() {
     let limit = usize::from(super::super::cycle::APPLY_ATTEMPT_LIMIT);
     assert_eq!(runtime.backend.observed_apply_count, limit);
     assert_eq!(
-        runtime.apply_attempts[WorkspaceId::ONE.index()].get(&stubborn),
+        runtime.frame_state[WorkspaceId::ONE.index()]
+            .apply_attempts
+            .get(&stubborn),
         Some(&(target, super::super::cycle::APPLY_ATTEMPT_LIMIT))
     );
 
@@ -817,8 +839,16 @@ fn varying_constrained_rejections_freeze_and_clear_on_user_gesture() {
     );
     assert_eq!(runtime.backend.frames[&stubborn], target);
     runtime.cycle(outputs, &cancelled).unwrap();
-    assert!(!runtime.apply_attempts[WorkspaceId::ONE.index()].contains_key(&stubborn));
-    assert!(!runtime.constrained[WorkspaceId::ONE.index()].contains_key(&stubborn));
+    assert!(
+        !runtime.frame_state[WorkspaceId::ONE.index()]
+            .apply_attempts
+            .contains_key(&stubborn)
+    );
+    assert!(
+        !runtime.frame_state[WorkspaceId::ONE.index()]
+            .constrained
+            .contains_key(&stubborn)
+    );
 }
 
 #[test]
@@ -846,7 +876,7 @@ fn delayed_async_bounce_after_matching_ticks_freezes_and_clears_on_target_change
     for _ in 0..2 {
         runtime.cycle(outputs.clone(), &cancelled).unwrap();
         assert_eq!(runtime.backend.observed_apply_count, 1);
-        assert!(runtime.applied[ws].contains_key(&mini));
+        assert!(runtime.frame_state[ws].applied.contains_key(&mini));
     }
 
     // Fixed-height delayed snap-back settles on the first bounce without re-applying.
@@ -858,8 +888,14 @@ fn delayed_async_bounce_after_matching_ticks_freezes_and_clears_on_target_change
     for _ in 0..2 {
         runtime.cycle(outputs.clone(), &cancelled).unwrap();
         assert_eq!(runtime.backend.observed_apply_count, 1);
-        assert_eq!(runtime.constrained[ws].get(&mini), Some(&(target, clamped)));
-        assert_eq!(runtime.apply_attempts[ws].get(&mini), Some(&(target, 1)));
+        assert_eq!(
+            runtime.frame_state[ws].constrained.get(&mini),
+            Some(&(target, clamped))
+        );
+        assert_eq!(
+            runtime.frame_state[ws].apply_attempts.get(&mini),
+            Some(&(target, 1))
+        );
     }
 
     // Varying-height delayed bounces (each preceded by matching early ticks)
@@ -880,10 +916,10 @@ fn delayed_async_bounce_after_matching_ticks_freezes_and_clears_on_target_change
     let limit = usize::from(super::super::cycle::APPLY_ATTEMPT_LIMIT);
     assert_eq!(runtime.backend.observed_apply_count, limit);
     assert_eq!(
-        runtime.apply_attempts[ws].get(&mini),
+        runtime.frame_state[ws].apply_attempts.get(&mini),
         Some(&(target, super::super::cycle::APPLY_ATTEMPT_LIMIT))
     );
-    assert!(runtime.constrained[ws].contains_key(&mini));
+    assert!(runtime.frame_state[ws].constrained.contains_key(&mini));
 
     // Closing a sibling changes target, clearing the freeze and re-applying cleanly.
     runtime.backend.frames.remove(&settings);
@@ -891,12 +927,12 @@ fn delayed_async_bounce_after_matching_ticks_freezes_and_clears_on_target_change
     assert_eq!(runtime.backend.observed_apply_count, limit + 1);
     assert_eq!(runtime.backend.frames[&mini].width, 500);
     assert_eq!(runtime.backend.frames[&mini].height, 800);
-    assert!(!runtime.apply_attempts[ws].contains_key(&mini));
-    assert!(!runtime.constrained[ws].contains_key(&mini));
+    assert!(!runtime.frame_state[ws].apply_attempts.contains_key(&mini));
+    assert!(!runtime.frame_state[ws].constrained.contains_key(&mini));
 
     // Once ASYNC_BOUNCE_SETTLE elapses at the matching frame, applied clears cleanly.
-    runtime.applied[ws].get_mut(&mini).unwrap().at =
+    runtime.frame_state[ws].applied.get_mut(&mini).unwrap().at =
         runtime.backend.now() - cycle::ASYNC_BOUNCE_SETTLE;
     runtime.cycle(outputs, &cancelled).unwrap();
-    assert!(!runtime.applied[ws].contains_key(&mini));
+    assert!(!runtime.frame_state[ws].applied.contains_key(&mini));
 }

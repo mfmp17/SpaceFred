@@ -1,7 +1,10 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -36,7 +39,14 @@ fn write_atomic_as(path: &Path, bytes: &[u8], mode: Mode) -> io::Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    let parent_created = !parent.exists();
     fs::create_dir_all(parent)?;
+    if parent_created && matches!(mode, Mode::OwnerOnly) {
+        drop(fs::set_permissions(
+            parent,
+            fs::Permissions::from_mode(0o700),
+        ));
+    }
     let temporary = temporary_path(path);
     let result = write_and_rename(path, &temporary, bytes, mode);
     if result.is_err() {

@@ -31,7 +31,7 @@ fn run(
     let status = runtime
         .window_overlay_command(command, outputs(), &AtomicBool::new(false))
         .unwrap();
-    status
+    *status
         .window_overlay
         .expect("every command answers with the overlay")
 }
@@ -355,15 +355,6 @@ fn a_pinned_float_straddling_two_displays_gets_one_card_where_its_center_sits() 
         .map(|display| display.id.as_str())
         .collect();
     assert_eq!(cards, vec!["secondary-id"]);
-}
-
-fn rect(x: i32, y: i32, width: i32, height: i32) -> crate::Rect {
-    crate::Rect {
-        x,
-        y,
-        width,
-        height,
-    }
 }
 
 /// The main display's cards, back to front, by window ID.

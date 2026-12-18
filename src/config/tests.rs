@@ -1,3 +1,5 @@
+mod launch;
+
 use crate::{AppInstanceId, PhysicalWindowId, Rect};
 
 use super::*;
@@ -38,12 +40,17 @@ workspace = 7
     .unwrap();
 
     assert_eq!(
-        config.disposition("com.example.App", &window(Some("Settings"))),
-        WindowDisposition::Floating
+        config.patch("com.example.App", &window(Some("Settings"))),
+        DispositionPatch::from(WindowDisposition::Floating)
     );
     assert_eq!(
-        config.disposition("com.example.App", &window(Some("Document"))),
-        WindowDisposition::Route(WorkspaceId::new(7).unwrap())
+        config.patch("com.example.app", &window(Some("Settings"))),
+        DispositionPatch::from(WindowDisposition::Floating)
+    );
+    assert!(config.has_title_rules("com.example.app"));
+    assert_eq!(
+        config.patch("com.example.App", &window(Some("Document"))),
+        DispositionPatch::from(WindowDisposition::Route(WorkspaceId::new(7).unwrap()))
     );
 }
 
@@ -54,17 +61,19 @@ fn tile_rule_parses_and_rejects_a_workspace() {
     )
     .unwrap();
     assert_eq!(
-        config.disposition("com.apple.systempreferences", &window(None)),
-        WindowDisposition::Tiled
+        config.patch("com.apple.systempreferences", &window(None)),
+        DispositionPatch::from(WindowDisposition::Tiled)
     );
     assert_eq!(
-        config.disposition("com.example.Other", &window(None)),
-        WindowDisposition::Managed
+        config.patch("com.example.Other", &window(None)),
+        DispositionPatch::NONE
     );
     assert_eq!(
-        Config::parse("version = 1\n[[rules]]\nbundle_id = 'x'\naction = 'tile'\nworkspace = 2")
-            .err()
-            .as_deref(),
+        Config::parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'tile'\nworkspace = 2"
+        )
+        .err()
+        .as_deref(),
         Some("tile rule cannot specify workspace")
     );
 }
@@ -73,23 +82,23 @@ fn tile_rule_parses_and_rejects_a_workspace() {
 fn built_in_float_defaults_apply_only_after_user_rules() {
     let defaults = Config::parse("version = 1").unwrap();
     assert_eq!(
-        defaults.disposition("com.apple.Stickies", &window(None)),
-        WindowDisposition::Floating
+        defaults.patch("com.apple.Stickies", &window(None)),
+        DispositionPatch::from(WindowDisposition::Floating)
     );
     assert_eq!(
-        defaults.disposition("com.apple.Safari", &window(None)),
-        WindowDisposition::Managed
+        defaults.patch("com.apple.Safari", &window(None)),
+        DispositionPatch::NONE
     );
     let tiled =
         Config::parse("version = 1\n[[rules]]\nbundle_id = 'com.apple.Stickies'\naction = 'tile'")
             .unwrap();
     assert_eq!(
-        tiled.disposition("com.apple.Stickies", &window(None)),
-        WindowDisposition::Tiled
+        tiled.patch("com.apple.Stickies", &window(None)),
+        DispositionPatch::from(WindowDisposition::Tiled)
     );
     assert_eq!(
-        tiled.disposition("com.apple.calculator", &window(None)),
-        WindowDisposition::Floating
+        tiled.patch("com.apple.calculator", &window(None)),
+        DispositionPatch::from(WindowDisposition::Floating)
     );
 }
 
@@ -99,19 +108,21 @@ fn pin_rule_parses_and_rejects_a_workspace() {
         Config::parse("version = 1\n[[rules]]\nbundle_id = 'com.apple.Stickies'\naction = 'pin'")
             .unwrap();
     assert_eq!(
-        config.disposition("com.apple.Stickies", &window(None)),
-        WindowDisposition::Pinned
+        config.patch("com.apple.Stickies", &window(None)),
+        DispositionPatch::from(WindowDisposition::Pinned)
     );
     assert_eq!(
-        Config::parse("version = 1\n[[rules]]\nbundle_id = 'x'\naction = 'pin'\nworkspace = 2")
-            .err()
-            .as_deref(),
+        Config::parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'pin'\nworkspace = 2"
+        )
+        .err()
+        .as_deref(),
         Some("pin rule cannot specify workspace")
     );
 }
 
 #[test]
-fn route_windows_key_is_route_only_and_waits_for_its_lab() {
+fn route_windows_key_is_route_only_and_routes_every_window_when_all() {
     let rule = "[[rules]]\nbundle_id = 'com.google.Chrome'\naction = 'route'\nworkspace = 4";
     let routes_all = |source: &str| {
         Config::parse(source)
@@ -120,13 +131,13 @@ fn route_windows_key_is_route_only_and_waits_for_its_lab() {
     };
     assert!(!routes_all(&format!("version = 1\n{rule}\n")));
     assert!(!routes_all(&format!(
+        "version = 1\n{rule}\nwindows = 'first'\n"
+    )));
+    assert!(routes_all(&format!(
         "version = 1\n{rule}\nwindows = 'all'\n"
     )));
-    let lab = "version = 1\n[labs]\nroute_all_windows = true\n";
-    assert!(routes_all(&format!("{lab}{rule}\nwindows = 'all'\n")));
-    assert!(!routes_all(&format!("{lab}{rule}\nwindows = 'first'\n")));
-    assert!(!routes_all(&format!("{lab}{rule}\n")));
-    let float = "version = 1\n[[rules]]\nbundle_id = 'a'\naction = 'float'\nwindows = 'all'";
+    let float =
+        "version = 1\n[[rules]]\nbundle_id = 'com.example.a'\naction = 'float'\nwindows = 'all'";
     let error = Config::parse(float).unwrap_err();
     assert_eq!(error, "float rule cannot specify windows");
     assert!(Config::parse(&format!("version = 1\n{rule}\nwindows = 'some'\n")).is_err());
@@ -154,24 +165,28 @@ workspace = 3
     let two = WorkspaceId::TWO;
     let three = WorkspaceId::new(3).unwrap();
     assert_eq!(
-        config.disposition("com.apple.Safari", &window(Some("Work — Pull Request #42"))),
-        WindowDisposition::Route(two)
+        config.patch("com.apple.Safari", &window(Some("Work — Pull Request #42"))),
+        DispositionPatch::from(WindowDisposition::Route(two))
     );
     assert_eq!(
-        config.disposition("com.apple.Safari", &window(Some("Fix layout - claude"))),
-        WindowDisposition::Route(three)
+        config.patch("com.apple.Safari", &window(Some("Fix layout - claude"))),
+        DispositionPatch::from(WindowDisposition::Route(three))
     );
     assert_eq!(
-        config.disposition("com.apple.Safari", &window(Some("Personal"))),
-        WindowDisposition::Managed
+        config.patch("com.apple.Safari", &window(Some("Personal"))),
+        DispositionPatch::NONE
     );
     assert_eq!(
-        config.disposition("com.apple.Safari", &window(None)),
-        WindowDisposition::Managed
+        config.patch("com.apple.Safari", &window(None)),
+        DispositionPatch::NONE
     );
-    // A title filter covers only some windows: it is not an app-wide route.
-    assert!(!config.has_bundle_route("com.apple.Safari"));
     assert!(config.routes_every_window("com.apple.Safari", &window(Some("work — notes"))));
+    assert_eq!(
+        Config::parse("version = 1\n[[rules]]\ntitle = ''\naction = 'float'")
+            .err()
+            .as_deref(),
+        Some("title cannot be empty")
+    );
     assert_eq!(
         Config::parse("version = 1\n[[rules]]\ntitle_contains = ''\naction = 'float'")
             .err()
@@ -185,12 +200,17 @@ fn rejects_invalid_rules_and_workspaces() {
     assert!(Config::parse("version = 2").is_err());
     assert!(Config::parse("version = 1\n[[rules]]\naction = 'float'").is_err());
     assert!(
-        Config::parse("version = 1\n[[rules]]\nbundle_id = 'x'\naction = 'route'\nworkspace = 11")
-            .is_err()
+        Config::parse("version = 1\n[[rules]]\nbundle_id = 'Safari'\naction = 'float'").is_err()
     );
     assert!(
         Config::parse(
-            "version = 1\n[[rules]]\nbundle_id = 'x'\naction = 'route'\nworkspace = 'AA'"
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'route'\nworkspace = 11"
+        )
+        .is_err()
+    );
+    assert!(
+        Config::parse(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.x'\naction = 'route'\nworkspace = 'AA'"
         )
         .is_err()
     );
@@ -258,8 +278,8 @@ monitor = "main"
     )
     .unwrap();
     assert_eq!(
-        config.disposition("ai.opencode.desktop", &window(None)),
-        WindowDisposition::Route(WorkspaceId::named('D').unwrap())
+        config.patch("ai.opencode.desktop", &window(None)),
+        DispositionPatch::from(WindowDisposition::Route(WorkspaceId::named('D').unwrap()))
     );
     assert_eq!(
         config.named_workspaces().collect::<Vec<_>>(),
@@ -275,47 +295,8 @@ fn rejects_obsolete_keyboard_mapping_override() {
     assert!(Config::parse("version = 1\nkey_mapping = 'dvorak'").is_err());
 }
 
-#[test]
-fn trackpad_swipe_turns_off_only_with_its_lab_on() {
-    let lab = "[labs]\nswipe_switch = true\n";
-    let off = "[settings]\ntrackpad_swipe = false\n";
-    assert!(Config::default().trackpad_swipe());
-    assert!(Config::parse("version = 1").unwrap().trackpad_swipe());
-    // Without the Lab, the setting is ignored and swipes behave as before.
-    assert!(
-        Config::parse(&format!("version = 1\n{off}"))
-            .unwrap()
-            .trackpad_swipe()
-    );
-    assert!(
-        Config::parse(&format!("version = 1\n{lab}"))
-            .unwrap()
-            .trackpad_swipe()
-    );
-    assert!(
-        !Config::parse(&format!("version = 1\n{off}{lab}"))
-            .unwrap()
-            .trackpad_swipe()
-    );
-    assert!(Config::parse("version = 1\n[settings]\ntrackpad_swipe = \"off\"\n").is_err());
-}
-
-#[test]
-fn swipe_switch_lab_parses_and_round_trips_its_key() {
-    assert_eq!(
-        LabFeature::parse("swipe_switch"),
-        Some(LabFeature::SwipeSwitch)
-    );
-    assert_eq!(LabFeature::SwipeSwitch.key(), "swipe_switch");
-    for feature in LabFeature::ALL {
-        assert_eq!(LabFeature::parse(feature.key()), Some(feature));
-    }
-    assert!(!Config::default().labs().enabled(LabFeature::SwipeSwitch));
-    let on = Config::parse("version = 1\n[labs]\nswipe_switch = true\n").unwrap();
-    assert!(on.labs().enabled(LabFeature::SwipeSwitch));
-    assert!(!on.labs().enabled(LabFeature::Scratchpad));
-    assert!(Config::parse("version = 1\n[labs]\nswipe_switch = 1\n").is_err());
-}
+mod first_run;
+mod swipe;
 
 #[test]
 fn parses_hud_setting_with_enabled_default() {
@@ -448,16 +429,6 @@ fn saving_a_workspace_monitor_keeps_layout() {
 }
 
 #[test]
-fn parses_labs_with_workspace_steps_off_by_default() {
-    let config = Config::parse("version = 1").unwrap();
-    assert!(!config.labs().workspace_steps);
-    assert!(!config.shortcuts().workspace_steps);
-    let config = Config::parse("version = 1\n[labs]\nworkspace_steps = true\n").unwrap();
-    assert!(config.labs().enabled(LabFeature::WorkspaceSteps));
-    assert!(config.shortcuts().workspace_steps);
-}
-
-#[test]
 fn parses_labs_with_the_scratchpad_off_by_default() {
     for source in ["version = 1", "version = 1\n[labs]\n"] {
         let config = Config::parse(source).unwrap();
@@ -476,21 +447,12 @@ fn parses_labs_with_the_scratchpad_off_by_default() {
 }
 
 #[test]
-fn parses_labs_with_recent_focus_off_by_default() {
-    assert!(!Config::default().labs().recent_focus);
-    assert!(
-        !Config::parse("version = 1\n[labs]\n")
-            .unwrap()
-            .labs()
-            .recent_focus
-    );
-    let config = Config::parse("version = 1\n[labs]\nrecent_focus = true\n").unwrap();
-    assert!(config.labs().enabled(LabFeature::RecentFocus));
-    assert_eq!(
-        LabFeature::parse("recent_focus"),
-        Some(LabFeature::RecentFocus)
-    );
-    assert!(!config.labs().enabled(LabFeature::Scratchpad));
+fn parses_config_with_all_eleven_retired_labs_without_error() {
+    let source = "version = 1\n[labs]\n        portrait_edge_rows = true\n        physical_displays = true\n        recent_focus = true\n        swipe_switch = true\n        empty_workspace_focus = true\n        float_follows_display = true\n        workspace_steps = true\n        four_finger_swipe = true\n        single_window_height = true\n        route_all_windows = true\n        menu_bar_icon_style = true\n";
+    let config = Config::parse(source).unwrap();
+    assert_eq!(config.swipe_fingers(), crate::swipe::Fingers::Four);
+    assert!(!config.labs().activity);
+    assert!(!config.labs().scratchpad);
 }
 
 #[test]
@@ -512,9 +474,7 @@ fn parses_labs_with_activity_off_by_default() {
     let both = Config::parse("version = 1\n[labs]\nscratchpad = true\nactivity = true\n").unwrap();
     assert!(both.labs().enabled(LabFeature::Scratchpad));
     assert!(both.labs().enabled(LabFeature::Activity));
-    assert!(!both.labs().enabled(LabFeature::PortraitEdgeRows));
-    let rows = Config::parse("version = 1\n[labs]\nportrait_edge_rows = true\n").unwrap();
-    assert!(rows.labs().portrait_edge_rows);
+    assert!(!both.labs().enabled(LabFeature::FocusFollowsMouse));
 }
 
 #[test]
@@ -592,20 +552,14 @@ fn parses_mouse_follows_focus_with_off_default() {
 }
 
 #[test]
-fn menu_bar_icon_waits_for_its_lab() {
+fn menu_bar_icon_applies_directly() {
     assert_eq!(Config::default().menu_bar_icon(), MenuBarIcon::Full);
     for icon in [MenuBarIcon::Full, MenuBarIcon::Compact, MenuBarIcon::Off] {
         let source = format!(
             "version = 1\n[settings]\nmenu_bar_icon = {:?}\n",
             icon.as_str()
         );
-        assert_eq!(
-            Config::parse(&source).unwrap().menu_bar_icon(),
-            MenuBarIcon::Full,
-            "the setting is ignored while the Lab is off"
-        );
-        let lab = format!("{source}[labs]\nmenu_bar_icon_style = true\n");
-        assert_eq!(Config::parse(&lab).unwrap().menu_bar_icon(), icon);
+        assert_eq!(Config::parse(&source).unwrap().menu_bar_icon(), icon);
         assert_eq!(MenuBarIcon::parse(icon.as_str()), Some(icon));
     }
     assert!(Config::parse("version = 1\n[settings]\nmenu_bar_icon = \"tiny\"\n").is_err());
@@ -763,15 +717,6 @@ right = 128
     let height = "version = 1\n[settings]\nsingle_window_max_height = 1050\n";
     assert_eq!(
         Config::parse(height)
-            .unwrap()
-            .spacing()
-            .single_window_max_height,
-        0,
-        "the height cap waits for its Lab"
-    );
-    let lab = format!("{height}[labs]\nsingle_window_height = true\n");
-    assert_eq!(
-        Config::parse(&lab)
             .unwrap()
             .spacing()
             .single_window_max_height,

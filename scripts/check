@@ -12,7 +12,9 @@ step folder shape; scripts/folder-shape.sh
 step release metadata; scripts/validate-release.sh --metadata-only
 step installer; python3 scripts/tests/install_app.py
 step clippy; cargo clippy --locked --workspace --all-targets -- -D warnings
+step clippy motion; cargo clippy --locked -p spaceman --features motion --all-targets -- -D warnings
 step test; cargo test --locked --workspace --all-targets
+step test motion; cargo test --locked -p spaceman --features motion --lib -- motion:: display_link:: presenter::
 step audit
 if cargo audit --version >/dev/null 2>&1; then cargo audit; else echo "cargo-audit isn't installed here; skipped (CI runs it)"; fi
 step ca roots; cargo build --locked --workspace --bins && scripts/check-ca-roots.sh target/debug/spaceman target/debug/spaceman-agent

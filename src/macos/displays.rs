@@ -5,9 +5,9 @@ use std::{collections::HashMap, ptr::NonNull};
 use objc2::{MainThreadMarker, rc::autoreleasepool};
 use objc2_app_kit::{NSApplication, NSScreen};
 use objc2_core_foundation::{CFRetained, CFUUID};
-use objc2_foundation::{NSNumber, ns_string};
+use objc2_foundation::{NSArray, NSNumber, ns_string};
 
-use crate::{DisplaySelector, Rect};
+use crate::{DisplaySelector, Rect, geometry::union_rect};
 
 use super::SnapshotError;
 
@@ -222,29 +222,6 @@ impl DisplayOutputs {
             .unwrap_or_else(|| self.frames().collect())
     }
 
-    /// Each display's top menu-bar strip, derived from the gap between its full
-    /// physical bounds and its visible frame. Empty when full bounds were not
-    /// provided or when a display hides its menu bar.
-    #[must_use]
-    pub fn menu_bar_strips(&self) -> Vec<Rect> {
-        let Some(bounds) = &self.bounds else {
-            return Vec::new();
-        };
-        self.displays
-            .iter()
-            .zip(bounds.iter())
-            .filter_map(|(display, full)| {
-                let height = display.frame.y - full.y;
-                (height > 0).then_some(Rect {
-                    x: full.x,
-                    y: full.y,
-                    width: full.width,
-                    height,
-                })
-            })
-            .collect()
-    }
-
     #[must_use]
     pub fn union(&self) -> Rect {
         self.frames().fold(self.main().frame, union_rect)
@@ -334,11 +311,8 @@ pub fn outputs() -> Result<DisplayOutputs, SnapshotError> {
         // displays' menu bars inside `NSScreen::visibleFrame` (#357).
         let _ = NSApplication::sharedApplication(marker);
         let screens = NSScreen::screens(marker);
-        let primary_height = (0..screens.count())
-            .map(|index| screens.objectAtIndex(index).frame())
-            .find(|frame| frame.origin.x == 0.0 && frame.origin.y == 0.0)
-            .map(|frame| frame.size.height)
-            .ok_or(SnapshotError::MainScreenUnavailable)?;
+        let primary_height =
+            primary_screen_height(&screens).ok_or(SnapshotError::MainScreenUnavailable)?;
         let mut displays = Vec::with_capacity(screens.count());
         let mut bounds = Vec::with_capacity(screens.count());
         for index in 0..screens.count() {
@@ -358,12 +332,58 @@ pub fn outputs() -> Result<DisplayOutputs, SnapshotError> {
     })
 }
 
+/// Each display's top menu-bar strip, read live from `NSScreen` `frame()` and
+/// `visibleFrame()` without display-UUID lookups or `localizedName()` allocation.
+/// Main thread only; empty elsewhere or when no display reserves a menu bar.
+#[must_use]
+pub(super) fn menu_bar_strips() -> Vec<Rect> {
+    autoreleasepool(|_| {
+        let Some(marker) = MainThreadMarker::new() else {
+            return Vec::new();
+        };
+        let _ = NSApplication::sharedApplication(marker);
+        let screens = NSScreen::screens(marker);
+        let Some(primary_height) = primary_screen_height(&screens) else {
+            return Vec::new();
+        };
+        (0..screens.count())
+            .filter_map(|index| {
+                let screen = screens.objectAtIndex(index);
+                let full = screen_rect(screen.frame(), primary_height);
+                let visible = screen_output(&screen, primary_height);
+                menu_bar_strip(full, visible)
+            })
+            .collect()
+    })
+}
+
+fn primary_screen_height(screens: &NSArray<NSScreen>) -> Option<f64> {
+    (0..screens.count())
+        .map(|index| screens.objectAtIndex(index).frame())
+        .find(|frame| frame.origin.x == 0.0 && frame.origin.y == 0.0)
+        .map(|frame| frame.size.height)
+}
+
+const fn menu_bar_strip(full: Rect, visible: Rect) -> Option<Rect> {
+    let height = visible.y - full.y;
+    if height > 0 {
+        Some(Rect {
+            x: full.x,
+            y: full.y,
+            width: full.width,
+            height,
+        })
+    } else {
+        None
+    }
+}
+
 /// Counts online built-in and external displays via `CGGetOnlineDisplayList` and
 /// `CGDisplayIsBuiltin`, including displays in a hardware mirror set that `NSScreen::screens`
 /// collapses into one screen. Returns `None` when Core Graphics reports no online displays.
 #[must_use]
 pub fn display_topology() -> Option<DisplayTopology> {
-    let displays = online_displays()?;
+    let displays = online_displays().filter(|displays| !displays.is_empty())?;
     let flags = displays.iter().map(|&display_id| {
         // SAFETY: `CGDisplayIsBuiltin` queries Core Graphics display metadata for a display ID
         // and returns a `boolean_t` (0 = false, non-zero = true) without taking pointers.
@@ -374,27 +394,35 @@ pub fn display_topology() -> Option<DisplayTopology> {
 
 /// Whether no online display is awake: the lid is closed with no external display, or every
 /// display sleeps (including a background "dark" wake). Accessibility can stop reaching windows
-/// then, so its failures prove nothing about them (#739).
+/// then, so its failures prove nothing about them (#739). A Core Graphics query failure fails
+/// awake so fallback refreshes are not suppressed.
 #[must_use]
 pub fn displays_asleep() -> bool {
-    online_displays().is_none_or(|displays| {
-        displays.iter().all(|&display_id| {
-            // SAFETY: `CGDisplayIsAsleep` queries Core Graphics display state for a display ID
-            // and returns a `boolean_t` (0 = false, non-zero = true) without taking pointers.
-            unsafe { CGDisplayIsAsleep(display_id) != 0 }
-        })
+    let displays = online_displays();
+    all_displays_asleep(displays.as_deref(), |display_id| {
+        // SAFETY: `CGDisplayIsAsleep` queries Core Graphics display state for a display ID
+        // and returns a `boolean_t` (0 = false, non-zero = true) without taking pointers.
+        unsafe { CGDisplayIsAsleep(display_id) != 0 }
     })
 }
 
-/// Core Graphics IDs of the online displays, including hardware mirror set members;
-/// `None` when it reports none.
+fn all_displays_asleep(online: Option<&[u32]>, is_asleep: impl Fn(u32) -> bool) -> bool {
+    online.is_some_and(|displays| displays.iter().all(|&display_id| is_asleep(display_id)))
+}
+
+/// Core Graphics IDs of the online displays, including hardware mirror set members.
+/// Returns `Some(vec![])` when Core Graphics succeeds with zero online displays (closed lid
+/// with no external display), and `None` when `CGGetOnlineDisplayList` fails.
 fn online_displays() -> Option<Vec<u32>> {
     let mut count: u32 = 0;
     // SAFETY: Passing a null buffer with `max_displays = 0` queries the number of online
     // displays without writing through the buffer pointer; `count` is a valid out-pointer.
     let status = unsafe { CGGetOnlineDisplayList(0, std::ptr::null_mut(), &mut count) };
-    if status != 0 || count == 0 {
+    if status != 0 {
         return None;
+    }
+    if count == 0 {
+        return Some(Vec::new());
     }
     let capacity = count.saturating_add(4);
     let mut displays = vec![0u32; usize::try_from(capacity).ok()?];
@@ -402,7 +430,7 @@ fn online_displays() -> Option<Vec<u32>> {
     // SAFETY: `displays` holds `capacity` elements and `filled` is a valid out-pointer;
     // Core Graphics writes at most `capacity` online display IDs.
     let status = unsafe { CGGetOnlineDisplayList(capacity, displays.as_mut_ptr(), &mut filled) };
-    if status != 0 || filled == 0 {
+    if status != 0 {
         return None;
     }
     displays.truncate(usize::try_from(filled).ok()?);
@@ -497,17 +525,6 @@ fn rect_axis_distance(rect: Rect, x: i32, y: i32) -> (i64, i64) {
         0
     };
     (dx, dy)
-}
-
-fn union_rect(left: Rect, right: Rect) -> Rect {
-    let x = left.x.min(right.x);
-    let y = left.y.min(right.y);
-    Rect {
-        x,
-        y,
-        width: (left.x + left.width).max(right.x + right.width) - x,
-        height: (left.y + left.height).max(right.y + right.height) - y,
-    }
 }
 
 /// Whether `first` and `second` share some horizontal span, as stacked displays do.
@@ -834,43 +851,9 @@ mod tests {
 
     #[test]
     fn menu_bar_strips_match_notched_and_standard_displays_and_skip_hidden_bars() {
-        let outputs = DisplayOutputs::with_bounds(
-            vec![
-                DisplayOutput {
-                    id: "main".into(),
-                    name: "Built-in".into(),
-                    frame: Rect {
-                        x: 0,
-                        y: 37,
-                        width: 1728,
-                        height: 1080,
-                    },
-                    is_main: true,
-                },
-                DisplayOutput {
-                    id: "ext".into(),
-                    name: "Studio".into(),
-                    frame: Rect {
-                        x: 1728,
-                        y: 25,
-                        width: 2560,
-                        height: 1415,
-                    },
-                    is_main: false,
-                },
-                DisplayOutput {
-                    id: "hidden".into(),
-                    name: "AutoHide".into(),
-                    frame: Rect {
-                        x: -1440,
-                        y: 0,
-                        width: 1440,
-                        height: 900,
-                    },
-                    is_main: false,
-                },
-            ],
-            vec![
+        // Notched built-in display.
+        assert_eq!(
+            menu_bar_strip(
                 Rect {
                     x: 0,
                     y: 0,
@@ -878,10 +861,50 @@ mod tests {
                     height: 1117,
                 },
                 Rect {
+                    x: 0,
+                    y: 37,
+                    width: 1728,
+                    height: 1080,
+                },
+            ),
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: 1728,
+                height: 37,
+            })
+        );
+        // Standard external display.
+        assert_eq!(
+            menu_bar_strip(
+                Rect {
                     x: 1728,
                     y: 0,
                     width: 2560,
                     height: 1440,
+                },
+                Rect {
+                    x: 1728,
+                    y: 25,
+                    width: 2560,
+                    height: 1415,
+                },
+            ),
+            Some(Rect {
+                x: 1728,
+                y: 0,
+                width: 2560,
+                height: 25,
+            })
+        );
+        // Display with auto-hidden menu bar.
+        assert_eq!(
+            menu_bar_strip(
+                Rect {
+                    x: -1440,
+                    y: 0,
+                    width: 1440,
+                    height: 900,
                 },
                 Rect {
                     x: -1440,
@@ -889,25 +912,16 @@ mod tests {
                     width: 1440,
                     height: 900,
                 },
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            outputs.menu_bar_strips(),
-            vec![
-                Rect {
-                    x: 0,
-                    y: 0,
-                    width: 1728,
-                    height: 37,
-                },
-                Rect {
-                    x: 1728,
-                    y: 0,
-                    width: 2560,
-                    height: 25,
-                },
-            ]
+            ),
+            None
         );
+    }
+
+    #[test]
+    fn displays_asleep_fails_awake_on_cg_error_and_treats_empty_online_list_as_asleep() {
+        assert!(!all_displays_asleep(None, |_| true));
+        assert!(all_displays_asleep(Some(&[]), |_| false));
+        assert!(all_displays_asleep(Some(&[1, 2]), |_| true));
+        assert!(!all_displays_asleep(Some(&[1, 2]), |id| id == 1));
     }
 }

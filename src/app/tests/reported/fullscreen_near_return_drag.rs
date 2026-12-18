@@ -6,15 +6,6 @@ use super::super::spacing::ToleranceAwareBackend;
 use super::super::*;
 use crate::app::input::GestureTracker;
 
-fn rect(x: i32, y: i32, width: i32, height: i32) -> crate::Rect {
-    crate::Rect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
 fn trio() -> macos::DisplayOutputs {
     let records = [
         ("center", rect(0, 30, 2560, 1410), true),
@@ -70,7 +61,7 @@ fn release_offset_by(held: i32) -> (crate::Rect, crate::Rect, crate::Rect) {
     };
     let config = Config::parse(concat!(
         "version = 1\n[settings]\nsingle_window_max_width = 1100\n",
-        "single_window_max_height = 1700\n[labs]\nsingle_window_height = true\n",
+        "single_window_max_height = 1700\n",
         "[[workspaces]]\nworkspace = 8\nmonitor = 'right'\n",
     ))
     .unwrap();

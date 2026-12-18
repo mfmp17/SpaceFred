@@ -5,18 +5,15 @@
 //! nothing moves a real window.
 
 use rune::{El, Mods, PhysicalInput, PhysicalKeyCode, Tx, col, row, text};
-use rune_kit::{Checkbox, SegmentedControl};
-use spaceman::{
-    app::UiLaunchAtLogin,
-    shortcuts::{Chord, Modifiers},
-};
+use rune_kit::SegmentedControl;
+use spaceman::shortcuts::{Chord, Modifiers};
 
 use super::{
     Input,
     demo::{self, Demo, Move, Pressed},
     flow::View,
     input, prompt, stage,
-    view::title_block,
+    view::{launch_at_login_checkbox, title_block},
 };
 use crate::{
     Ui,
@@ -47,8 +44,8 @@ pub struct Play {
     down: Option<(Move, f64)>,
     /// The modifier keys held, while the stage has the keyboard.
     held: Modifiers,
-    /// The lesson just learned, while its tick shows, and since when.
-    ticked: Option<(usize, f64)>,
+    /// The lesson just learned, the move that satisfied it, and since when its tick shows.
+    ticked: Option<(usize, Move, f64)>,
 }
 
 impl Play {
@@ -59,9 +56,25 @@ impl Play {
         let pressed = self.demo.press(mv);
         self.down = Some((mv, now));
         if pressed.learned {
-            self.ticked = Some((asked, now));
+            self.ticked = Some((asked, mv, now));
         }
         pressed
+    }
+
+    /// Skips any lesson whose shortcut is currently unbound. Returns whether the lesson changed.
+    pub fn sync_chords(&mut self, chords: &demo::Chords) -> bool {
+        self.demo.skip_unbound(chords)
+    }
+
+    /// The lesson shown at `index`, preserving the move just learned during its tick beat.
+    pub fn lesson(&self, index: usize) -> demo::Lesson {
+        let mut lesson = self.demo.lesson(index);
+        if let Some((ticked, mv, _)) = self.ticked
+            && ticked == index
+        {
+            lesson.mv = mv;
+        }
+        lesson
     }
 
     /// Lets a pressed key up and the tick go once each has had its beat.
@@ -77,7 +90,7 @@ impl Play {
         if end(self.down.map(|(_, at)| at), KEY_BEAT) {
             self.down = None;
         }
-        if end(self.ticked.map(|(_, at)| at), TICK_BEAT) {
+        if end(self.ticked.map(|(_, _, at)| at), TICK_BEAT) {
             self.ticked = None;
         }
         changed
@@ -87,7 +100,7 @@ impl Play {
     pub fn due(&self) -> Option<f64> {
         [
             self.down.map(|(_, at)| at + KEY_BEAT),
-            self.ticked.map(|(_, at)| at + TICK_BEAT),
+            self.ticked.map(|(_, _, at)| at + TICK_BEAT),
         ]
         .into_iter()
         .flatten()
@@ -103,7 +116,7 @@ impl Play {
 
     pub fn card(&self) -> Card {
         match self.ticked {
-            Some((index, _)) => Card::Lesson {
+            Some((index, _, _)) => Card::Lesson {
                 index,
                 learned: true,
             },
@@ -172,6 +185,7 @@ fn on_input(ui: &mut Ui, event: &PhysicalInput, tx: &mut Tx) -> bool {
             mods,
             pressed: true,
             repeat,
+            ..
         } => {
             let Some(mv) = asked(ui, key, mods) else {
                 return false;
@@ -252,15 +266,10 @@ fn options(ui: &Ui, p: Paint, view: &View) -> El {
                     .key("picker"),
             )
     });
-    let mut login = Checkbox::new(view.launch_at_login).label("Launch at login");
-    match ui.agent.as_ref().map(|agent| &agent.launch_at_login) {
-        Some(UiLaunchAtLogin::NeedsApproval) => {
-            login =
-                login.description("Approve SpaceFred in System Settings › General › Login Items.");
-        }
-        Some(UiLaunchAtLogin::Failed(error)) => login = login.description(error.clone()),
-        _ => {}
-    }
+    let login = launch_at_login_checkbox(ui, p, view.launch_at_login, "try-login", |ui, tx| {
+        input(ui, Input::ToggleLaunchAtLogin);
+        tx.focus(stage::KEY, false);
+    });
     row()
         .key("options")
         .w(stage::DISPLAY_W)
@@ -269,13 +278,5 @@ fn options(ui: &Ui, p: Paint, view: &View) -> El {
         .center_y()
         .children(modifier)
         .child(row().key("space").grow(1.0))
-        .child(
-            login
-                .on_toggle_tx(|ui: &mut Ui, tx: &mut Tx| {
-                    input(ui, Input::ToggleLaunchAtLogin);
-                    tx.focus(stage::KEY, false);
-                })
-                .build(p.k)
-                .key("try-login"),
-        )
+        .child(login)
 }

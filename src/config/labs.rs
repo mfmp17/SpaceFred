@@ -2,209 +2,216 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The `[labs]` table: experimental features, each behind its own switch and off by default.
-/// With every switch off Spaceman behaves exactly as if Labs did not exist.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct LabsConfig {
-    /// The i3/sway-style Scratchpad ([`crate::scratchpad`]) and its `⌥\` / `⌥⇧\` shortcuts.
-    #[serde(default)]
-    pub scratchpad: bool,
-    /// Settings › Activity: the live arrangement log, doctor diagnostics, and process vitals.
-    #[serde(default)]
-    pub activity: bool,
-    /// Top and bottom display edge drop bands that make a half-height row on portrait displays.
-    #[serde(default)]
-    pub portrait_edge_rows: bool,
-    /// The menu bar, its menu and the HUD's Layouts style follow the displays' physical
-    /// arrangement: left to right, portrait displays drawn tall, same-named displays told apart.
-    #[serde(default)]
-    pub physical_displays: bool,
-    /// Directional focus prefers the most recently focused of the tiles that
-    /// border the focused one on the side pressed.
-    #[serde(default)]
-    pub recent_focus: bool,
-    /// An off switch for the three-finger workspace swipe: `settings.trackpad_swipe` and the
-    /// Settings › Shortcuts switch for it.
-    #[serde(default)]
-    pub swipe_switch: bool,
-    /// An empty workspace chosen on another display is the focused one for commands until
-    /// another window takes focus.
-    #[serde(default)]
-    pub empty_workspace_focus: bool,
-    /// A floating window dragged to another display joins the workspace showing there.
-    #[serde(default)]
-    pub float_follows_display: bool,
-    /// `switch next|prev` and `move next|prev [--follow]`: step through the workspaces of the
-    /// focused display from the keyboard.
-    #[serde(default)]
-    pub workspace_steps: bool,
-    /// The workspace swipe takes four fingers instead of three, leaving three-finger
-    /// gestures (such as Accessibility "Three Finger Drag") to macOS.
-    #[serde(default)]
-    pub four_finger_swipe: bool,
-    /// `settings.single_window_max_height`: a lone tile is centered at that height too, and
-    /// Settings › Layout shows its row.
-    #[serde(default)]
-    pub single_window_height: bool,
-    /// A `route` rule with `windows = "all"` routes every new window of its app, not only
-    /// the first one.
-    #[serde(default)]
-    pub route_all_windows: bool,
-    /// `settings.menu_bar_icon`: the menu bar icon can be one glyph (`compact`) or hidden
-    /// (`off`), and Settings › General shows its picker.
-    #[serde(default)]
-    pub menu_bar_icon_style: bool,
-    /// A tile the pointer rests on takes focus, without a click.
-    #[serde(default)]
-    pub focus_follows_mouse: bool,
-    /// Holding the shortcuts' base modifier and Shift (`⌥⇧` by default) shows a card on the
-    /// window under the pointer to send it to a workspace, float, pin or swap it.
-    #[serde(default)]
-    pub window_overlay: bool,
-    /// `⌘Tab` and `⌘⇧Tab` open Spaceman's Desk Switcher across workspaces instead of the Dock's
-    /// app switcher, under a watchdog that gives native `⌘Tab` back if Spaceman dies.
-    #[serde(default)]
-    pub command_tab: bool,
-}
-
-impl LabsConfig {
-    /// Builds a [`LabsConfig`] by asking `enabled` for each [`LabFeature`].
-    #[must_use]
-    pub fn from_fn(mut enabled: impl FnMut(LabFeature) -> bool) -> Self {
-        Self {
-            scratchpad: enabled(LabFeature::Scratchpad),
-            activity: enabled(LabFeature::Activity),
-            portrait_edge_rows: enabled(LabFeature::PortraitEdgeRows),
-            physical_displays: enabled(LabFeature::PhysicalDisplays),
-            recent_focus: enabled(LabFeature::RecentFocus),
-            swipe_switch: enabled(LabFeature::SwipeSwitch),
-            empty_workspace_focus: enabled(LabFeature::EmptyWorkspaceFocus),
-            float_follows_display: enabled(LabFeature::FloatFollowsDisplay),
-            workspace_steps: enabled(LabFeature::WorkspaceSteps),
-            four_finger_swipe: enabled(LabFeature::FourFingerSwipe),
-            single_window_height: enabled(LabFeature::SingleWindowHeight),
-            route_all_windows: enabled(LabFeature::RouteAllWindows),
-            menu_bar_icon_style: enabled(LabFeature::MenuBarIconStyle),
-            focus_follows_mouse: enabled(LabFeature::FocusFollowsMouse),
-            window_overlay: enabled(LabFeature::WindowOverlay),
-            command_tab: enabled(LabFeature::CommandTab),
+/// Single source of truth for active `[labs]` switches: generates `RawLabs`, `LabsConfig`,
+/// `LabsDoc`, `LabFeature`, `LabFeature::ALL`, `LabFeature::key`, `LabFeature::parse`, and
+/// `From<RawLabs> for LabsConfig`.
+macro_rules! define_labs {
+    (
+        active: [
+            $(
+                $(#[$doc:meta])*
+                $variant:ident => $field:ident ($key:literal)
+            ),+ $(,)?
+        ],
+        retired: [
+            $(
+                $(#[$retired_doc:meta])*
+                $retired_vis:vis $retired_field:ident
+            ),* $(,)?
+        ]
+    ) => {
+        /// The `[labs]` table as parsed from `config.toml`, accepting both active and retired Lab
+        /// keys under `deny_unknown_fields` so existing configs continue to load cleanly.
+        #[derive(Default, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        pub(crate) struct RawLabs {
+            $(
+                #[serde(default)]
+                pub(crate) $field: bool,
+            )+
+            $(
+                $(#[$retired_doc])*
+                #[serde(default)]
+                $retired_vis $retired_field: bool,
+            )*
         }
-    }
 
-    /// Whether `feature`'s switch is on.
-    #[must_use]
-    pub const fn enabled(self, feature: LabFeature) -> bool {
-        match feature {
-            LabFeature::Scratchpad => self.scratchpad,
-            LabFeature::Activity => self.activity,
-            LabFeature::PortraitEdgeRows => self.portrait_edge_rows,
-            LabFeature::PhysicalDisplays => self.physical_displays,
-            LabFeature::RecentFocus => self.recent_focus,
-            LabFeature::SwipeSwitch => self.swipe_switch,
-            LabFeature::EmptyWorkspaceFocus => self.empty_workspace_focus,
-            LabFeature::FloatFollowsDisplay => self.float_follows_display,
-            LabFeature::WorkspaceSteps => self.workspace_steps,
-            LabFeature::FourFingerSwipe => self.four_finger_swipe,
-            LabFeature::SingleWindowHeight => self.single_window_height,
-            LabFeature::RouteAllWindows => self.route_all_windows,
-            LabFeature::MenuBarIconStyle => self.menu_bar_icon_style,
-            LabFeature::FocusFollowsMouse => self.focus_follows_mouse,
-            LabFeature::WindowOverlay => self.window_overlay,
-            LabFeature::CommandTab => self.command_tab,
+        impl From<RawLabs> for LabsConfig {
+            fn from(raw: RawLabs) -> Self {
+                Self {
+                    $( $field: raw.$field, )+
+                }
+            }
         }
-    }
-}
 
-/// Every `[labs]` switch, one per experimental feature.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LabFeature {
-    /// The i3/sway-style Scratchpad ([`crate::scratchpad`]) and its `⌥\` / `⌥⇧\` shortcuts.
-    Scratchpad,
-    /// Settings › Activity: the live arrangement log, doctor diagnostics, and process vitals.
-    Activity,
-    /// Top and bottom display edge drop bands that make a half-height row on portrait displays.
-    PortraitEdgeRows,
-    /// The menu bar, its menu and the HUD's Layouts style in physical display order and shape.
-    PhysicalDisplays,
-    /// Directional focus prefers the most recently focused bordering tile.
-    RecentFocus,
-    /// An off switch for the three-finger workspace swipe (`settings.trackpad_swipe`).
-    SwipeSwitch,
-    /// An empty workspace chosen on another display is the focused one for commands until
-    /// another window takes focus.
-    EmptyWorkspaceFocus,
-    /// A floating window dragged to another display joins the workspace showing there.
-    FloatFollowsDisplay,
-    /// `switch next|prev` and `move next|prev [--follow]` on the focused display.
-    WorkspaceSteps,
-    /// The workspace swipe takes four fingers instead of three.
-    FourFingerSwipe,
-    /// A lone tile's height cap, `settings.single_window_max_height`.
-    SingleWindowHeight,
-    /// `windows = "all"` on a `route` rule routes every new window of its app.
-    RouteAllWindows,
-    /// `settings.menu_bar_icon`: a compact or hidden menu bar icon.
-    MenuBarIconStyle,
-    /// A tile the pointer rests on takes focus, without a click.
-    FocusFollowsMouse,
-    /// Hold `⌥⇧` for a card on the window under the pointer: send, float, pin, swap.
-    WindowOverlay,
-    /// `⌘Tab` switches windows across workspaces; native `⌘Tab` returns if Spaceman stops.
-    CommandTab,
-}
-
-impl LabFeature {
-    /// Every switch, in the order `[labs]` lists them.
-    pub const ALL: [Self; 16] = [
-        Self::Scratchpad,
-        Self::Activity,
-        Self::PortraitEdgeRows,
-        Self::PhysicalDisplays,
-        Self::RecentFocus,
-        Self::SwipeSwitch,
-        Self::EmptyWorkspaceFocus,
-        Self::FloatFollowsDisplay,
-        Self::WorkspaceSteps,
-        Self::FourFingerSwipe,
-        Self::SingleWindowHeight,
-        Self::RouteAllWindows,
-        Self::MenuBarIconStyle,
-        Self::FocusFollowsMouse,
-        Self::WindowOverlay,
-        Self::CommandTab,
-    ];
-
-    /// The `[labs]` key that turns this feature on.
-    #[must_use]
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::Scratchpad => "scratchpad",
-            Self::Activity => "activity",
-            Self::PortraitEdgeRows => "portrait_edge_rows",
-            Self::PhysicalDisplays => "physical_displays",
-            Self::RecentFocus => "recent_focus",
-            Self::SwipeSwitch => "swipe_switch",
-            Self::EmptyWorkspaceFocus => "empty_workspace_focus",
-            Self::FloatFollowsDisplay => "float_follows_display",
-            Self::WorkspaceSteps => "workspace_steps",
-            Self::FourFingerSwipe => "four_finger_swipe",
-            Self::SingleWindowHeight => "single_window_height",
-            Self::RouteAllWindows => "route_all_windows",
-            Self::MenuBarIconStyle => "menu_bar_icon_style",
-            Self::FocusFollowsMouse => "focus_follows_mouse",
-            Self::WindowOverlay => "window_overlay",
-            Self::CommandTab => "command_tab",
+        /// The `[labs]` table: experimental features, each behind its own switch and off by default.
+        /// With every switch off Spaceman behaves exactly as if Labs did not exist.
+        ///
+        /// Deserializes through [`RawLabs`] so retired keys in existing `config.toml` files load
+        /// cleanly without affecting equality or serialization.
+        #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+        #[serde(from = "RawLabs")]
+        pub struct LabsConfig {
+            $(
+                $(#[$doc])*
+                pub $field: bool,
+            )+
         }
-    }
 
-    /// Parses a `[labs]` key such as `activity`.
-    #[must_use]
-    pub fn parse(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|feature| feature.key() == key)
-    }
+        impl LabsConfig {
+            /// Builds a [`LabsConfig`] by asking `enabled` for each [`LabFeature`].
+            #[must_use]
+            pub fn from_fn(mut enabled: impl FnMut(LabFeature) -> bool) -> Self {
+                Self {
+                    $( $field: enabled(LabFeature::$variant), )+
+                }
+            }
+
+            /// Whether `feature`'s switch is on.
+            #[must_use]
+            pub const fn enabled(self, feature: LabFeature) -> bool {
+                match feature {
+                    $( LabFeature::$variant => self.$field, )+
+                }
+            }
+        }
+
+        /// Sparse `[labs]` representation for config round-tripping and CLI edits: preserves
+        /// explicit active and retired keys while omitting unset fields on serialize.
+        #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct LabsDoc {
+            $(
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                pub $field: Option<bool>,
+            )+
+            $(
+                $(#[$retired_doc])*
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                pub $retired_field: Option<bool>,
+            )*
+        }
+
+        impl LabsDoc {
+            /// Whether every active and retired key is unset.
+            #[must_use]
+            pub const fn is_empty(&self) -> bool {
+                true $( && self.$field.is_none() )+ $( && self.$retired_field.is_none() )*
+            }
+
+            /// Only the active Lab switches set in the file, for `config show`.
+            #[must_use]
+            pub fn active(self) -> Option<Self> {
+                let active = Self {
+                    $( $field: self.$field, )+
+                    ..Self::default()
+                };
+                (!active.is_empty()).then_some(active)
+            }
+
+            /// The switch as the file asks for it: off while unset.
+            #[must_use]
+            pub const fn enabled(&self, feature: LabFeature) -> bool {
+                match self.slot(feature) {
+                    Some(value) => value,
+                    None => false,
+                }
+            }
+
+            /// Whether the file sets the switch at all.
+            #[must_use]
+            pub const fn is_set(&self, feature: LabFeature) -> bool {
+                self.slot(feature).is_some()
+            }
+
+            /// Sets the switch; off removes the key, and the table with it once empty.
+            pub const fn set(&mut self, feature: LabFeature, on: bool) {
+                *self.slot_mut(feature) = if on { Some(true) } else { None };
+            }
+
+            const fn slot(&self, feature: LabFeature) -> Option<bool> {
+                match feature {
+                    $( LabFeature::$variant => self.$field, )+
+                }
+            }
+
+            const fn slot_mut(&mut self, feature: LabFeature) -> &mut Option<bool> {
+                match feature {
+                    $( LabFeature::$variant => &mut self.$field, )+
+                }
+            }
+        }
+
+        /// Every `[labs]` switch, one per experimental feature.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum LabFeature {
+            $(
+                $(#[$doc])*
+                $variant,
+            )+
+        }
+
+        impl LabFeature {
+            /// Every switch, in the order `[labs]` lists them.
+            pub const ALL: [Self; 0 $(+ { let _ = stringify!($variant); 1usize })+] = [
+                $( Self::$variant, )+
+            ];
+
+            /// The `[labs]` key that turns this feature on.
+            #[must_use]
+            pub const fn key(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $key, )+
+                }
+            }
+
+            /// Parses a `[labs]` key such as `activity`.
+            #[must_use]
+            pub fn parse(key: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|feature| feature.key() == key)
+            }
+        }
+    };
 }
 
+define_labs! {
+    active: [
+        /// The i3/sway-style Scratchpad ([`crate::scratchpad`]) and its `⌥\` / `⌥⇧\` shortcuts.
+        Scratchpad => scratchpad ("scratchpad"),
+        /// Settings › Activity: the live arrangement log, doctor diagnostics, and process vitals.
+        Activity => activity ("activity"),
+        /// A tile the pointer rests on takes focus, without a click.
+        FocusFollowsMouse => focus_follows_mouse ("focus_follows_mouse"),
+        /// Holding the shortcuts' base modifier and Shift (`⌥⇧` by default) shows a card on the
+        /// window under the pointer to send it to a workspace, float, pin or swap it.
+        WindowOverlay => window_overlay ("window_overlay"),
+        /// `⌘Tab` and `⌘⇧Tab` open Spaceman's Desk Switcher across workspaces instead of the Dock's
+        /// app switcher, under a watchdog that gives native `⌘Tab` back if Spaceman dies.
+        CommandTab => command_tab ("command_tab"),
+        /// Trackpad workspace swipes glide the Workspace HUD's marker across workspaces while
+        /// fingers stay down and commit one workspace switch on release (#831).
+        SwipeScrub => swipe_scrub ("swipe_scrub"),
+        /// Highlight ring around the focused window (#886).
+        FocusBorder => focus_border ("focus_border"),
+        /// Subtle dark wash over inactive displays when multiple displays are connected (#886).
+        DimInactiveDisplays => dim_inactive_displays ("dim_inactive_displays"),
+    ],
+    retired: [
+        portrait_edge_rows,
+        physical_displays,
+        recent_focus,
+        swipe_switch,
+        empty_workspace_focus,
+        float_follows_display,
+        workspace_steps,
+        /// Legacy fallback for `settings.trackpad_swipe_fingers = 4` when that setting is unset.
+        pub(crate) four_finger_swipe,
+        single_window_height,
+        route_all_windows,
+        menu_bar_icon_style,
+    ]
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +257,70 @@ mod tests {
             LabFeature::parse("command_tab"),
             Some(LabFeature::CommandTab)
         );
+    }
+
+    #[test]
+    fn swipe_scrub_is_off_by_default_and_round_trips() {
+        assert!(!LabsConfig::default().swipe_scrub);
+        let labs: LabsConfig = toml::from_str("swipe_scrub = true").unwrap();
+        assert!(labs.enabled(LabFeature::SwipeScrub));
+        let written = toml::to_string(&labs).unwrap();
+        assert!(written.contains("swipe_scrub = true"), "{written}");
+        assert_eq!(
+            LabFeature::parse("swipe_scrub"),
+            Some(LabFeature::SwipeScrub)
+        );
+    }
+
+    #[test]
+    fn retired_labs_deserialize_to_default_and_round_trip_cleanly() {
+        assert_eq!(
+            toml::from_str::<LabsConfig>("physical_displays = true\n").unwrap(),
+            LabsConfig::default()
+        );
+        let legacy = "
+portrait_edge_rows = true
+physical_displays = true
+recent_focus = true
+swipe_switch = true
+empty_workspace_focus = true
+float_follows_display = true
+workspace_steps = true
+four_finger_swipe = true
+single_window_height = true
+route_all_windows = true
+menu_bar_icon_style = true
+activity = true
+";
+        let raw: RawLabs = toml::from_str(legacy).unwrap();
+        assert!(raw.four_finger_swipe);
+        let labs: LabsConfig = toml::from_str(legacy).unwrap();
+        assert!(labs.activity);
+        assert_eq!(
+            labs,
+            LabsConfig {
+                activity: true,
+                ..LabsConfig::default()
+            }
+        );
+        let written = toml::to_string(&labs).unwrap();
+        assert!(written.contains("activity = true"), "{written}");
+        assert_eq!(toml::from_str::<LabsConfig>(&written).unwrap(), labs);
+        for retired in [
+            "portrait_edge_rows",
+            "physical_displays",
+            "recent_focus",
+            "swipe_switch",
+            "empty_workspace_focus",
+            "float_follows_display",
+            "workspace_steps",
+            "four_finger_swipe",
+            "single_window_height",
+            "route_all_windows",
+            "menu_bar_icon_style",
+        ] {
+            assert!(!written.contains(retired), "{retired} in {written}");
+            assert_eq!(LabFeature::parse(retired), None);
+        }
     }
 }

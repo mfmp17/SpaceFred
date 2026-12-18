@@ -27,7 +27,6 @@ pub const RETURN_FROM_SETTINGS_WINDOW: Duration = Duration::from_secs(3);
 /// Main-thread snapshot of System Settings and Spaceman window focus.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SettingsFocus {
-    pub settings_open: bool,
     pub settings_frontmost: bool,
     pub spaceman_active: bool,
 }
@@ -124,6 +123,26 @@ pub fn add_instructions() -> String {
     instructions(list_name(), drag_supported())
 }
 
+/// Error string naming the current macOS Privacy & Security list when permission is missing.
+#[must_use]
+pub fn required_error() -> String {
+    required_error_for(list_name())
+}
+
+/// Menu-bar status line naming the current macOS Privacy & Security list when permission is missing.
+#[must_use]
+pub fn paused_status() -> String {
+    paused_status_for(list_name())
+}
+
+fn required_error_for(list: &str) -> String {
+    format!("{list} permission is required")
+}
+
+fn paused_status_for(list: &str) -> String {
+    format!("Paused · {list} required")
+}
+
 fn instructions(list: &str, drag: bool) -> String {
     if drag {
         format!("Drag SpaceFred into the {list} list, or switch it on in System Settings.")
@@ -141,17 +160,16 @@ pub fn prompt_accessibility_trust() -> bool {
     unsafe { spaceman_prompt_accessibility_trust() }
 }
 
-/// Reads whether System Settings has an on-screen window, whether System
-/// Settings is frontmost, and whether Spaceman is active. Main thread only.
+/// Reads whether System Settings is frontmost and whether Spaceman is active.
+/// Main thread only.
 #[must_use]
 pub fn settings_focus() -> SettingsFocus {
     if MainThreadMarker::new().is_none() {
         return SettingsFocus::default();
     }
-    // SAFETY: Verified on the main thread; returns a bitmask of AppKit/CG state.
+    // SAFETY: Verified on the main thread; returns a bitmask of AppKit state.
     let bits = unsafe { spaceman_permission_settings_state() };
     SettingsFocus {
-        settings_open: bits & 1 != 0,
         settings_frontmost: bits & 2 != 0,
         spaceman_active: bits & 4 != 0,
     }
@@ -267,17 +285,14 @@ mod tests {
     fn return_from_settings_brings_spaceman_back_only_from_system_settings() {
         let t0 = Instant::now();
         let in_settings = SettingsFocus {
-            settings_open: true,
             settings_frontmost: true,
             spaceman_active: false,
         };
         let sheet_closing = SettingsFocus {
-            settings_open: true,
             settings_frontmost: false,
             spaceman_active: false,
         };
         let back_in_spaceman = SettingsFocus {
-            settings_open: true,
             settings_frontmost: false,
             spaceman_active: true,
         };
@@ -348,6 +363,22 @@ mod tests {
         let copy = add_instructions();
         assert!(copy.contains(list_name()));
         assert_eq!(copy.contains("Drag"), drag_supported());
+        assert_eq!(
+            required_error(),
+            format!("{} permission is required", list_name())
+        );
+        assert_eq!(
+            paused_status(),
+            format!("Paused · {} required", list_name())
+        );
+        assert_eq!(
+            required_error_for("Device Control and Data Access"),
+            "Device Control and Data Access permission is required"
+        );
+        assert_eq!(
+            paused_status_for("System & App Protection Override"),
+            "Paused · System & App Protection Override required"
+        );
     }
 
     #[test]

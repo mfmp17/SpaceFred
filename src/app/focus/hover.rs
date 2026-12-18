@@ -17,21 +17,26 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         window_id: u32,
         point: (i32, i32),
         outputs: macos::DisplayOutputs,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         if !self.config.labs().focus_follows_mouse {
             return Ok(self.status(0, &outputs));
         }
         let pointer = self.backend.pointer_location();
         self.focus.note_pointer(pointer);
+        self.probe_mission_control(&outputs);
         if self.focus.take_warp(point)
             || self.gesture.is_some()
             || self.backend.any_mouse_button_down()
             || pointer != Some(point)
             || self.space_transition_until().is_some()
+            // Outside every display's usable frame (menu bar or pinned Dock strip, #729).
+            || !outputs
+                .frames()
+                .any(|frame| frame.contains(point.0, point.1))
             // The pointer stayed put but what is in front of it changed while
             // the hover waited in the queue: a workspace switch showed a float
             // over the tile (#539). Hovering never raises a tile over it.
-            || self.backend.hover_window_at(point) != Some(window_id)
+            || self.backend.hover_window_at(point, &outputs) != Some(window_id)
         {
             return Ok(self.status(0, &outputs));
         }

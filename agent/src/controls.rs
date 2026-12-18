@@ -13,7 +13,7 @@ use rune::{
     Beat, Color, Easing, Edge, El, Icon, LoopSpec, Sequence, Shadow, Spring, SpringPair, TextStyle,
     Transition, Tx, col, el, icon, row, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, glyphs};
 
 use crate::{Ui, apps::App};
 
@@ -103,7 +103,13 @@ impl Paint {
         self.k.c.success.fg
     }
     pub fn warning(self) -> Color {
-        self.k.c.warning.fg
+        if self.k.dark {
+            self.k.c.warning.fg
+        } else {
+            // The theme's light `warning.fg` (#cb9f34) sits around 2.4:1 on light surfaces;
+            // amber step 11 (#ad5700) is the scale's AA ink (>= 4.8:1 on #fafafa and #ffffff).
+            rune_theme_opencode::scale("amber", false, 11)
+        }
     }
     pub fn danger(self) -> Color {
         self.k.c.danger.fg
@@ -289,9 +295,14 @@ pub fn toggle_row(
     on: bool,
     flip: impl Fn(&mut Ui) + 'static,
 ) -> El {
-    let switch = Switch::new(on).build(p.k).key("switch").focusable(false);
+    let switch = Switch::new(on)
+        .build(p.k)
+        .key("switch")
+        .focusable(false)
+        .a11y_hidden();
     setting_row(p, key, title, description, switch)
         .role("toggle")
+        .checked(on)
         .focusable(true)
         .on_press(flip)
 }
@@ -350,18 +361,75 @@ pub fn button_enabled(
     enabled: bool,
     press: impl Fn(&mut Ui, &mut Tx) + 'static,
 ) -> El {
-    Button::new(label)
-        .variant(match kind {
-            ButtonKind::Primary => ButtonVariant::Contrast,
-            ButtonKind::Secondary => ButtonVariant::Neutral,
-        })
+    let variant = match kind {
+        ButtonKind::Primary if enabled || p.k.dark => ButtonVariant::Contrast,
+        ButtonKind::Primary | ButtonKind::Secondary => ButtonVariant::Neutral,
+    };
+    let el = Button::new(label)
+        .variant(variant)
         .on_press_tx(press)
         .disabled(!enabled)
         .control_size(ControlSize::Large)
         .build(p.k)
         .px(BUTTON_PX)
         .radius(p.k.radius.md)
-        .key(key)
+        .key(key);
+    if matches!(kind, ButtonKind::Primary) && !enabled && p.k.dark {
+        el.opacity(0.3)
+    } else {
+        el
+    }
+}
+
+/// Primary button with an optional trailing forward arrow and Return default-button binding
+/// when enabled, sharing `button_enabled`'s disabled styling.
+pub fn forward_button_enabled(
+    p: Paint,
+    key: &str,
+    label: &'static str,
+    forward: bool,
+    enabled: bool,
+    press: impl Fn(&mut Ui, &mut Tx) + 'static,
+) -> El {
+    if !forward {
+        let btn = button_enabled(p, key, label, ButtonKind::Primary, enabled, press);
+        return if enabled { btn.default_button() } else { btn };
+    }
+    let variant = if enabled || p.k.dark {
+        ButtonVariant::Contrast
+    } else {
+        ButtonVariant::Neutral
+    };
+    let btn = Button::new(label)
+        .variant(variant)
+        .control_size(ControlSize::Large)
+        .label_with(move |font, ink| {
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(text(label).key("label").font(font).color(ink))
+                .child(icon(&glyphs::ARROW_RIGHT, 16.0).key("arrow").color(ink))
+        });
+    if enabled {
+        btn.on_press_tx(press)
+            .build(p.k)
+            .px(BUTTON_PX)
+            .radius(p.k.radius.md)
+            .key(key)
+            .default_button()
+    } else {
+        let disabled = btn
+            .disabled(true)
+            .build(p.k)
+            .px(BUTTON_PX)
+            .radius(p.k.radius.md)
+            .key(key);
+        if p.k.dark {
+            disabled.opacity(0.3)
+        } else {
+            disabled
+        }
+    }
 }
 
 /// A quiet button beside a row's main control: it opens that feature's refinements

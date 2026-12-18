@@ -28,6 +28,7 @@ fn memory(placements: &[(u8, crate::Rect)]) -> WindowMemory {
                 workspace: workspace(*value),
                 frame: *frame,
                 floating: false,
+                tile: None,
                 document: None,
                 title: None,
             })
@@ -617,6 +618,7 @@ fn a_recalled_floating_placement_keeps_the_window_floating() {
             workspace: WorkspaceId::ONE,
             frame: original,
             floating: true,
+            tile: None,
             document: None,
             title: None,
         }],
@@ -778,16 +780,24 @@ fn memory_records_document_and_title_across_parking_and_ignores_case_only_title_
 
 #[test]
 fn continuous_title_churn_still_settles_and_unread_counter_ticks_do_not_rewrite_memory() {
-    let win = window(10);
+    // Two windows: the first churns its title, the second keeps one. Only a
+    // multi-window app stores titles, and this is about their identity check.
+    let first = window(10);
+    let second = window(11);
     let with_title = |title: &str| {
-        let mut obs = observation_for(BUNDLE, &win, frame(50));
+        let mut obs = observation_for_windows(
+            BUNDLE,
+            &first,
+            &[(first.clone(), frame(50)), (second.clone(), frame(500))],
+        );
         if let crate::AppObservation::Complete { windows, .. } = &mut obs.applications[0] {
             windows[0].title = Some(title.into());
+            windows[1].title = Some("Slack — #dev".into());
         }
         obs
     };
     let mut rt = runtime(FakeBackend {
-        frames: HashMap::from([(win.clone(), frame(50))]),
+        frames: HashMap::from([(first.clone(), frame(50)), (second.clone(), frame(500))]),
         observation: Some(with_title("Slack (1)")),
         ..FakeBackend::default()
     });
@@ -815,7 +825,7 @@ fn continuous_title_churn_still_settles_and_unread_counter_ticks_do_not_rewrite_
     }
 
     let remembered = rt.memory.memory.get(BUNDLE).expect("settled after churn");
-    assert_eq!(remembered.windows.len(), 1);
+    assert_eq!(remembered.windows.len(), 2);
     assert_eq!(remembered.windows[0].title.as_deref(), Some("Slack (6)"));
     assert!(rt.backend.window_memory.is_some());
     let remembered_events = |rt: &WorkspaceRuntime<FakeBackend>| {
@@ -840,6 +850,105 @@ fn continuous_title_churn_still_settles_and_unread_counter_ticks_do_not_rewrite_
         );
     }
     assert_eq!(remembered_events(&rt), 1);
+}
+
+/// Run cycles until an arrangement persists: one cycle seeds the pending
+/// arrangement, [`crate::app::memory::MEMORY_SETTLE`] passes, and the next one
+/// records it. The two calls also let a lost window drop out of the layout.
+fn record_settled(runtime: &mut WorkspaceRuntime<FakeBackend>) {
+    let cancelled = AtomicBool::new(false);
+    runtime.cycle(outputs(), &cancelled).unwrap();
+    runtime.cycle(outputs(), &cancelled).unwrap();
+    runtime.backend.advance(crate::app::memory::MEMORY_SETTLE);
+    runtime.cycle(outputs(), &cancelled).unwrap();
+}
+
+#[test]
+fn a_lone_window_stores_no_title_or_document_beyond_its_placement() {
+    let lone = window(10);
+    let mut observed = observation_for(BUNDLE, &lone, frame(50));
+    if let crate::AppObservation::Complete { windows, .. } = &mut observed.applications[0] {
+        windows[0].document = Some("file:///Users/example/private/notes.md".into());
+        windows[0].title = Some("Private document — Notes".into());
+    }
+    let mut runtime = runtime(FakeBackend {
+        frames: HashMap::from([(lone.clone(), frame(50))]),
+        observation: Some(observed),
+        ..FakeBackend::default()
+    });
+    record_settled(&mut runtime);
+
+    let remembered = runtime.memory.memory.get(BUNDLE).unwrap();
+    assert_eq!(remembered.windows.len(), 1);
+    assert_eq!(remembered.windows[0].title, None);
+    assert_eq!(remembered.windows[0].document, None);
+
+    // Nothing that renders the memory carries the local title or path: not the
+    // file, not its debug output, and not the snapshot serialization.
+    let persisted = runtime
+        .backend
+        .window_memory
+        .as_ref()
+        .expect("the settled arrangement is persisted");
+    for rendered in [
+        format!("{:?}", runtime.memory.memory),
+        serde_json::to_string(persisted).unwrap(),
+    ] {
+        assert!(!rendered.contains("Private document"), "{rendered}");
+        assert!(!rendered.contains("private/notes.md"), "{rendered}");
+    }
+}
+
+#[test]
+fn a_multi_window_app_keeps_titles_to_disambiguate_its_windows_and_drops_them_at_one() {
+    let first = window(10);
+    let second = window(11);
+    let mut observed = observation_for_windows(
+        BUNDLE,
+        &first,
+        &[(first.clone(), frame(50)), (second.clone(), frame(500))],
+    );
+    if let crate::AppObservation::Complete { windows, .. } = &mut observed.applications[0] {
+        windows[0].document = Some("file:///Users/example/code/first.rs".into());
+        windows[0].title = Some("first.rs — Editor".into());
+        windows[1].title = Some("second.rs — Editor".into());
+    }
+    let mut runtime = runtime(FakeBackend {
+        frames: HashMap::from([(first.clone(), frame(50)), (second.clone(), frame(500))]),
+        observation: Some(observed),
+        ..FakeBackend::default()
+    });
+    record_settled(&mut runtime);
+
+    let remembered = runtime.memory.memory.get(BUNDLE).unwrap();
+    assert_eq!(remembered.windows.len(), 2);
+    assert_eq!(
+        remembered.windows[0].document.as_deref(),
+        Some("file:///Users/example/code/first.rs")
+    );
+    assert_eq!(
+        remembered.windows[0].title.as_deref(),
+        Some("first.rs — Editor")
+    );
+    assert_eq!(
+        remembered.windows[1].title.as_deref(),
+        Some("second.rs — Editor")
+    );
+
+    // Once it is the app's only window, the title and document are no longer
+    // needed and leave the stored placement too.
+    runtime.backend.frames.remove(&second);
+    runtime.backend.observation = Some(observation_for(BUNDLE, &first, frame(50)));
+    record_settled(&mut runtime);
+
+    let remembered = runtime.memory.memory.get(BUNDLE).unwrap();
+    assert_eq!(remembered.windows.len(), 1);
+    assert_eq!(remembered.windows[0].title, None);
+    assert_eq!(remembered.windows[0].document, None);
+    let serialized =
+        serde_json::to_string(runtime.backend.window_memory.as_ref().unwrap()).unwrap();
+    assert!(!serialized.contains("first.rs — Editor"), "{serialized}");
+    assert!(!serialized.contains("second.rs — Editor"), "{serialized}");
 }
 
 #[test]

@@ -193,6 +193,11 @@ impl<P: InputPort> InputSupervisor<P> {
         &self.workspaces
     }
 
+    /// Live Secure Input hold once an episode has lasted past a blip or swallowed an Option press.
+    pub(crate) fn secure_input(&self) -> Option<crate::app::UiSecureInput> {
+        self.secure.ui_state()
+    }
+
     /// Whether the shortcuts are registered, or only held off.
     pub(crate) fn has_shortcuts(&self) -> bool {
         self.state() != InputState::Off

@@ -130,7 +130,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let window = self
             .current_focus()
             .ok_or("Focused window is unavailable")?;
@@ -143,7 +143,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         window: crate::PhysicalWindowId,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         if self.workspaces.workspace_of_any(&window).is_none() {
             // A window observed for the first time may not be bound yet.
             self.cycle(outputs.clone(), cancelled)?;
@@ -153,8 +153,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .workspace_of_any(&window)
             .ok_or("Focused window is not managed by SpaceFred")?;
         if self.workspaces.is_pinned_by_hand(&window) {
+            let focused = self.current_focus().as_ref() == Some(&window);
             self.workspaces.unpin(&window);
             // Keep it where it is seen: the workspace now showing it on its display owns it.
+            let mut target = workspace;
             if let Some(output) = self.window_display_output(&window, &outputs)
                 && let Some(shown) = self
                     .visible_workspaces(&outputs)
@@ -163,6 +165,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             {
                 self.workspaces
                     .own_floating(window.clone(), shown.workspace);
+                target = shown.workspace;
+            }
+            if focused && self.is_visible(target, &outputs) {
+                self.record_focused_workspace(target);
+                self.focus.note_shown_focus(window.clone(), target);
             }
             log_event!("unpin {:?}", window);
             self.persist_workspace_state_if_changed()?;

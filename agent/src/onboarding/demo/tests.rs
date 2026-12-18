@@ -524,3 +524,106 @@ fn a_press_counts_only_on_try_it_and_undo_starts_the_desktop_over() {
     assert_eq!(tour.flow.step(), Step::Arrange);
     assert_eq!(tour.play.demo, Demo::default());
 }
+
+#[test]
+fn cycle_lesson_completes_on_workspace_2_when_workspace_2_is_in_fullscreen() {
+    let mut play = try_it::Play::default();
+    // Replay: ⌥2, ⌥1, float, unfloat, ⌥2, Fill the screen — workspace 2 is now in Fullscreen.
+    assert_eq!(play.press(Move::There, 0.0), LEARNED);
+    assert_eq!(play.press(Move::Back, 1.0), LEARNED);
+    assert_eq!(play.press(Move::Float, 2.0), LEARNED);
+    assert_eq!(play.press(Move::Float, 3.0), LEARNED);
+    assert_eq!(play.press(Move::There, 4.0), MOVED);
+    assert_eq!(play.press(Move::Fullscreen, 5.0), LEARNED);
+    assert_eq!(play.demo.learned(), 5);
+    assert_eq!(play.demo.workspace(), 1);
+    assert_eq!(play.demo.mode(1), Mode::Fullscreen);
+
+    // Lesson 6 asks for workspace 2's chord (Move::There) instead of hardcoding workspace 1.
+    play.rest();
+    assert_eq!(play.demo.next().map(|lesson| lesson.mv), Some(Move::There));
+    assert_eq!(play.lesson(5).mv, Move::There);
+
+    // Even if the user wanders over to workspace 1 (tiled), lesson 6 still points to workspace 2.
+    assert_eq!(play.press(Move::Back, 6.0), MOVED);
+    assert_eq!(play.demo.next().map(|lesson| lesson.mv), Some(Move::There));
+    assert_eq!(play.press(Move::There, 7.0), MOVED);
+    assert_eq!(play.demo.learned(), 5);
+
+    // Pressing workspace 2's chord again cycles workspace 2's Fullscreen stack and completes.
+    assert_eq!(play.press(Move::There, 8.0), LEARNED);
+    assert_eq!(play.demo.desk(1).focus, 1);
+    assert_eq!(play.lesson(5).mv, Move::There);
+    assert_eq!(play.press(Move::Fullscreen, 9.0), LEARNED);
+    assert!(play.demo.complete());
+}
+
+#[test]
+fn unbound_chords_skip_uncompletable_lessons_instead_of_dead_ending() {
+    // Unbinding Float skips lessons 2 and 3 automatically.
+    let no_float: Chords = [
+        Some(chord("alt+2")),
+        Some(chord("alt+1")),
+        None,
+        Some(chord("alt+shift+f")),
+    ];
+    let mut demo = Demo::default();
+    assert!(!demo.skip_unbound(&no_float));
+    assert_eq!(demo.press(Move::There), LEARNED);
+    assert_eq!(demo.press(Move::Back), LEARNED);
+    assert_eq!(demo.learned(), 2);
+    assert!(demo.skip_unbound(&no_float));
+    assert_eq!(demo.learned(), 4, "skipped Float and Tile it again");
+    assert_eq!(demo.press(Move::Fullscreen), LEARNED);
+    assert_eq!(demo.press(Move::Back), LEARNED);
+    assert_eq!(demo.press(Move::Fullscreen), LEARNED);
+    assert!(demo.complete());
+
+    // Unbinding Fullscreen skips lessons 4, 5 (Cycle requires Fullscreen), and 6.
+    let no_fullscreen: Chords = [
+        Some(chord("alt+2")),
+        Some(chord("alt+1")),
+        Some(chord("alt+shift+space")),
+        None,
+    ];
+    let mut demo = Demo::default();
+    for mv in [Move::There, Move::Back, Move::Float, Move::Float] {
+        assert_eq!(demo.press(mv), LEARNED);
+    }
+    assert!(demo.skip_unbound(&no_fullscreen));
+    assert!(demo.complete());
+
+    // Unbinding workspace 2 skips Switch to 2 and Switch back to 1 (can't leave ws 1).
+    let no_ws2: Chords = [
+        None,
+        Some(chord("alt+1")),
+        Some(chord("alt+shift+space")),
+        Some(chord("alt+shift+f")),
+    ];
+    let mut demo = Demo::default();
+    assert!(demo.skip_unbound(&no_ws2));
+    assert_eq!(demo.learned(), 2);
+
+    // Through the live Ui path: unbinding float skips lessons 2 & 3 on press and never stalls.
+    let mut ui = try_it_ui();
+    ui.edit(|doc| doc.set_shortcut("float", Some(chord("alt+shift+space")), None));
+    assert_eq!(chords(&ui)[Move::Float.index()], None);
+    assert_eq!(onboarding::press(&mut ui, Move::There, 0.0), Some(LEARNED));
+    assert_eq!(onboarding::press(&mut ui, Move::Back, 1.0), Some(LEARNED));
+    assert_eq!(
+        ui.tour.as_ref().unwrap().play.demo.learned(),
+        4,
+        "skipped unbound Float and Tile it again"
+    );
+    assert_eq!(
+        onboarding::press(&mut ui, Move::Fullscreen, 2.0),
+        Some(LEARNED)
+    );
+    assert_eq!(onboarding::press(&mut ui, Move::Back, 3.0), Some(LEARNED));
+    assert_eq!(
+        onboarding::press(&mut ui, Move::Fullscreen, 4.0),
+        Some(LEARNED)
+    );
+    ui.tour.as_mut().unwrap().play.rest();
+    assert_eq!(ui.tour.as_ref().unwrap().play.card(), try_it::Card::Ready);
+}

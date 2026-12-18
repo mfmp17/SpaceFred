@@ -1,23 +1,20 @@
-//! Labs `float_follows_display`: a floating window dropped on another display joins the
-//! workspace showing there, as a tile does. It keeps its frame and why it floats.
+//! A floating window dropped on another display joins the workspace showing there,
+//! as a tile does. It keeps its frame and why it floats.
 
 use super::*;
 use crate::workspace::Residency;
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
-    /// After a pointer drag of a float ends: when the Lab is on and the window's center
-    /// landed on a display other than its workspace's, move it to the workspace showing
-    /// there. Returns `None` (nothing changes) for a drop on the same display, a display
-    /// showing no workspace, a pinned or summoned scratchpad window, or a parked one.
+    /// After a pointer drag of a float ends: when the window's center landed on a display
+    /// other than its workspace's, move it to the workspace showing there. Returns `None`
+    /// (nothing changes) for a drop on the same display, a display showing no workspace,
+    /// a pinned or summoned scratchpad window, or a parked one.
     pub(in crate::app) fn drop_floating_window(
         &mut self,
         window: crate::PhysicalWindowId,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Option<Result<CycleStatus, String>> {
-        if !self.config.labs().float_follows_display {
-            return None;
-        }
+    ) -> Option<Result<CycleStatus, WorkerError>> {
         let Some(Residency::Floating {
             workspace: source,
             pin,

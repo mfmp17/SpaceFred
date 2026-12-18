@@ -42,10 +42,6 @@ fn trio() -> macos::DisplayOutputs {
     .unwrap()
 }
 
-fn ws(n: u8) -> WorkspaceId {
-    WorkspaceId::new(n).unwrap()
-}
-
 fn win(id: u32) -> crate::PhysicalWindowId {
     crate::PhysicalWindowId {
         app: AppInstanceId {
@@ -324,7 +320,7 @@ fn a_window_short_of_its_tile_on_its_own_display_still_freezes() {
     rt.backend.managed_outcome = Some(macos::ApplyOutcome::Constrained);
     act(&mut rt, WorkerAction::Retile);
     assert_eq!(
-        rt.constrained[ws(1).index()].get(&win(10)),
+        rt.frame_state[ws(1).index()].constrained.get(&win(10)),
         Some(&(CENTER, capped))
     );
 }
@@ -382,14 +378,12 @@ const FLOAT_ON_RIGHT: crate::Rect = crate::Rect {
     width: 600,
     height: 400,
 };
-const FLOAT_LAB: &str = "[labs]\nfloat_follows_display = true\n";
-
-/// #364: with `[labs] float_follows_display`, a floating window dragged from the center to the
+/// #364: a floating window dragged from the center to the
 /// left display joins workspace 6 there, keeps its frame, and parks and returns with 6 while
 /// switching the center leaves it alone. Dragged back, it rejoins workspace 1.
 #[test]
-fn a_float_dragged_to_another_display_joins_its_workspace_with_the_lab_on() {
-    let mut rt = float_rig(FLOAT_LAB, "right", FLOAT_START);
+fn a_float_dragged_to_another_display_joins_its_workspace() {
+    let mut rt = float_rig("", "right", FLOAT_START);
     release_float(&mut rt, FLOAT_ON_LEFT);
     assert_eq!(rt.workspaces.floating_workspace_of(&win(10)), Some(ws(6)));
     assert_eq!(rt.backend.frames[&win(10)], FLOAT_ON_LEFT);
@@ -415,18 +409,17 @@ fn a_float_dragged_to_another_display_joins_its_workspace_with_the_lab_on() {
     assert_eq!(rt.backend.frames[&win(10)], FLOAT_ON_CENTER);
 }
 
-/// #364: the drops that keep a float's owner: the Lab off, a drop on its own display, a hand
+/// #364: the drops that keep a float's owner: a drop on its own display, a hand
 /// pin, a summoned Scratchpad window (which stays in the Scratchpad), and a display that shows
 /// no workspace.
 #[test]
-fn a_dragged_float_keeps_its_workspace_where_the_lab_does_not_apply() {
-    let scratchpad = "[labs]\nfloat_follows_display = true\nscratchpad = true\n";
+fn a_dragged_float_keeps_its_workspace_where_cross_display_follow_does_not_apply() {
+    let scratchpad = "[labs]\nscratchpad = true\n";
     for (case, extra, nine_on, released) in [
-        ("lab off", "", "right", FLOAT_ON_LEFT),
-        ("same display", FLOAT_LAB, "right", FLOAT_ON_CENTER),
-        ("pinned", FLOAT_LAB, "right", FLOAT_ON_LEFT),
+        ("same display", "", "right", FLOAT_ON_CENTER),
+        ("pinned", "", "right", FLOAT_ON_LEFT),
         ("scratchpad", scratchpad, "right", FLOAT_ON_LEFT),
-        ("no workspace there", FLOAT_LAB, "left", FLOAT_ON_RIGHT),
+        ("no workspace there", "", "left", FLOAT_ON_RIGHT),
     ] {
         let mut rt = float_rig(extra, nine_on, FLOAT_START);
         if case == "pinned" {
@@ -463,10 +456,10 @@ fn a_dragged_float_keeps_its_workspace_where_the_lab_does_not_apply() {
 /// neither tile it again nor send it back to workspace 1.
 #[test]
 fn a_rule_floated_window_dragged_to_another_display_stays_floating_on_its_new_workspace() {
-    let extra = format!("{FLOAT_LAB}[[rules]]\nbundle_id = 'com.example.A10'\naction = 'float'\n");
+    let extra = "[[rules]]\nbundle_id = 'com.example.A10'\naction = 'float'\n";
     let mut rt = rig_with(
         &[(11, 1, CENTER), (60, 6, LEFT), (90, 9, RIGHT)],
-        &extra,
+        extra,
         "right",
     );
     open_float(&mut rt, FLOAT_START);
@@ -510,13 +503,10 @@ fn a_rule_floated_window_dragged_to_another_display_stays_floating_on_its_new_wo
 /// summons onto its own display.
 #[test]
 fn scratchpad_toggle_summons_onto_the_display_a_focused_pin_was_dragged_to() {
-    let follow = "[labs]\nfloat_follows_display = true\nscratchpad = true\n";
-    // #652: with the follow Lab off, an unpinned float keeps its owner when dragged too.
-    let stay = "[labs]\nscratchpad = true\n";
+    let scratchpad = "[labs]\nscratchpad = true\n";
     for (case, labs, pin, focus, right) in [
-        ("pinned float", follow, true, 10, true),
-        ("left tile", follow, true, 60, false),
-        ("unpinned float, follow off", stay, false, 10, true),
+        ("pinned float", scratchpad, true, 10, true),
+        ("left tile", scratchpad, true, 60, false),
     ] {
         let mut rt = float_rig(labs, "right", FLOAT_START);
         rt.backend.focused = Some(win(11));

@@ -40,11 +40,11 @@ impl Conflict {
     }
 
     #[cfg(target_os = "macos")]
-    fn preference(&self) -> Option<&'static str> {
+    fn preferences(&self) -> &'static [&'static str] {
         match self {
-            Self::StageManager => Some(STAGE_MANAGER),
-            Self::EdgeTiling => Some(EDGE_TILING),
-            Self::WindowManager(_) => None,
+            Self::StageManager => &[STAGE_MANAGER],
+            Self::EdgeTiling => &EDGE_TILING_KEYS,
+            Self::WindowManager(_) => &[],
         }
     }
 }
@@ -53,8 +53,12 @@ impl Conflict {
 const DOMAIN: &str = "com.apple.WindowManager";
 #[cfg(target_os = "macos")]
 const STAGE_MANAGER: &str = "GloballyEnabled";
-#[cfg(target_os = "macos")]
-const EDGE_TILING: &str = "EnableTilingByEdgeDrag";
+/// macOS 15+ edge-tiling preferences in `com.apple.WindowManager`, each on until turned off.
+pub const EDGE_TILING_KEYS: [&str; 3] = [
+    "EnableTilingByEdgeDrag",
+    "EnableTopTilingByEdgeDrag",
+    "EnableTilingOptionAccelerator",
+];
 /// macOS 15 added edge tiling, on until someone turns it off.
 #[cfg(target_os = "macos")]
 const EDGE_TILING_SINCE: isize = 15;
@@ -63,6 +67,11 @@ const EDGE_TILING_SINCE: isize = 15;
 /// never touched.
 pub fn switch_on(stored: Option<bool>, unset: bool) -> bool {
     stored.unwrap_or(unset)
+}
+
+/// Whether macOS 15+ edge tiling is active: any of its edge/top/⌥-drag switches is on.
+pub fn edge_tiling_on(stored: impl IntoIterator<Item = Option<bool>>) -> bool {
+    stored.into_iter().any(|value| switch_on(value, true))
 }
 
 /// Everything in the way right now. Empty on a Mac with none of it on.
@@ -87,7 +96,7 @@ pub fn current() -> Vec<Conflict> {
             .operatingSystemVersion()
             .majorVersion
             >= EDGE_TILING_SINCE;
-        if has_edge_tiling && switch_on(stored(EDGE_TILING), true) {
+        if has_edge_tiling && edge_tiling_on(EDGE_TILING_KEYS.map(stored)) {
             found.push(Conflict::EdgeTiling);
         }
     });
@@ -114,18 +123,24 @@ fn window_manager_defaults() -> Option<objc2::rc::Retained<objc2_foundation::NSU
     NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&NSString::from_str(DOMAIN)))
 }
 
-/// Turns a macOS switch off, or asks another window manager to quit. Returns whether it did.
+/// Turns a macOS switch off, or asks another window manager to quit. Returns whether the request
+/// was issued; callers re-read [`current`] to confirm the conflict actually cleared.
 #[cfg(target_os = "macos")]
 pub fn resolve(conflict: &Conflict) -> bool {
     use objc2_foundation::NSString;
     objc2::rc::autoreleasepool(|_| match conflict {
         Conflict::WindowManager(name) => apps::quit_window_manager(name),
         switch => {
-            let (Some(key), Some(defaults)) = (switch.preference(), window_manager_defaults())
-            else {
+            let keys = switch.preferences();
+            let Some(defaults) = window_manager_defaults() else {
                 return false;
             };
-            defaults.setBool_forKey(false, &NSString::from_str(key));
+            if keys.is_empty() {
+                return false;
+            }
+            for key in keys {
+                defaults.setBool_forKey(false, &NSString::from_str(key));
+            }
             true
         }
     })

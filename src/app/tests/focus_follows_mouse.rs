@@ -17,7 +17,7 @@ fn hover_result(
     rt: &mut WorkspaceRuntime<FakeBackend>,
     window: &crate::PhysicalWindowId,
     point: (i32, i32),
-) -> Result<(), String> {
+) -> Result<(), WorkerError> {
     let action = WorkerAction::FocusHovered {
         window_id: window.window_id,
         point,
@@ -190,4 +190,15 @@ fn leaving_the_warp_point_before_any_hover_lets_the_first_return_hover() {
     rt.backend.pointer = Some(warp);
     hover(&mut rt, &window(60), warp);
     assert_eq!(rt.backend.focused, Some(window(60)));
+}
+
+#[test]
+fn hover_outside_every_displays_usable_frame_does_not_focus() {
+    // #729: resting over the menu bar or pinned Dock strip (outside every
+    // display's usable frame) must not focus a tile even when the window server
+    // skips the full-display Dock backdrop.
+    let outside = (500, 900);
+    let mut rt = two_displays(LAB, outside);
+    hover(&mut rt, &window(60), outside);
+    assert_eq!(rt.backend.focused, Some(window(10)));
 }

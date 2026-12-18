@@ -37,7 +37,7 @@ export type Comparison = {
 };
 
 const HOMEBREW_ANSWER =
-  "No. Download it from anoma.ly/spaceman or run the curl command on this page. <code>brew install spaceman</code> installs a different app with the same name, Jaysce's Spaceman, which shows your Spaces in the menu bar and installs to the same <code>/Applications/Spaceman.app</code>.";
+  "Yes, via Anomaly's tap: run <code>brew install --cask anomalyco/tap/spaceman</code> (or <code>brew install --cask anomaly-spaceman</code>). Do not run bare <code>brew install spaceman</code>, which installs a different app with the same name, Jaysce's Spaceman (<code>dev.jaysce.Spaceman</code>), to the same <code>/Applications/Spaceman.app</code>.";
 
 const SPACEMAN_TILING = "Opening a window tiles it into the focused workspace's split tree, and closing one reflows the rest";
 const SPACEMAN_TREE = "One nested split tree per workspace that you move, nest, drag or resize, and it stays that way";
@@ -50,9 +50,9 @@ export const RECTANGLE_PRO: Comparison = {
   id: "rectangle-pro",
   name: "Rectangle Pro",
   slug: "vs-rectangle-pro",
-  title: "Spaceman vs Rectangle Pro: automatic tiling against paid window snapping",
+  title: "Spaceman vs Rectangle Pro — Tiling vs Snapping",
   description:
-    "Rectangle Pro is a $9.99 closed-source Mac window snapper; Spaceman is a free, MIT-licensed tiling window manager. Compare automatic workspaces, nested split layouts, the Workspace HUD and what comes back after a reboot.",
+    "Compare Spaceman, a free MIT-licensed macOS tiling window manager, against Rectangle Pro ($9.99 window snapper): workspaces, nested splits, and reboot recall.",
   lede: "Both arrange windows on macOS. Rectangle Pro snaps a window to a size and position you choose; Spaceman tiles windows into nested workspaces that keep their layout and come back after a reboot. Rectangle Pro is $9.99 and closed source; Spaceman is free and MIT-licensed.",
   rows: [
     ["How windows move", SPACEMAN_TILING, "You throw, snap or drag each window to one of 16 sizes and positions"],
@@ -100,9 +100,9 @@ export const MAGNET: Comparison = {
   id: "magnet",
   name: "Magnet",
   slug: "vs-magnet",
-  title: "Spaceman vs Magnet: automatic tiling or paid window snapping",
+  title: "Spaceman vs Magnet — Tiling vs Snapping",
   description:
-    "Magnet is a $4.99 closed-source Mac window snapper on the App Store; Spaceman is a free, MIT-licensed tiling window manager. Compare automatic workspaces, nested splits, the Workspace HUD and multi-display workspace pinning.",
+    "Compare Spaceman, a free MIT-licensed macOS tiling window manager, against Magnet ($4.99 window snapper): automatic workspaces, nested splits, and displays.",
   lede: "Both arrange windows on macOS. Magnet snaps the window you drag to halves, quarters and thirds; Spaceman tiles windows automatically into nested workspaces, one set per display, and keeps their layout. Magnet is $4.99 and closed source; Spaceman is free and MIT-licensed.",
   rows: [
     ["How windows move", SPACEMAN_TILING, "Drag a window to an edge or press a shortcut to snap halves, quarters or thirds"],
@@ -150,9 +150,9 @@ export const MOOM: Comparison = {
   id: "moom",
   name: "Moom",
   slug: "vs-moom",
-  title: "Spaceman vs Moom: persistent tiling against saved window layouts",
+  title: "Spaceman vs Moom — Tiling vs Saved Layouts",
   description:
-    "Moom is a $15 closed-source Mac window manager built on saved layouts and a grid; Spaceman is a free, MIT-licensed tiling window manager. Compare automatic workspaces, a live Workspace HUD, persistent tiling trees and the spaceman doctor CLI.",
+    "Compare Spaceman, a free MIT-licensed macOS tiling window manager, against Moom ($15 saved layouts): automatic workspaces, live HUD, and persistent splits.",
   lede: "Both arrange windows on macOS. Moom moves and zooms the window in front of you from a grid, a saved layout or a pop-up palette; Spaceman tiles windows into nested workspaces that keep their layout and restore themselves. Moom is $15 and closed source; Spaceman is free and MIT-licensed.",
   rows: [
     ["How windows move", SPACEMAN_TILING, "Hover the green button or press a shortcut to move and zoom the window in front of you"],
@@ -440,7 +440,7 @@ ${fits}
         <p class="text">Turn ${name} off first, so two managers don't move the same windows, then install from Terminal or <a href="${DOWNLOAD_URL}">download the zip</a>.</p>
         <div class="install"><pre><code>${off}
 ${install}</code></pre></div>
-        <p class="warning"><span><strong>Spaceman isn't on Homebrew.</strong> <code>brew install spaceman</code> installs a different app, Jaysce's Spaceman, which shows your Spaces in the menu bar. Anomaly's Spaceman comes only from anoma.ly/spaceman and its bundle ID is <code>anomaly.spaceman</code>.</span></p>
+        <p class="warning"><span><strong>Watch the Homebrew cask name.</strong> Use <code>brew install --cask anomalyco/tap/spaceman</code> (or <code>anomaly-spaceman</code>) or download from anoma.ly/spaceman. Bare <code>brew install spaceman</code> installs a different app, Jaysce's Spaceman (<code>dev.jaysce.Spaceman</code>); Anomaly's bundle ID is <code>anomaly.spaceman</code>.</span></p>
 
         <h2 id="faq">Questions</h2>
         <div class="faq">
@@ -453,6 +453,7 @@ ${faq}
         <span>©2026 <a href="https://anoma.ly">Anomaly</a></span>
         <nav aria-label="Documentation">
           <a href="${REPO}">GitHub</a>
+          <a href="${BASE}changelog">Changelog</a>
           <a href="${BASE}llms-full.txt">Documentation</a>
           <a href="${BASE}llms.txt">llms.txt</a>
         </nav>

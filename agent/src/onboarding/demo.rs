@@ -177,9 +177,64 @@ impl Demo {
         self.learned == LESSONS.len()
     }
 
+    /// Which workspace's number shortcut cycles in the Fullscreen cycle lesson: the workspace
+    /// currently in Fullscreen Layout (preferring the visible one), or the visible workspace.
+    pub const fn cycle_move(self) -> Move {
+        let workspace = if matches!(self.desks[self.workspace].mode, Mode::Fullscreen) {
+            self.workspace
+        } else if matches!(self.desks[1 - self.workspace].mode, Mode::Fullscreen) {
+            1 - self.workspace
+        } else {
+            self.workspace
+        };
+        if workspace == 1 {
+            Move::There
+        } else {
+            Move::Back
+        }
+    }
+
+    /// Lesson `index`, with the Fullscreen cycle lesson asking for whichever workspace is in
+    /// Fullscreen Layout rather than hardcoding workspace 1.
+    pub const fn lesson(self, index: usize) -> Lesson {
+        let mut lesson = LESSONS[index];
+        if index == CYCLE {
+            lesson.mv = self.cycle_move();
+        }
+        lesson
+    }
+
     /// The lesson being asked for.
     pub fn next(self) -> Option<Lesson> {
-        LESSONS.get(self.learned).copied()
+        (self.learned < LESSONS.len()).then(|| self.lesson(self.learned))
+    }
+
+    /// Advances past any lesson whose shortcut is unbound (or unreachable without an unbound
+    /// shortcut), so Try it never asks for a missing chord. Returns whether any lesson was skipped.
+    pub fn skip_unbound(&mut self, chords: &Chords) -> bool {
+        let before = self.learned;
+        while !self.completable(chords) {
+            self.learned += 1;
+        }
+        self.learned != before
+    }
+
+    fn completable(self, chords: &Chords) -> bool {
+        let Some(lesson) = self.next() else {
+            return true;
+        };
+        if chords[lesson.mv.index()].is_none() {
+            return false;
+        }
+        match self.learned {
+            0 => self.workspace != 1 || chords[Move::Back.index()].is_some(),
+            1 => self.workspace != 0 || chords[Move::There.index()].is_some(),
+            CYCLE => {
+                chords[Move::Fullscreen.index()].is_some()
+                    || self.desks.iter().any(|desk| desk.mode == Mode::Fullscreen)
+            }
+            _ => true,
+        }
     }
 
     /// Makes `mv` on the desktop. A switch to the workspace already showing brings focus to its

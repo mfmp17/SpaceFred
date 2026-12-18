@@ -10,6 +10,7 @@ use std::{
     ffi::c_void,
     ptr::{self, NonNull},
     sync::Arc,
+    time::Duration,
 };
 
 use block2::RcBlock;
@@ -108,6 +109,7 @@ struct PumpState {
     agent: MainThreadAgent,
     window: rune::AppHandle<Ui>,
     timer: Retained<NSTimer>,
+    timer_tolerance: Duration,
     _wake: MainWake,
 }
 
@@ -322,6 +324,7 @@ fn start_main_thread() {
     let settings_window = window.clone();
     let target_window = window.clone();
     let setup_window = window.clone();
+    let arrange_window = window.clone();
     let callbacks = HostCallbacks {
         open_settings: Box::new(move || {
             bring_window_forward(&settings_window);
@@ -345,10 +348,20 @@ fn start_main_thread() {
             bring_window_forward(&setup_window);
             Ok(())
         }),
+        open_arrange: Box::new(move || {
+            arrange_window.update_if(|ui, _| {
+                ui.open_arrange_preview();
+                true
+            });
+            bring_window_forward(&arrange_window);
+            Ok(())
+        }),
         save_hud: Box::new(|enabled| {
             let mut doc = crate::rules::Doc::load();
-            doc.set_hud(enabled);
-            doc.save()
+            doc.edit_and_save(|doc| {
+                doc.set_hud(enabled);
+                Ok(())
+            })
         }),
         wake_main_loop: Arc::new(signal_fast_wake),
     };
@@ -364,6 +377,7 @@ fn start_main_thread() {
     let block = RcBlock::new(|_: NonNull<NSTimer>| {
         autoreleasepool(|_| run_pump(false));
     });
+    let timer_tolerance = agent.timer_tolerance();
     // SAFETY: Scheduled on the main thread's run loop; the block touches only main-thread state.
     let timer = unsafe {
         NSTimer::scheduledTimerWithTimeInterval_repeats_block(
@@ -372,6 +386,7 @@ fn start_main_thread() {
             &block,
         )
     };
+    timer.setTolerance(timer_tolerance.as_secs_f64());
     // Keep pumping while the status-bar menu tracks pointer input.
     // SAFETY: `mainRunLoop` and `NSRunLoopCommonModes` are valid on the main thread.
     unsafe {
@@ -382,6 +397,7 @@ fn start_main_thread() {
             agent,
             window,
             timer,
+            timer_tolerance,
             _wake: wake,
         });
     });
@@ -413,11 +429,17 @@ fn run_pump(fast_only: bool) {
             state.agent.apply_shortcuts(shortcuts);
         }
         state.agent.hold_hotkeys(recording, practicing);
-        PumpAttempt::Ran(Some(if fast_only {
+        let outcome = if fast_only {
             state.agent.drain_fast_actions()
         } else {
             state.agent.tick()
-        }))
+        };
+        let tolerance = state.agent.timer_tolerance();
+        if tolerance != state.timer_tolerance {
+            state.timer.setTolerance(tolerance.as_secs_f64());
+            state.timer_tolerance = tolerance;
+        }
+        PumpAttempt::Ran(Some(outcome))
     });
     let PumpAttempt::Ran(outcome) = attempt else {
         return;

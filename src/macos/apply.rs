@@ -2,11 +2,12 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     ptr::NonNull,
-    time::Duration,
+    sync::{LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSApplicationActivationOptions, NSApplicationActivationPolicy};
+use objc2_app_kit::NSApplicationActivationPolicy;
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CGPoint};
 use objc2_core_graphics::CGWindowID;
@@ -14,18 +15,91 @@ use objc2_core_graphics::CGWindowID;
 use crate::{AppInstanceId, PhysicalWindowId, Placement, Rect, Settings};
 
 use super::{
-    WindowObservation,
+    WindowObservation, application_bundle_id,
     ax::{
-        application_element, attribute, cf_array_items, is_non_standard_window_element,
+        application_element, attribute, cf_array_items, modal_window_server_entry,
         onscreen_windows, optional_bool_attribute, physical_window_id, set_attribute,
         set_ax_timeout, set_position, set_size, window_frame,
     },
-    mouse_down, observe_window, process_incarnation_matches, running_application,
+    mouse_down,
+    observe::{is_rescuable_window_element, is_transient_ax_error},
+    observe_window, process_incarnation_matches, running_application,
 };
 
+mod focus;
 mod frame;
 
+/// Whether `id` is a live, visible-alpha, non-minimized, non-fullscreen, movable,
+/// non-ignored `AXWindow` freshly resolved via its app's `AXWindows` (never stale cache).
+/// Returns `Err(WindowAccessError::Unavailable)` when the app did not answer Accessibility.
+pub fn is_rescuable_offscreen_window(id: &PhysicalWindowId) -> Result<bool, WindowAccessError> {
+    autoreleasepool(|_| {
+        let Some((_, layer)) = modal_window_server_entry(id) else {
+            return Ok(false);
+        };
+        let Some(application) = running_application(&id.app) else {
+            return Ok(false);
+        };
+        if application.isHidden() {
+            return Ok(false);
+        }
+        let accessory = application.activationPolicy() == NSApplicationActivationPolicy::Accessory;
+        let bundle_id = application_bundle_id(&application);
+        let app_element = application_element(id.app.pid);
+        let focused_started = Instant::now();
+        let mut focused_transient_error = false;
+        match attribute::<AXUIElement>(&app_element, "AXFocusedWindow") {
+            Ok(focused) => {
+                set_ax_timeout(&focused);
+                if physical_window_id(&id.app, &focused).as_ref() == Some(id) {
+                    return is_rescuable_window_element(&bundle_id, accessory, layer, &focused)
+                        .map_err(|_| WindowAccessError::Unavailable);
+                }
+            }
+            Err(AXError::APIDisabled) => return Err(WindowAccessError::Unavailable),
+            Err(error) if unanswered(error, focused_started) => {
+                return Err(WindowAccessError::Unavailable);
+            }
+            Err(error) if is_transient_ax_error(error) => {
+                focused_transient_error = true;
+            }
+            Err(_) => {}
+        }
+        let windows = match attribute::<CFArray>(&app_element, "AXWindows") {
+            Ok(windows) => windows,
+            Err(error) if is_transient_ax_error(error) || focused_transient_error => {
+                return Err(WindowAccessError::Unavailable);
+            }
+            Err(_) => return Ok(false),
+        };
+        for window in cf_array_items::<AXUIElement>(&windows) {
+            set_ax_timeout(window);
+            if physical_window_id(&id.app, window).as_ref() == Some(id) {
+                return is_rescuable_window_element(&bundle_id, accessory, layer, window)
+                    .map_err(|_| WindowAccessError::Unavailable);
+            }
+        }
+        if focused_transient_error {
+            return Err(WindowAccessError::Unavailable);
+        }
+        Ok(false)
+    })
+}
+
+pub fn frame(id: &PhysicalWindowId) -> Result<Rect, WindowAccessError> {
+    with_managed_window_attempt(id, |window| {
+        let started = Instant::now();
+        window_frame(window).ok_or_else(|| Attempt::failed_read(started))
+    })
+}
+mod managed;
+mod single_window;
+
+pub use focus::{focus_window, raise_window};
 use frame::apply_element;
+pub use managed::apply_managed;
+#[cfg(test)]
+pub(super) use managed::group_placements_by_app;
 
 #[derive(Debug, serde::Serialize)]
 pub struct ApplyResult {
@@ -63,190 +137,64 @@ pub fn apply(placements: &[Placement], settings: &Settings) -> Vec<ApplyResult> 
 pub fn apply_while(
     placements: &[Placement],
     settings: &Settings,
-    mut should_continue: impl FnMut() -> bool,
+    should_continue: impl FnMut() -> bool,
 ) -> Vec<ApplyResult> {
     autoreleasepool(|_| {
-        let onscreen = onscreen_windows().unwrap_or_default();
-        placements
-            .iter()
-            .take_while(|_| should_continue())
-            .filter_map(|placement| {
-                placement.window.as_ref().map(|window| {
-                    apply_window(window, placement.frame, settings, &onscreen).unwrap_or_else(
-                        || ApplyResult {
-                            window: window.clone(),
-                            target: placement.frame,
-                            actual: None,
-                            outcome: ApplyOutcome::Gone,
-                        },
-                    )
-                })
-            })
-            .collect()
+        apply_with_onscreen(
+            placements,
+            onscreen_windows().as_ref(),
+            mouse_down,
+            should_continue,
+            |window, frame, onscreen| apply_window(window, frame, settings, onscreen),
+        )
     })
 }
 
-pub fn apply_managed(
+fn apply_with_onscreen(
     placements: &[Placement],
-    settings: &Settings,
-    dragged: Option<&PhysicalWindowId>,
+    onscreen: Option<&HashMap<i32, HashMap<CGWindowID, i64>>>,
+    is_mouse_down: impl Fn() -> bool,
     mut should_continue: impl FnMut() -> bool,
+    mut apply_one: impl FnMut(
+        &PhysicalWindowId,
+        Rect,
+        &HashMap<i32, HashMap<CGWindowID, i64>>,
+    ) -> Option<ApplyResult>,
 ) -> Vec<ApplyResult> {
-    autoreleasepool(|_| {
-        let placements: Vec<_> = placements
+    let Some(onscreen) = onscreen else {
+        // Without a WindowServer snapshot we cannot tell gone windows from live ones.
+        let outcome = if is_mouse_down() {
+            ApplyOutcome::Deferred
+        } else {
+            ApplyOutcome::Unavailable
+        };
+        return placements
             .iter()
             .take_while(|_| should_continue())
             .filter_map(|placement| {
-                placement
-                    .window
-                    .as_ref()
-                    .map(|window| (window, placement.frame))
+                placement.window.as_ref().map(|window| ApplyResult {
+                    window: window.clone(),
+                    target: placement.frame,
+                    actual: None,
+                    outcome,
+                })
             })
             .collect();
-        if mouse_down() && dragged.is_none() {
-            return placements
-                .into_iter()
-                .map(|(window, target)| ApplyResult {
+    };
+    placements
+        .iter()
+        .take_while(|_| should_continue())
+        .filter_map(|placement| {
+            placement.window.as_ref().map(|window| {
+                apply_one(window, placement.frame, onscreen).unwrap_or_else(|| ApplyResult {
                     window: window.clone(),
-                    target,
+                    target: placement.frame,
                     actual: None,
-                    outcome: ApplyOutcome::Deferred,
+                    outcome: ApplyOutcome::Gone,
                 })
-                .collect();
-        }
-        let groups = group_placements_by_app(&placements);
-        let mut results: Vec<Option<ApplyResult>> = (0..placements.len()).map(|_| None).collect();
-        'applications: for (app_id, indices) in groups {
-            if !should_continue() {
-                break;
-            }
-            if !process_incarnation_matches(&app_id) {
-                evict_placed_windows(&placements, &indices);
-                fill_missing_results(&placements, &indices, &mut results, ApplyOutcome::Gone);
-                continue;
-            }
-            let app = application_element(app_id.pid);
-            let windows = match attribute::<CFArray>(&app, "AXWindows") {
-                Ok(windows) => windows,
-                Err(AXError::InvalidUIElement) => {
-                    evict_placed_windows(&placements, &indices);
-                    fill_missing_results(&placements, &indices, &mut results, ApplyOutcome::Gone);
-                    continue;
-                }
-                Err(_) => {
-                    fill_missing_results(
-                        &placements,
-                        &indices,
-                        &mut results,
-                        ApplyOutcome::Unavailable,
-                    );
-                    continue;
-                }
-            };
-            let _animations = WindowAnimationGuard::new(&app);
-            let mut pending = HashMap::<u32, Vec<usize>>::new();
-            for index in &indices {
-                pending
-                    .entry(placements[*index].0.window_id)
-                    .or_default()
-                    .push(*index);
-            }
-            let mut lookup_failed = false;
-            for window in cf_array_items::<AXUIElement>(&windows) {
-                set_ax_timeout(window);
-                let Some(window_id) = physical_window_id(&app_id, window) else {
-                    if !is_non_standard_window_element(window) {
-                        lookup_failed = true;
-                    }
-                    continue;
-                };
-                let Some(placement_indices) = pending.remove(&window_id.window_id) else {
-                    continue;
-                };
-                for placement_index in placement_indices {
-                    if !should_continue() {
-                        break 'applications;
-                    }
-                    let (id, target) = placements[placement_index];
-                    cache_managed_window(id, window);
-                    results[placement_index] = Some(if dragged == Some(id) {
-                        ApplyResult {
-                            window: id.clone(),
-                            target,
-                            actual: window_frame(window),
-                            outcome: ApplyOutcome::Deferred,
-                        }
-                    } else {
-                        apply_element(id, window, target, settings)
-                    });
-                }
-                if pending.is_empty() {
-                    break;
-                }
-            }
-            // `AXWindows` lists only the showing desktop's windows, so a window
-            // missing from it may live on another macOS desktop. Its cached
-            // handle still reaches it: a rolled-back switch parks it again
-            // through that handle (#775). A truly closed window's handle is
-            // dropped the next time an operation on it fails.
-            fill_missing_results(
-                &placements,
-                &pending.into_values().flatten().collect::<Vec<_>>(),
-                &mut results,
-                if lookup_failed {
-                    ApplyOutcome::Unavailable
-                } else {
-                    ApplyOutcome::Gone
-                },
-            );
-        }
-        results.into_iter().flatten().collect()
-    })
-}
-
-pub(super) fn group_placements_by_app(
-    placements: &[(&PhysicalWindowId, Rect)],
-) -> Vec<(AppInstanceId, Vec<usize>)> {
-    let mut groups = Vec::<(AppInstanceId, Vec<usize>)>::new();
-    let mut group_indices = HashMap::<AppInstanceId, usize>::new();
-    for (index, (window, _)) in placements.iter().enumerate() {
-        let group = *group_indices.entry(window.app.clone()).or_insert_with(|| {
-            groups.push((window.app.clone(), Vec::new()));
-            groups.len() - 1
-        });
-        groups[group].1.push(index);
-    }
-    groups
-}
-
-/// Drop the cached handles of windows whose app is gone or relaunched.
-fn evict_placed_windows(placements: &[(&PhysicalWindowId, Rect)], indices: &[usize]) {
-    for index in indices {
-        evict_managed_window(placements[*index].0);
-    }
-}
-
-fn fill_missing_results(
-    placements: &[(&PhysicalWindowId, Rect)],
-    indices: &[usize],
-    results: &mut [Option<ApplyResult>],
-    outcome: ApplyOutcome,
-) {
-    for index in indices {
-        let (window, target) = placements[*index];
-        results[*index] = Some(ApplyResult {
-            window: window.clone(),
-            target,
-            actual: None,
-            outcome,
-        });
-    }
-}
-
-pub fn frame(id: &PhysicalWindowId) -> Result<Rect, WindowAccessError> {
-    with_managed_window_result(id, |window| {
-        window_frame(window).ok_or(WindowAccessError::Unavailable)
-    })
+            })
+        })
+        .collect()
 }
 
 /// What window rules match on, for a window no observation lists (one an app reopened at a
@@ -287,6 +235,67 @@ fn interpret_ax_title(
     }
 }
 
+/// How long a failed Accessibility call must have waited before the failure
+/// counts as its app not answering: most of the 0.5 s messaging timeout. A
+/// quick failure is an answer and keeps every fallback.
+const UNANSWERED_AFTER: Duration = Duration::from_millis(350);
+
+/// Why an operation on a window failed. `Unanswered`: the app sat out the
+/// messaging timeout, so asking it again (another readback, its `AXWindows`)
+/// would only wait out the same timeout once more (#899).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Attempt {
+    Gone,
+    Unavailable,
+    Unanswered,
+}
+
+impl Attempt {
+    /// A read that returned nothing after `started`.
+    fn failed_read(started: Instant) -> Self {
+        if started.elapsed() >= UNANSWERED_AFTER {
+            Self::Unanswered
+        } else {
+            Self::Unavailable
+        }
+    }
+}
+
+impl From<WindowAccessError> for Attempt {
+    fn from(error: WindowAccessError) -> Self {
+        match error {
+            WindowAccessError::Gone => Self::Gone,
+            WindowAccessError::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+impl From<Attempt> for WindowAccessError {
+    fn from(attempt: Attempt) -> Self {
+        match attempt {
+            Attempt::Gone => Self::Gone,
+            Attempt::Unavailable | Attempt::Unanswered => Self::Unavailable,
+        }
+    }
+}
+
+/// Whether `result`, returned after `started`, is an app sitting out the
+/// messaging timeout rather than an answer.
+fn unanswered(result: AXError, started: Instant) -> bool {
+    result == AXError::CannotComplete && started.elapsed() >= UNANSWERED_AFTER
+}
+
+/// What a write did. `Read` carries the frame it already read after its last
+/// write, so the confirmation does not read it again; `Unanswered` means the
+/// app sat out one of its calls (each timed on its own), so nothing more is
+/// asked of it. Writes are always sent: one an app sits out still lands, in
+/// order, once it answers (#722), and recovery favors restoration.
+enum Write {
+    Sent(AXError),
+    Read(AXError, Option<Rect>),
+    Unanswered,
+}
+
 pub fn set_position_only(id: &PhysicalWindowId, target: Rect) -> ApplyOutcome {
     write_position(id, target, position_matches)
 }
@@ -294,18 +303,38 @@ pub fn set_position_only(id: &PhysicalWindowId, target: Rect) -> ApplyOutcome {
 /// Move a parked window back to its recovery frame `target`: position first,
 /// then the recorded size if an app changed it while parked. The size write is
 /// best effort (apps may clamp it); arrival is confirmed by position alone.
+/// An app that sits out the first write is asked nothing more (#899).
 pub fn set_restore_frame(id: &PhysicalWindowId, target: Rect) -> ApplyOutcome {
     write_window(
         id,
         target,
         |window| {
+            let started = Instant::now();
             let result = set_position(window, target);
-            if window_frame(window).is_some_and(|actual| {
-                actual.width != target.width || actual.height != target.height
-            }) {
-                let _: AXError = set_size(window, target);
+            if unanswered(result, started) {
+                return Write::Unanswered;
             }
-            result
+            let started = Instant::now();
+            let Some(actual) = window_frame(window) else {
+                return if Attempt::failed_read(started) == Attempt::Unanswered {
+                    Write::Unanswered
+                } else {
+                    Write::Sent(result)
+                };
+            };
+            if actual.width == target.width && actual.height == target.height {
+                return Write::Read(result, Some(actual));
+            }
+            let _: AXError = set_size(window, target);
+            let started = Instant::now();
+            match window_frame(window) {
+                Some(actual) if !actual.position_approximately_equals(target, 1) => {
+                    send_position(window, target)
+                }
+                Some(actual) => Write::Read(result, Some(actual)),
+                None if Attempt::failed_read(started) == Attempt::Unanswered => Write::Unanswered,
+                None => Write::Sent(result),
+            }
         },
         position_matches,
     )
@@ -325,23 +354,50 @@ fn write_position(
     target: Rect,
     confirmed: impl Fn(Rect, Rect) -> bool,
 ) -> ApplyOutcome {
-    write_window(id, target, |window| set_position(window, target), confirmed)
+    write_window(
+        id,
+        target,
+        |window| send_position(window, target),
+        confirmed,
+    )
 }
 
+/// One position write, timed on its own.
+fn send_position(window: &AXUIElement, target: Rect) -> Write {
+    let started = Instant::now();
+    let result = set_position(window, target);
+    if unanswered(result, started) {
+        Write::Unanswered
+    } else {
+        Write::Sent(result)
+    }
+}
+
+/// Write to `id` with window animations off, then confirm the frame it reads
+/// back. An app that sits out the messaging timeout is not read back nor
+/// looked up again: either would only wait out the same timeout (#899).
 fn write_window(
     id: &PhysicalWindowId,
     target: Rect,
-    write: impl Fn(&AXUIElement) -> AXError,
+    write: impl Fn(&AXUIElement) -> Write,
     confirmed: impl Fn(Rect, Rect) -> bool,
 ) -> ApplyOutcome {
-    match with_managed_window_result(id, |window| {
-        let result = without_window_animations(&id.app, || write(window));
-        if window_frame(window).is_some_and(|actual| confirmed(actual, target)) {
+    match with_managed_window_attempt(id, |window| {
+        let application = application_element(id.app.pid);
+        let animations = WindowAnimationGuard::new(&id.app, &application);
+        let written = write(window);
+        drop(animations);
+        let (result, actual) = match written {
+            Write::Unanswered => return Err(Attempt::Unanswered),
+            Write::Sent(result) => (result, window_frame(window)),
+            Write::Read(result, actual) => (result, actual),
+        };
+        if actual.is_some_and(|actual| confirmed(actual, target)) {
             Ok(())
         } else if matches!(result, AXError::InvalidUIElement) {
-            Err(WindowAccessError::Gone)
+            Err(Attempt::Gone)
         } else {
-            Err(WindowAccessError::Unavailable)
+            Err(Attempt::Unavailable)
         }
     }) {
         Ok(()) => ApplyOutcome::Applied,
@@ -396,118 +452,6 @@ fn warp_sequence(
     warped
 }
 
-/// Focus a window in another app from the background.
-///
-/// Since macOS 14, `activateWithOptions` from an inactive app is cooperative:
-/// Spaceman is a background accessory when a global hotkey fires, so macOS
-/// ignores it and the window comes forward while keys stay in the app focus
-/// left (#92). Setting `AXFrontmost` on the app is the public Accessibility
-/// route an assistive app is granted, so it brings the app forward; the AppKit
-/// call stays as reinforcement for releases before macOS 14.
-pub fn focus_window(id: &PhysicalWindowId) -> bool {
-    let focused = focus_window_once(id);
-    if focused {
-        confirm_frontmost(
-            || super::frontmost_application().is_some_and(|app| app.pid == id.app.pid),
-            || {
-                let _: bool = focus_window_once(id);
-            },
-            std::thread::sleep,
-        );
-    }
-    focused
-}
-
-const FRONTMOST_POLL: Duration = Duration::from_millis(10);
-const FRONTMOST_REASSERT_EVERY: u32 = 5;
-const FRONTMOST_REASSERTS: u32 = 3;
-
-/// Some apps (Arc) answer `AXFrontmost` with success yet stay behind while the
-/// app focus left keeps the keyboard. Poll the frontmost app briefly and
-/// repeat the focus every `FRONTMOST_REASSERT_EVERY` polls, at most
-/// `FRONTMOST_REASSERTS` times. Returns how many repeats were needed.
-fn confirm_frontmost(
-    mut is_frontmost: impl FnMut() -> bool,
-    mut reassert: impl FnMut(),
-    mut sleep: impl FnMut(Duration),
-) -> u32 {
-    let mut reasserts = 0;
-    for poll in 1..=FRONTMOST_REASSERT_EVERY * (FRONTMOST_REASSERTS + 1) {
-        sleep(FRONTMOST_POLL);
-        if is_frontmost() {
-            break;
-        }
-        if poll % FRONTMOST_REASSERT_EVERY == 0 && reasserts < FRONTMOST_REASSERTS {
-            reasserts += 1;
-            reassert();
-        }
-    }
-    reasserts
-}
-
-fn focus_window_once(id: &PhysicalWindowId) -> bool {
-    autoreleasepool(|_| {
-        focus_sequence(
-            || raise_window_with_focus(id, true),
-            || {
-                set_attribute(
-                    &application_element(id.app.pid),
-                    "AXFrontmost",
-                    CFBoolean::new(true),
-                )
-            },
-            || {
-                running_application(&id.app).is_some_and(|application| {
-                    #[allow(deprecated)]
-                    let options = NSApplicationActivationOptions::ActivateIgnoringOtherApps;
-                    application.activateWithOptions(options)
-                })
-            },
-        )
-    })
-}
-
-/// Raise the target window and make it main first, so the app brings that
-/// window (not whichever of its windows was main before) forward when it
-/// activates; then bring the app forward both ways. Either app step is
-/// enough: `AXFrontmost` is the one macOS 14 and later honour, the AppKit
-/// call the one older releases do.
-fn focus_sequence(
-    raise: impl FnOnce() -> bool,
-    bring_frontmost: impl FnOnce() -> AXError,
-    activate: impl FnOnce() -> bool,
-) -> bool {
-    let raised = raise();
-    let frontmost = bring_frontmost() == AXError::Success;
-    let activated = activate();
-    raised && (frontmost || activated)
-}
-
-pub fn raise_window(id: &PhysicalWindowId) -> bool {
-    raise_window_with_focus(id, false)
-}
-
-fn raise_window_with_focus(id: &PhysicalWindowId, focus: bool) -> bool {
-    with_managed_window_result(id, |window| {
-        if focus {
-            // Best-effort attributes before `AXRaise`; some apps ignore them.
-            // `AXMain` picks which of the app's windows becomes key when the
-            // app activates.
-            let _: AXError = set_attribute(window, "AXMain", CFBoolean::new(true));
-            let _: AXError = set_attribute(window, "AXFocused", CFBoolean::new(true));
-        }
-        // SAFETY: `window` is a live `AXUIElement` and `"AXRaise"` is a standard AX action.
-        if (unsafe { window.perform_action(&CFString::from_static_str("AXRaise")) })
-            == AXError::Success
-        {
-            Ok(())
-        } else {
-            Err(WindowAccessError::Unavailable)
-        }
-    })
-    .is_ok()
-}
-
 fn apply_window(
     id: &PhysicalWindowId,
     target: Rect,
@@ -542,6 +486,7 @@ fn apply_window(
         });
     }
     let accessory = application.activationPolicy() == NSApplicationActivationPolicy::Accessory;
+    let bundle_id = application_bundle_id(&application);
     let app = application_element(id.app.pid);
     let windows = attribute::<CFArray>(&app, "AXWindows").ok()?;
     for window in cf_array_items::<AXUIElement>(&windows) {
@@ -552,6 +497,8 @@ fn apply_window(
         if !matches!(
             observe_window(
                 id.clone(),
+                &bundle_id,
+                false,
                 accessory,
                 window,
                 onscreen.get(&id.app.pid)?,
@@ -567,16 +514,39 @@ fn apply_window(
             });
         }
 
-        let _animations = WindowAnimationGuard::new(&app);
+        let _animations = WindowAnimationGuard::new(&id.app, &app);
         return Some(apply_element(id, window, target, settings));
     }
     None
 }
 
-fn without_window_animations<T>(app: &AppInstanceId, operation: impl FnOnce() -> T) -> T {
-    let application = application_element(app.pid);
-    let _animations = WindowAnimationGuard::new(&application);
-    operation()
+/// Apps that answered `AXEnhancedUserInterface` with `AttributeUnsupported`,
+/// as the presenter keeps them: asking again on every layout pass is a wasted
+/// round trip (#797). Plain app IDs shared by the apply lanes, never a handle.
+static ENHANCED_UI_UNSUPPORTED: LazyLock<Mutex<HashSet<AppInstanceId>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn enhanced_ui_unsupported() -> std::sync::MutexGuard<'static, HashSet<AppInstanceId>> {
+    ENHANCED_UI_UNSUPPORTED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `app`'s enhanced UI is on and must be turned off for a write.
+/// `read` asks the app; an app that does not support the attribute is
+/// remembered and never asked again.
+fn enhanced_ui_on(app: &AppInstanceId, read: impl FnOnce() -> Result<bool, AXError>) -> bool {
+    if enhanced_ui_unsupported().contains(app) {
+        return false;
+    }
+    match read() {
+        Ok(on) => on,
+        Err(AXError::AttributeUnsupported) => {
+            enhanced_ui_unsupported().insert(app.clone());
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 struct WindowAnimationGuard<'a> {
@@ -585,10 +555,10 @@ struct WindowAnimationGuard<'a> {
 }
 
 impl<'a> WindowAnimationGuard<'a> {
-    fn new(application: &'a AXUIElement) -> Self {
-        let restore_enhanced_ui = optional_bool_attribute(application, "AXEnhancedUserInterface")
-            .ok()
-            .unwrap_or(false);
+    fn new(app: &AppInstanceId, application: &'a AXUIElement) -> Self {
+        let restore_enhanced_ui = enhanced_ui_on(app, || {
+            attribute::<CFBoolean>(application, "AXEnhancedUserInterface").map(|on| on.value())
+        });
         if restore_enhanced_ui {
             let _: AXError = set_attribute(
                 application,
@@ -642,14 +612,27 @@ fn with_managed_window_result<T>(
     id: &PhysicalWindowId,
     mut operation: impl FnMut(&AXUIElement) -> Result<T, WindowAccessError>,
 ) -> Result<T, WindowAccessError> {
+    with_managed_window_attempt(id, |window| operation(window).map_err(Attempt::from))
+}
+
+fn with_managed_window_attempt<T>(
+    id: &PhysicalWindowId,
+    mut operation: impl FnMut(&AXUIElement) -> Result<T, Attempt>,
+) -> Result<T, WindowAccessError> {
     let cached = MANAGED_WINDOWS.with(|windows| windows.borrow().get(id).cloned());
-    if let Some(window) = &cached
-        && let Ok(value) = operation(window)
-    {
-        return Ok(value);
+    if let Some(window) = &cached {
+        match operation(window) {
+            Ok(value) => return Ok(value),
+            // The app sat out the timeout on its cached handle; its
+            // `AXWindows` would too, and an app that does not answer keeps
+            // that handle anyway (#722, #899).
+            Err(Attempt::Unanswered) => return Err(WindowAccessError::Unavailable),
+            Err(Attempt::Gone | Attempt::Unavailable) => {}
+        }
     }
     // Resolve the window afresh once before reporting it unavailable or gone.
-    let (lookup, result) = resolve_managed_window(id, &mut operation);
+    let mut access = |window: &AXUIElement| operation(window).map_err(WindowAccessError::from);
+    let (lookup, result) = resolve_managed_window(id, &mut access);
     if cached.is_some() && !keeps_failed_handle(lookup) && result.is_err() {
         evict_managed_window(id);
     }
@@ -665,27 +648,56 @@ fn resolve_managed_window<T>(
         return (WindowLookup::Missing, Err(WindowAccessError::Gone));
     }
     let app = application_element(id.app.pid);
-    let windows = match attribute::<CFArray>(&app, "AXWindows") {
-        Ok(windows) => windows,
+    match attribute::<CFArray>(&app, "AXWindows") {
+        Ok(windows) => {
+            for window in cf_array_items::<AXUIElement>(&windows) {
+                set_ax_timeout(window);
+                if physical_window_id(&id.app, window).as_ref() == Some(id) {
+                    let result = operation(window);
+                    if result.is_ok() {
+                        cache_managed_window(id, window);
+                    }
+                    return (WindowLookup::Found, result);
+                }
+            }
+        }
         Err(AXError::InvalidUIElement) => {
             return (WindowLookup::Missing, Err(WindowAccessError::Gone));
         }
+        Err(AXError::NoValue | AXError::AttributeUnsupported) => {}
         Err(_) => {
             return (
                 WindowLookup::Unanswered,
                 Err(WindowAccessError::Unavailable),
             );
         }
-    };
-    for window in cf_array_items::<AXUIElement>(&windows) {
-        set_ax_timeout(window);
-        if physical_window_id(&id.app, window).as_ref() == Some(id) {
-            let result = operation(window);
-            if result.is_ok() {
-                cache_managed_window(id, window);
+    }
+    // Modal panels (e.g. AppKit `runModalForWindow:`) can appear in `AXFocusedWindow`
+    // while omitted from `AXWindows`. Only treat a transient error as `Unanswered` if AX is
+    // disabled, the probe sat out the timeout, or WindowServer still lists `id`.
+    let focused_started = Instant::now();
+    match attribute::<AXUIElement>(&app, "AXFocusedWindow") {
+        Ok(focused) => {
+            set_ax_timeout(&focused);
+            if physical_window_id(&id.app, &focused).as_ref() == Some(id) {
+                let result = operation(&focused);
+                if result.is_ok() {
+                    cache_managed_window(id, &focused);
+                }
+                return (WindowLookup::Found, result);
             }
-            return (WindowLookup::Found, result);
         }
+        Err(error)
+            if error == AXError::APIDisabled
+                || unanswered(error, focused_started)
+                || (is_transient_ax_error(error) && modal_window_server_entry(id).is_some()) =>
+        {
+            return (
+                WindowLookup::Unanswered,
+                Err(WindowAccessError::Unavailable),
+            );
+        }
+        Err(_) => {}
     }
     (WindowLookup::Missing, Err(WindowAccessError::Gone))
 }
@@ -730,6 +742,7 @@ pub(super) fn evict_managed_app(app: &AppInstanceId) {
     MANAGED_WINDOWS.with(|windows| {
         windows.borrow_mut().retain(|window, _| &window.app != app);
     });
+    enhanced_ui_unsupported().remove(app);
 }
 
 pub(super) fn prune_managed_app(app: &AppInstanceId, current: &HashSet<PhysicalWindowId>) {
@@ -762,12 +775,12 @@ mod tests {
     use objc2_core_foundation::CFString;
 
     use super::{
-        ApplyOutcome, FRONTMOST_POLL, FRONTMOST_REASSERTS, WindowAccessError, WindowLookup,
-        confirm_frontmost, focus_sequence,
-        frame::{FrameWrite, arrived_short, frame_outcome, write_frame},
+        ApplyOutcome, WindowAccessError, WindowLookup, apply_with_onscreen, enhanced_ui_on,
+        enhanced_ui_unsupported, evict_managed_app,
+        frame::{FrameWrite, WritePlan, arrived_short, frame_outcome, write_frame},
         interpret_ax_title, keep_cached_window, keeps_failed_handle, warp_sequence,
     };
-    use crate::{AppInstanceId, PhysicalWindowId, Rect, Settings};
+    use crate::{AppInstanceId, PhysicalWindowId, Placement, Rect, Settings};
 
     /// #722: a busy app keeps its window's handle, so a park written after a
     /// timed-out restore is still sent and lands behind it; once the app
@@ -835,79 +848,34 @@ mod tests {
     }
 
     #[test]
-    fn focus_raises_the_window_before_bringing_its_app_forward() {
-        let calls = RefCell::new(Vec::new());
-
-        let focused = focus_sequence(
-            || {
-                calls.borrow_mut().push("raise");
-                true
-            },
-            || {
-                calls.borrow_mut().push("frontmost");
-                AXError::Success
-            },
-            || {
-                calls.borrow_mut().push("activate");
-                false
-            },
-        );
-
-        assert!(focused);
-        assert_eq!(*calls.borrow(), ["raise", "frontmost", "activate"]);
-    }
-
-    #[test]
-    fn either_app_step_brings_the_app_forward() {
-        // macOS 14+ ignores the AppKit call from a background app.
-        assert!(focus_sequence(|| true, || AXError::Success, || false));
-        // An app that refuses `AXFrontmost` but honours AppKit.
-        assert!(focus_sequence(|| true, || AXError::CannotComplete, || true));
-    }
-
-    #[test]
-    fn focus_fails_when_the_app_stays_behind_or_the_window_cannot_raise() {
-        assert!(!focus_sequence(
-            || true,
-            || AXError::CannotComplete,
-            || false
-        ));
-        assert!(!focus_sequence(|| false, || AXError::Success, || true));
-    }
-
-    #[test]
-    fn an_app_that_comes_forward_needs_no_repeat() {
-        let polls = RefCell::new(0);
-        let repeats = confirm_frontmost(
-            || {
-                *polls.borrow_mut() += 1;
-                *polls.borrow() >= 2
-            },
-            || panic!("no repeat expected"),
-            |_| {},
-        );
-        assert_eq!(repeats, 0);
-        assert_eq!(*polls.borrow(), 2);
-    }
-
-    #[test]
-    fn an_app_that_stays_behind_gets_the_focus_repeated() {
-        // Arc accepts `AXFrontmost` and stays behind; a repeat brings it forward.
-        let repeats = RefCell::new(0);
-        let count = confirm_frontmost(
-            || *repeats.borrow() >= 1,
-            || *repeats.borrow_mut() += 1,
-            |_| {},
-        );
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn an_app_that_never_comes_forward_stops_after_a_bounded_wait() {
-        let waited = RefCell::new(std::time::Duration::ZERO);
-        let count = confirm_frontmost(|| false, || {}, |step| *waited.borrow_mut() += step);
-        assert_eq!(count, FRONTMOST_REASSERTS);
-        assert!(*waited.borrow() <= FRONTMOST_POLL * 20);
+    fn enhanced_ui_unsupported_is_asked_once_per_app() {
+        let app = AppInstanceId {
+            pid: 900_001,
+            launched_at: 7,
+        };
+        let asks = RefCell::new(0);
+        let ask = || {
+            *asks.borrow_mut() += 1;
+            Err(AXError::AttributeUnsupported)
+        };
+        assert!(!enhanced_ui_on(&app, ask));
+        assert!(!enhanced_ui_on(&app, ask));
+        assert_eq!(*asks.borrow(), 1);
+        // A relaunch is a new app and is asked again.
+        let relaunched = AppInstanceId {
+            launched_at: 8,
+            ..app.clone()
+        };
+        assert!(enhanced_ui_on(&relaunched, || Ok(true)));
+        // A transient failure is not remembered.
+        let busy = AppInstanceId {
+            pid: 900_002,
+            launched_at: 1,
+        };
+        assert!(!enhanced_ui_on(&busy, || Err(AXError::CannotComplete)));
+        assert!(enhanced_ui_on(&busy, || Ok(true)));
+        evict_managed_app(&app);
+        assert!(!enhanced_ui_unsupported().contains(&app));
     }
 
     #[test]
@@ -916,6 +884,7 @@ mod tests {
         let sizes = RefCell::new(vec![AXError::Success, AXError::CannotComplete]);
 
         let wrote = write_frame(
+            WritePlan::SizeMoveSize,
             || {
                 calls.borrow_mut().push("size");
                 sizes.borrow_mut().pop().unwrap()
@@ -932,10 +901,18 @@ mod tests {
 
     #[test]
     fn a_refused_move_or_final_size_is_not_written() {
-        let refused_move = write_frame(|| AXError::Success, || AXError::CannotComplete);
+        let refused_move = write_frame(
+            WritePlan::SizeMoveSize,
+            || AXError::Success,
+            || AXError::CannotComplete,
+        );
         assert!(!refused_move.written());
         let sizes = RefCell::new(vec![AXError::CannotComplete, AXError::Success]);
-        let write = write_frame(|| sizes.borrow_mut().pop().unwrap(), || AXError::Success);
+        let write = write_frame(
+            WritePlan::SizeMoveSize,
+            || sizes.borrow_mut().pop().unwrap(),
+            || AXError::Success,
+        );
         assert_eq!(
             write,
             FrameWrite {
@@ -1084,5 +1061,46 @@ mod tests {
             &current
         ));
         assert!(keep_cached_window(&unrelated, &current_app, &current));
+    }
+
+    #[test]
+    fn apply_with_missing_onscreen_snapshot_reports_unavailable_instead_of_gone() {
+        let window = PhysicalWindowId {
+            app: AppInstanceId {
+                pid: 42,
+                launched_at: 100,
+            },
+            window_id: 7,
+        };
+        let frame = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let placements = vec![Placement {
+            slot: crate::SlotId(1),
+            window: Some(window.clone()),
+            frame,
+        }];
+        let unavailable = apply_with_onscreen(
+            &placements,
+            None,
+            || false,
+            || true,
+            |_, _, _| panic!("must not apply without WindowServer snapshot"),
+        );
+        assert_eq!(unavailable.len(), 1);
+        assert_eq!(unavailable[0].outcome, ApplyOutcome::Unavailable);
+
+        let deferred = apply_with_onscreen(
+            &placements,
+            None,
+            || true,
+            || true,
+            |_, _, _| panic!("must not apply while mouse is down"),
+        );
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].outcome, ApplyOutcome::Deferred);
     }
 }

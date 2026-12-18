@@ -1,10 +1,11 @@
 mod fitting;
+mod recall;
 mod retain;
 mod sizing;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -122,10 +123,34 @@ impl LayoutTree {
         &mut self,
         fallback_axis: Axis,
         slots: &[crate::Slot],
+        anchor: Option<SlotId>,
+        mode: LayoutMode,
+        output: Rect,
+        shown: Option<&Self>,
+    ) -> bool {
+        self.sync_shown_with_recalled(
+            fallback_axis,
+            slots,
+            anchor,
+            mode,
+            output,
+            shown,
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_shown_with_recalled(
+        &mut self,
+        fallback_axis: Axis,
+        slots: &[crate::Slot],
         mut anchor: Option<SlotId>,
         mode: LayoutMode,
         output: Rect,
         mut shown: Option<&Self>,
+        recalled: &HashMap<SlotId, &crate::window_memory::RememberedTile>,
+        slot_bundles: &HashMap<SlotId, &str>,
     ) -> bool {
         let retained = slots.iter().map(|slot| slot.id).collect::<HashSet<_>>();
         let existing = self.slots().into_iter().collect::<HashSet<_>>();
@@ -147,22 +172,67 @@ impl LayoutTree {
             },
         );
         self.root = retain_root(root, &retained, fallback_axis, output, reorient);
-        self.unwrap_single_split_root();
-        for slot in slots.iter().filter(|slot| !existing.contains(&slot.id)) {
-            match mode {
-                LayoutMode::Dwindle => {
-                    anchor = Some(self.insert_dwindle(slot.id, anchor, output, shown));
-                    shown = None;
-                }
-                LayoutMode::Columns => {
-                    if let Some(previous) = anchor
-                        && insert_sibling(&mut self.root, previous, slot.id)
-                    {
-                        anchor = Some(slot.id);
-                    } else {
-                        self.append(fallback_axis, slot.id, 1);
+        if reorient {
+            self.unwrap_single_split_root();
+        }
+
+        let mut live_bundles: HashMap<SlotId, &str> = if recalled.is_empty() {
+            HashMap::new()
+        } else {
+            existing
+                .iter()
+                .filter_map(|id| Some((*id, *slot_bundles.get(id)?)))
+                .collect()
+        };
+        let mut added: Vec<&crate::Slot> = slots
+            .iter()
+            .filter(|slot| !existing.contains(&slot.id))
+            .collect();
+        if !recalled.is_empty() {
+            added.sort_by_key(|slot| !recalled.contains_key(&slot.id));
+        }
+        let mut queue: std::collections::VecDeque<&crate::Slot> = added.into();
+        let mut deferred: HashSet<SlotId> = HashSet::new();
+        while let Some(slot) = queue.pop_front() {
+            let tile = recalled.get(&slot.id);
+            if let Some(tile) = tile
+                && self.insert_remembered(slot.id, tile, &live_bundles)
+            {
+                shown = None;
+            } else if let Some(tile) = tile
+                && deferred.insert(slot.id)
+                && queue.iter().any(|later| {
+                    slot_bundles
+                        .get(&later.id)
+                        .is_some_and(|bundle| recall::tile_mentions(tile, bundle))
+                })
+            {
+                // Its remembered neighbors arrive later in this same change
+                // (both windows of a pair returning together, #947): place
+                // them first so it can return beside them.
+                queue.push_back(slot);
+                continue;
+            } else {
+                match mode {
+                    LayoutMode::Dwindle => {
+                        anchor = Some(self.insert_dwindle(slot.id, anchor, output, shown));
+                        shown = None;
+                    }
+                    LayoutMode::Columns => {
+                        if let Some(previous) = anchor
+                            && insert_sibling(&mut self.root, previous, slot.id)
+                        {
+                            anchor = Some(slot.id);
+                        } else {
+                            self.append(fallback_axis, slot.id, 1);
+                        }
                     }
                 }
+            }
+            if !recalled.is_empty()
+                && let Some(&bundle) = slot_bundles.get(&slot.id)
+            {
+                live_bundles.insert(slot.id, bundle);
             }
         }
         true
@@ -233,6 +303,7 @@ impl LayoutTree {
     }
 
     pub(crate) fn toggle_root_axis(&mut self) {
+        self.unwrap_single_split_root();
         if let Node::Split {
             axis, auto_axis, ..
         } = &mut self.root
@@ -430,6 +501,9 @@ fn insert_sibling(node: &mut Node, anchor: SlotId, slot: SlotId) -> bool {
 fn validate_node(node: &Node, root: bool, leaves: &mut HashSet<SlotId>) -> Result<(), String> {
     match node {
         Node::Leaf(slot) => {
+            if root {
+                return Err("layout root must be a split".into());
+            }
             if !leaves.insert(*slot) {
                 return Err(format!("layout contains duplicate leaf {}", slot.0));
             }

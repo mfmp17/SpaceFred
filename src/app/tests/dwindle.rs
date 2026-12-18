@@ -1,14 +1,5 @@
 use super::*;
 
-fn rect(x: i32, y: i32, width: i32, height: i32) -> crate::Rect {
-    crate::Rect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
 fn landscape_outputs() -> macos::DisplayOutputs {
     macos::DisplayOutputs::new(vec![macos::DisplayOutput {
         id: "main-id".into(),

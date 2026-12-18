@@ -29,10 +29,12 @@ impl Workspaces {
         let lane = self.assignment(workspace).clone();
         self.displays.set_lane(lane.clone(), workspace);
         self.displays.bring_forward(display, lane);
+        self.prune_unfronted_per_display_named_lanes();
     }
 
     /// The display no longer shows a workspace of its own.
     pub(crate) fn forget_display_front(&mut self, display: &str) {
+        self.prune_unfronted_per_display_named_lanes();
         self.displays.forget_front(display);
     }
 
@@ -52,7 +54,15 @@ impl Workspaces {
     ) {
         self.enable(workspace);
         let previous = self.assignments[workspace.index()].clone();
+        let skip_per_display_named_seed =
+            self.per_display && display != DisplaySelector::Main && workspace.letter().is_some();
         if previous == display {
+            if !skip_per_display_named_seed && self.displays.lane(&display).is_none() {
+                self.displays.set_lane(display.clone(), workspace);
+                if self.displays.previous(&display) == Some(workspace) {
+                    self.displays.remove_previous(&display);
+                }
+            }
             return;
         }
         self.assignments[workspace.index()] = display.clone();
@@ -72,13 +82,14 @@ impl Workspaces {
                 self.displays.set_previous(display.clone(), prior);
             }
             self.displays.rename_front_lanes(&previous, &display);
-        } else if self.displays.lane(&display).is_none() {
-            self.displays.set_lane(display, workspace);
+        } else if !skip_per_display_named_seed && self.displays.lane(&display).is_none() {
+            self.displays.set_lane(display.clone(), workspace);
+            if self.displays.previous(&display) == Some(workspace) {
+                self.displays.remove_previous(&display);
+            }
         }
         if was_active {
-            if let Some(replacement) = WorkspaceId::all().find(|candidate| {
-                self.is_enabled(*candidate) && self.assignment(*candidate) == &previous
-            }) {
+            if let Some(replacement) = self.fallback_lane_replacement(&previous, workspace) {
                 self.displays.set_lane(previous.clone(), replacement);
             } else {
                 self.displays.remove_lane(&previous);
@@ -128,7 +139,7 @@ impl Workspaces {
             let replacement = source_replacement
                 .filter(|candidate| on_source(*candidate))
                 .or_else(|| self.displays.previous(&source).filter(|c| on_source(*c)))
-                .or_else(|| WorkspaceId::all().find(|candidate| on_source(*candidate)));
+                .or_else(|| self.fallback_lane_replacement(&source, workspace));
             match replacement {
                 Some(replacement) => {
                     self.displays.set_lane(source.clone(), replacement);
@@ -145,14 +156,43 @@ impl Workspaces {
         }
     }
 
+    pub(super) fn fallback_lane_replacement(
+        &self,
+        selector: &DisplaySelector,
+        excluding: WorkspaceId,
+    ) -> Option<WorkspaceId> {
+        if self.per_display && *selector != DisplaySelector::Main {
+            let pool = self.pool_for_selector(selector)?;
+            return self
+                .displays
+                .previous(selector)
+                .filter(|ws| *ws != excluding && ws.pool() == Some(pool) && self.is_enabled(*ws))
+                .or_else(|| {
+                    WorkspaceId::for_pool(pool, 1)
+                        .filter(|ws| *ws != excluding && self.is_enabled(*ws))
+                });
+        }
+        WorkspaceId::all_slots().find(|candidate| {
+            *candidate != excluding
+                && self.is_enabled(*candidate)
+                && self.assignment(*candidate) == selector
+        })
+    }
+
     pub fn switch(&mut self, workspace: WorkspaceId) -> WorkspaceId {
         let display = self.assignment(workspace).clone();
-        let active = self.active_for(&display).unwrap_or(workspace);
-        if active != workspace {
-            self.displays.set_previous(display.clone(), active);
-            self.displays.set_lane(display, workspace);
+        match self.active_for(&display) {
+            Some(active) if active != workspace => {
+                self.displays.set_lane(display.clone(), workspace);
+                self.displays.set_previous(display, active);
+                active
+            }
+            Some(active) => active,
+            None => {
+                self.displays.set_lane(display, workspace);
+                workspace
+            }
         }
-        active
     }
 
     /// Switches the physical display to workspace. Its previous workspace is
@@ -170,6 +210,7 @@ impl Workspaces {
             self.displays.set_previous(lane.clone(), shown);
         }
         self.displays.bring_forward(display, lane);
+        self.prune_unfronted_per_display_named_lanes();
     }
 
     /// Records shown as display's previous workspace: a move covered it

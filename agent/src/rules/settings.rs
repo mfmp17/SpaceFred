@@ -1,7 +1,11 @@
 //! `[settings]` and `[labs]` scalar accessors on `Doc`.
 
-use spaceman::config::{
-    HudPosition, HudStyle, LabFeature, LayoutMode, MenuBarIcon, MouseFollowsFocus, UpdateChannel,
+use spaceman::{
+    config::{
+        HudPosition, HudStyle, LabFeature, LayoutMode, MenuBarIcon, MouseFollowsFocus,
+        UpdateChannel,
+    },
+    swipe::{Fingers, SwipeThreshold},
 };
 use toml_edit::{Item, Table, value};
 
@@ -134,7 +138,7 @@ impl Doc {
         );
     }
 
-    /// Whether a three-finger horizontal swipe steps through workspaces, from
+    /// Whether a horizontal trackpad swipe steps through workspaces, from
     /// `settings.trackpad_swipe` (defaults to on).
     pub fn trackpad_swipe(&self) -> bool {
         self.doc
@@ -147,6 +151,66 @@ impl Doc {
 
     pub fn set_trackpad_swipe(&mut self, enabled: bool) {
         self.set_setting("trackpad_swipe", (!enabled).then(|| value(false)));
+    }
+
+    /// How many fingers trigger a workspace swipe: `settings.trackpad_swipe_fingers`, or
+    /// `Fingers::Four` when legacy `[labs] four_finger_swipe = true` is set without it,
+    /// otherwise `Fingers::Three`.
+    pub fn trackpad_swipe_fingers(&self) -> Fingers {
+        if let Some(fingers) = self
+            .doc
+            .get("settings")
+            .and_then(Item::as_table_like)
+            .and_then(|table| table.get("trackpad_swipe_fingers"))
+            .and_then(Item::as_integer)
+            .and_then(|value| Fingers::check(value).ok())
+        {
+            return fingers;
+        }
+        let legacy = self
+            .doc
+            .get("labs")
+            .and_then(Item::as_table_like)
+            .and_then(|labs| labs.get("four_finger_swipe"))
+            .and_then(Item::as_bool)
+            .unwrap_or(false);
+        if legacy {
+            Fingers::Four
+        } else {
+            Fingers::Three
+        }
+    }
+
+    pub fn set_trackpad_swipe_fingers(&mut self, fingers: Fingers) {
+        self.set_setting(
+            "trackpad_swipe_fingers",
+            (fingers != Fingers::default()).then(|| value(i64::from(fingers.count()))),
+        );
+        self.clear_legacy_four_finger_swipe();
+    }
+
+    /// Removes retired `[labs] four_finger_swipe` so an explicit Settings choice always wins.
+    pub fn clear_legacy_four_finger_swipe(&mut self) {
+        self.set_table_key("labs", "four_finger_swipe", None);
+    }
+
+    /// How far a horizontal workspace swipe must travel across the trackpad (`3..=40%`), from
+    /// `settings.trackpad_swipe_threshold` (defaults to `15%`).
+    pub fn trackpad_swipe_threshold(&self) -> SwipeThreshold {
+        self.doc
+            .get("settings")
+            .and_then(Item::as_table_like)
+            .and_then(|table| table.get("trackpad_swipe_threshold"))
+            .and_then(Item::as_integer)
+            .and_then(|value| SwipeThreshold::check(value).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_trackpad_swipe_threshold(&mut self, threshold: SwipeThreshold) {
+        self.set_setting(
+            "trackpad_swipe_threshold",
+            (threshold != SwipeThreshold::default()).then(|| value(i64::from(threshold.percent()))),
+        );
     }
 
     /// Whether Spaceman auto-pauses when only a built-in display is connected and resumes
@@ -163,6 +227,21 @@ impl Doc {
 
     pub fn set_pause_on_builtin_display(&mut self, enabled: bool) {
         self.set_setting("pause_on_builtin_display", enabled.then(|| value(true)));
+    }
+
+    /// Whether each connected display gets its own independent workspaces `1–10`, from
+    /// `settings.per_display_workspaces` (defaults to `false`).
+    pub fn per_display_workspaces(&self) -> bool {
+        self.doc
+            .get("settings")
+            .and_then(Item::as_table_like)
+            .and_then(|table| table.get("per_display_workspaces"))
+            .and_then(Item::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_per_display_workspaces(&mut self, enabled: bool) {
+        self.set_setting("per_display_workspaces", enabled.then(|| value(true)));
     }
 
     /// Sets `key` in `[settings]`, or removes it (and an emptied table) for `None`, the default.

@@ -1,7 +1,8 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import vm from "node:vm";
 import { render } from "../dist-ssr/prerender.js";
+import { parseChangelogFile, renderChangelog, sortChangelogs } from "../src/changelog.ts";
 import { COMPARISONS, renderComparison } from "../src/compare.ts";
 import { PRERENDER_TARGETS, parseTargetString, renderBounceHtml } from "../src/deepLinks.ts";
 
@@ -50,6 +51,30 @@ for (const route of PRERENDER_TARGETS) {
 // The comparison pages, served at /spaceman/<slug> from <slug>.html.
 for (const comparison of COMPARISONS) {
   writeFileSync(join(root, "dist", `${comparison.slug}.html`), renderComparison(comparison));
+}
+
+// The changelog page, generated from ../changelog/*.md and served at /spaceman/changelog.
+const changelogDir = join(root, "..", "changelog");
+const changelogs = sortChangelogs(
+  readdirSync(changelogDir)
+    .filter((file) => /^\d+\.\d+\.\d+\.md$/.test(file))
+    .map((file) => parseChangelogFile(file.replace(/\.md$/, ""), readFileSync(join(changelogDir, file), "utf8"))),
+);
+writeFileSync(join(root, "dist", "changelog.html"), renderChangelog(changelogs));
+const latestDate = changelogs[0]?.date;
+if (latestDate) {
+  const smPath = join(root, "dist", "sitemap.xml");
+  const stamp = (xml, loc) => {
+    const escaped = loc.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return xml.replace(
+      new RegExp(`<url><loc>${escaped}</loc>(?:<lastmod>[^<]*</lastmod>)?</url>`),
+      `<url><loc>${loc}</loc><lastmod>${latestDate}</lastmod></url>`,
+    );
+  };
+  let sm = readFileSync(smPath, "utf8");
+  sm = stamp(sm, "https://anoma.ly/spaceman/");
+  sm = stamp(sm, "https://anoma.ly/spaceman/changelog");
+  writeFileSync(smPath, sm);
 }
 
 rmSync(join(root, "dist-ssr"), { recursive: true, force: true });

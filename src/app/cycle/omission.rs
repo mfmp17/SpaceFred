@@ -1,5 +1,9 @@
 use super::*;
 
+/// Per-cycle memoization of `WorkspaceBackend::window_owners` queries so
+/// multiple omitted windows share one WindowServer lookup per window ID.
+pub(super) type WindowOwnersCache = HashMap<u32, Option<AppInstanceId>>;
+
 /// One prompt retry while AX and the window server settle, without raising
 /// the steady-state observation rate for a minimized or unresponsive app.
 const CLOSE_RECHECK: Duration = Duration::from_millis(75);
@@ -28,6 +32,10 @@ impl Omission {
             probe: Probe::First,
             off_desktop: false,
         }
+    }
+
+    pub(in crate::app) const fn is_off_desktop(&self) -> bool {
+        self.off_desktop
     }
 
     pub(super) fn is_settling(&self, now: Instant) -> bool {
@@ -63,22 +71,27 @@ impl Omission {
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// An owned float that a Complete Accessibility snapshot omitted while the
     /// window server still shows it on screen keeps its workspace until the
-    /// omission outlasts [`OMISSION_SETTLE`], like a bound tile does (#179).
-    /// `onscreen` caches the window-server read for the rest of the cycle.
+    /// omission outlasts [`OMISSION_SETTLE`], like a bound tile does (#179),
+    /// and schedules a prompt recheck so a closing float retires once its
+    /// animation leaves the screen instead of waiting for an unrelated event.
+    /// A failed window-server read proves nothing closed, so it keeps the float
+    /// too. `onscreen` caches the window-server read for the rest of the cycle.
     pub(super) fn omitted_float_is_settling(
         &mut self,
         window: &crate::PhysicalWindowId,
         onscreen: &mut Option<Option<HashMap<u32, crate::Rect>>>,
+        close_recheck: &mut Option<Instant>,
     ) -> bool {
         let frames = onscreen.get_or_insert_with(|| self.backend.onscreen_window_frames());
-        if !frames
-            .as_ref()
-            .is_some_and(|frames| frames.contains_key(&window.window_id))
-        {
+        let Some(frames) = frames.as_ref() else {
+            return true;
+        };
+        if !frames.contains_key(&window.window_id) {
             return false;
         }
         let now = self.backend.now();
-        self.omitted_windows
+        let omission = self
+            .omitted_windows
             .entry(window.clone())
             .or_insert_with(|| {
                 log_event!(
@@ -86,8 +99,55 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     window
                 );
                 Omission::new(now)
-            })
-            .is_settling(now)
+            });
+        if !omission.is_settling(now) {
+            return false;
+        }
+        let deadline = omission.next_recheck(now);
+        *close_recheck = Some(close_recheck.map_or(deadline, |other| other.min(deadline)));
+        true
+    }
+
+    /// An owned float (or shown Scratchpad window) omitted from its app's
+    /// Complete snapshot and ordered out while another surface of its native
+    /// tab group sits at its corner waits briefly ([`TAB_SWITCH_SETTLE`]) for
+    /// the incoming tab to enter `AXWindows` (#765).
+    pub(super) fn omitted_float_awaits_incoming_tab(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        server_frames: &HashMap<u32, crate::Rect>,
+        close_recheck: &mut Option<Instant>,
+        window_owners: &mut WindowOwnersCache,
+    ) -> bool {
+        if !server_frames.contains_key(&window.window_id)
+            || (self.parked.contains_key(window)
+                && self.parked.summon_destination(window).is_none())
+            || self.space_slide_just_settled()
+        {
+            return false;
+        }
+        let now = self.backend.now();
+        if self
+            .omitted_windows
+            .get(window)
+            .is_some_and(|omission| !omission.awaits_incoming_tab(now))
+            || !self.has_sibling_tab_surface(window, server_frames, window_owners)
+        {
+            return false;
+        }
+        let omission = self
+            .omitted_windows
+            .entry(window.clone())
+            .or_insert_with(|| {
+                log_event!(
+                    "observation omitted floating {:?}: ordered out beside another tab of its group; keeping its float",
+                    window
+                );
+                Omission::new(now)
+            });
+        let deadline = omission.next_tab_recheck(now);
+        *close_recheck = Some(close_recheck.map_or(deadline, |other| other.min(deadline)));
+        true
     }
 
     /// An owned float a Complete snapshot omits because a macOS Space slide
@@ -146,7 +206,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         true
     }
 
-    pub(super) fn ordered_out_window_is_settling(
+    #[allow(clippy::too_many_arguments)]
+    fn ordered_out_window_is_settling(
         &mut self,
         workspace: WorkspaceId,
         window: &crate::PhysicalWindowId,
@@ -154,6 +215,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         server_frames: &HashMap<u32, crate::Rect>,
         now: Instant,
         close_recheck: &mut Option<Instant>,
+        window_owners: &mut WindowOwnersCache,
     ) -> bool {
         // A synthesized empty app snapshot retires every slot for that
         // app on this workspace. Limit early confirmation to one bound
@@ -182,6 +244,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         // ⌘H or ⌘M is not a flaky snapshot; reflow now instead of after the settle.
         if !self.parked.contains_key(window) && self.backend.confirms_set_aside(window) {
+            self.note_set_aside_app(&window.app);
+            self.released_set_aside_tiles.insert(window.clone());
             return false;
         }
         // Between an AppKit tab leaving the screen and the next arriving, the app has no
@@ -189,7 +253,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // close and give the incoming tab a new tile (#707).
         let awaiting_tab = probe && omission.awaits_incoming_tab(now);
         let tab_deadline = omission.next_tab_recheck(now);
-        if awaiting_tab && self.has_sibling_tab_surface(window, server_frames) {
+        if awaiting_tab && self.has_sibling_tab_surface(window, server_frames, window_owners) {
             *close_recheck =
                 Some(close_recheck.map_or(tab_deadline, |other| other.min(tab_deadline)));
             return true;
@@ -213,7 +277,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// the app to `Unavailable` so reconciliation keeps its slots instead of
     /// retiring one and re-adopting the window as new a cycle later. The
     /// omission is believed once it outlasts [`OMISSION_SETTLE`].
-    pub(super) fn guard_omitted_windows(
+    #[cfg(test)]
+    pub(in crate::app) fn guard_omitted_windows(
         &mut self,
         workspace: WorkspaceId,
         observation: &mut crate::NativeObservation,
@@ -221,24 +286,98 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         onscreen_frames: Option<&HashMap<u32, crate::Rect>>,
         close_recheck: &mut Option<Instant>,
     ) {
+        self.guard_omitted_windows_with_cache(
+            workspace,
+            observation,
+            server_frames,
+            onscreen_frames,
+            close_recheck,
+            &mut WindowOwnersCache::new(),
+        );
+    }
+
+    pub(super) fn guard_omitted_windows_with_cache(
+        &mut self,
+        workspace: WorkspaceId,
+        observation: &mut crate::NativeObservation,
+        server_frames: Option<&HashMap<u32, crate::Rect>>,
+        onscreen_frames: Option<&HashMap<u32, crate::Rect>>,
+        close_recheck: &mut Option<Instant>,
+        window_owners: &mut WindowOwnersCache,
+    ) {
         if observation.mouse_down {
             return;
         }
-        let Some(onscreen_frames) = onscreen_frames else {
-            return;
-        };
         let bound = self.workspaces.engine(workspace).bound_windows();
         if bound.is_empty() && self.omitted_windows.is_empty() {
             return;
         }
-        let observed: HashSet<_> = live::observed_frames(observation).into_keys().collect();
-        self.omitted_windows
-            .retain(|window, _| match self.workspaces.workspace_of(window) {
+        let observed: HashSet<_> = observation
+            .applications
+            .iter()
+            .flat_map(|app| match app {
+                crate::AppObservation::Complete { windows, .. } => windows.as_slice(),
+                crate::AppObservation::Unavailable { .. }
+                | crate::AppObservation::Terminated { .. } => &[],
+            })
+            .map(|window| window.id.clone())
+            .collect();
+        let parked = &self.parked;
+        let workspaces = &self.workspaces;
+        self.omitted_windows.retain(|window, _| {
+            if parked.contains_key(window) && !parked.is_restoring(window) {
+                return false;
+            }
+            match workspaces.workspace_of(window) {
                 Some(owner) => owner != workspace || !observed.contains(window),
                 // An omitted float's settle is tracked by affinity freezing.
-                None => self.workspaces.floating_workspace_of(window).is_some(),
-            });
+                None => workspaces.floating_workspace_of(window).is_some(),
+            }
+        });
         let now = self.backend.now();
+        let Some(onscreen_frames) = onscreen_frames else {
+            // A failed window-server read proves nothing closed: fail open and
+            // protect omitted bound tiles still listed by the window server,
+            // bounded by `OMISSION_SETTLE` so a permanently failing snapshot
+            // does not loop every 75 ms forever.
+            for app_observation in &mut observation.applications {
+                let crate::AppObservation::Complete { app, .. } = app_observation else {
+                    continue;
+                };
+                let settling = bound
+                    .iter()
+                    .filter(|window| {
+                        window.app == app.id
+                            && !observed.contains(*window)
+                            && server_frames
+                                .is_none_or(|frames| frames.contains_key(&window.window_id))
+                    })
+                    .filter(|window| {
+                        let omission = self
+                            .omitted_windows
+                            .entry((*window).clone())
+                            .or_insert_with(|| Omission::new(now));
+                        if omission.is_settling(now) {
+                            let deadline = omission.next_recheck(now);
+                            *close_recheck =
+                                Some(close_recheck.map_or(deadline, |other| other.min(deadline)));
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .count();
+                if settling > 0 {
+                    *app_observation = crate::AppObservation::Unavailable {
+                        app: app.id.clone(),
+                        error: format!(
+                            "on-screen window snapshot unavailable while {settling} bound window(s) omitted"
+                        ),
+                    };
+                }
+            }
+            return;
+        };
         for app_observation in &mut observation.applications {
             let crate::AppObservation::Complete {
                 app,
@@ -270,6 +409,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                                 server_frames,
                                 now,
                                 close_recheck,
+                                window_owners,
                             )
                         })
                 });
@@ -280,6 +420,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 };
                 continue;
             }
+            let mut settled_on_screen = Vec::new();
             let settling = bound
                 .iter()
                 .filter(|window| window.app == app.id && !observed.contains(*window))
@@ -301,11 +442,15 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                             Some(close_recheck.map_or(deadline, |other| other.min(deadline)));
                         true
                     } else {
+                        settled_on_screen.push((*window).clone());
                         false
                     }
                 })
                 .count();
             if settling == 0 {
+                for window in &settled_on_screen {
+                    self.note_settled_omission(window, false, false);
+                }
                 continue;
             }
             *app_observation = crate::AppObservation::Unavailable {
@@ -329,8 +474,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         server_frames: &HashMap<u32, crate::Rect>,
         now: Instant,
         close_recheck: &mut Option<Instant>,
+        window_owners: &mut WindowOwnersCache,
     ) -> bool {
-        if !server_frames.contains_key(&window.window_id) || self.parked.contains_key(window) {
+        if !server_frames.contains_key(&window.window_id)
+            || self.parked.contains_key(window)
+            || self.space_slide_just_settled()
+        {
             return false;
         }
         if self.workspaces.workspace_of(window) != Some(workspace) {
@@ -341,7 +490,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .get(window)
             .is_some_and(|omission| !omission.awaits_incoming_tab(now))
             || self.backend.confirms_set_aside(window)
-            || !self.has_sibling_tab_surface(window, server_frames)
+            || !self.has_sibling_tab_surface(window, server_frames, window_owners)
         {
             return false;
         }
@@ -370,12 +519,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         window: &crate::PhysicalWindowId,
         server_frames: &HashMap<u32, crate::Rect>,
+        window_owners: &mut WindowOwnersCache,
     ) -> bool {
         let Some(&frame) = server_frames.get(&window.window_id) else {
             return false;
         };
         let tolerance = crate::reconcile::DEFAULT_FRAME_TOLERANCE;
-        let nearby: HashSet<u32> = server_frames
+        let nearby: Vec<u32> = server_frames
             .iter()
             .filter(|(id, other)| {
                 **id != window.window_id && other.position_approximately_equals(frame, tolerance)
@@ -385,15 +535,31 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if nearby.is_empty() {
             return false;
         }
-        self.backend
-            .window_owners(&nearby)
-            .into_iter()
-            .filter(|(_, owner)| *owner == window.app)
-            .any(|(window_id, app)| {
-                let sibling = crate::PhysicalWindowId { app, window_id };
-                self.workspaces.workspace_of_any(&sibling).is_none()
-                    && !self.parked.contains_key(&sibling)
-            })
+        let missing: HashSet<u32> = nearby
+            .iter()
+            .copied()
+            .filter(|id| !window_owners.contains_key(id))
+            .collect();
+        if !missing.is_empty() {
+            let mut fetched = self.backend.window_owners(&missing);
+            for id in missing {
+                window_owners.insert(id, fetched.remove(&id));
+            }
+        }
+        nearby.into_iter().any(|window_id| {
+            let Some(Some(app)) = window_owners.get(&window_id) else {
+                return false;
+            };
+            if *app != window.app {
+                return false;
+            }
+            let sibling = crate::PhysicalWindowId {
+                app: app.clone(),
+                window_id,
+            };
+            self.workspaces.workspace_of_any(&sibling).is_none()
+                && !self.parked.contains_key(&sibling)
+        })
     }
 
     /// Apps the snapshot omitted entirely keep their slots while the window
@@ -412,13 +578,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// display arrived on screen with the slide, keeping its slot would tile
     /// both desktops' windows together, each at half width, until the
     /// omission settled (#431); it is released at once instead.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apps_with_window_server_evidence(
         &mut self,
         workspace: WorkspaceId,
         observation: &crate::NativeObservation,
+        observed: &HashMap<crate::PhysicalWindowId, crate::Rect>,
         server_frames: Option<&HashMap<u32, crate::Rect>>,
         onscreen_frames: Option<&HashMap<u32, crate::Rect>>,
         close_recheck: &mut Option<Instant>,
+        window_owners: &mut WindowOwnersCache,
     ) -> HashSet<AppInstanceId> {
         let mut apps = HashSet::new();
         let Some(server_frames) = server_frames else {
@@ -429,7 +598,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .iter()
             .map(|app| app.app_id().clone())
             .collect();
-        let observed = live::observed_frames(observation);
         let left_by_slide = onscreen_frames
             .filter(|onscreen| {
                 observation
@@ -440,7 +608,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         .keys()
                         .any(|window| onscreen.contains_key(&window.window_id))
             })
-            .filter(|_| self.space_slide_just_settled());
+            .filter(|_| {
+                self.space_slide_just_settled() || self.has_active_space_return(workspace, None)
+            });
         // A window this cycle is about to adopt counts too: after a desktop
         // swipe the arriving desktop's window is often not a tile yet, and
         // keeping the outgoing desktop's slot would tile the two together
@@ -501,6 +671,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     && !self.parked.contains_key(&window)
                     && self.backend.confirms_set_aside(&window)
                 {
+                    self.note_set_aside_app(&window.app);
+                    self.released_set_aside_tiles.insert(window.clone());
                     log_event!(
                         "observation omitted {:?}: minimized or hidden; releasing its slot",
                         window
@@ -526,6 +698,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 server_frames,
                 now,
                 close_recheck,
+                window_owners,
             ) {
                 apps.insert(window.app);
             }

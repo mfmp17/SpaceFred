@@ -212,7 +212,8 @@ fn constrained_tile_only_reports_overlap_with_a_visible_tiled_neighbor() {
         ..left
     };
     runtime.backend.frames.insert(second.clone(), right);
-    runtime.constrained[WorkspaceId::ONE.index()]
+    runtime.frame_state[WorkspaceId::ONE.index()]
+        .constrained
         .insert(first.clone(), (crate::Rect { width: 500, ..left }, left));
     assert!(
         anomaly_kinds(&mut runtime).contains(&(AnomalyKind::ConstrainedOverlap, first.window_id))
@@ -276,5 +277,234 @@ fn visible_overflowing_window_whose_center_falls_in_display_gap_is_not_stranded(
             |anomaly| anomaly.kind == AnomalyKind::Stranded && anomaly.window == wide.window_id
         ),
         "visible overflowing window should not be reported as stranded: {anomalies:?}"
+    );
+}
+
+#[test]
+fn check_arrangement_skips_anomalies_while_locked_or_asleep_and_clears_pending() {
+    let parked = window(20);
+    let outputs = outputs();
+    let main = outputs.main().frame;
+    let drifted = crate::Rect {
+        x: main.x - main.width + 6,
+        y: main.y + main.height - 32,
+        width: main.width,
+        height: main.height,
+    };
+    let mut backend = FakeBackend::default();
+    backend.frames.insert(parked.clone(), drifted);
+    let mut runtime = runtime_with_parked(backend, [(parked.clone(), main)]);
+    bind(&mut runtime, WorkspaceId::new(2).unwrap(), &parked);
+
+    // 1. Brief transient starts while awake (still under ANOMALY_SETTLE).
+    runtime.check_arrangement(&outputs);
+    runtime.backend.advance(Duration::from_secs(1));
+
+    // 2. Screen locks for two hours: check_arrangement clears pending and records no anomaly.
+    runtime.backend.screen_locked = true;
+    runtime.check_arrangement(&outputs);
+    runtime.backend.advance(Duration::from_secs(2 * 3600));
+    runtime.check_arrangement(&outputs);
+    assert!(
+        !runtime
+            .backend
+            .journal
+            .iter()
+            .any(|event| matches!(event, JournalEvent::Anomaly { .. })),
+        "lock-screen drift must not record anomalies: {:?}",
+        runtime.backend.journal
+    );
+
+    // 3. Same while displays are asleep.
+    runtime.backend.screen_locked = false;
+    runtime.backend.displays_asleep = true;
+    runtime.backend.advance(Duration::from_secs(60));
+    runtime.check_arrangement(&outputs);
+    assert!(
+        !runtime
+            .backend
+            .journal
+            .iter()
+            .any(|event| matches!(event, JournalEvent::Anomaly { .. })),
+        "display-sleep drift must not record anomalies: {:?}",
+        runtime.backend.journal
+    );
+
+    // 4. Immediately after unlock, the earlier pre-lock pending timer was cleared so a
+    // single check does not fire an anomaly spanning the lock period.
+    runtime.backend.displays_asleep = false;
+    runtime.check_arrangement(&outputs);
+    assert!(
+        !runtime
+            .backend
+            .journal
+            .iter()
+            .any(|event| matches!(event, JournalEvent::Anomaly { .. })),
+        "pre-lock pending anomaly must not bridge lock duration onto unlock: {:?}",
+        runtime.backend.journal
+    );
+
+    // 5. Even with zero cycles during an unchecked gap (e.g. sleep/lock where fallback
+    // refreshes were skipped), a pre-gap pending transient must not fire on the first wake check.
+    runtime.backend.advance(Duration::from_secs(600));
+    runtime.check_arrangement(&outputs);
+    assert!(
+        !runtime
+            .backend
+            .journal
+            .iter()
+            .any(|event| matches!(event, JournalEvent::Anomaly { .. })),
+        "unchecked sleep/lock gap must reset pending anomalies: {:?}",
+        runtime.backend.journal
+    );
+
+    // 6. If the window remains visibly parked across awake checks past ANOMALY_SETTLE, it still reports.
+    for _ in 0..3 {
+        runtime.backend.advance(Duration::from_secs(2));
+        runtime.check_arrangement(&outputs);
+    }
+    assert!(
+        runtime.backend.journal.iter().any(|event| matches!(
+            event,
+            JournalEvent::Anomaly {
+                anomaly,
+                ..
+            } if anomaly.kind == AnomalyKind::ParkedVisible && anomaly.window == parked.window_id
+        )),
+        "persistent unlocked drift must still report ParkedVisible: {:?}",
+        runtime.backend.journal
+    );
+}
+
+#[test]
+fn check_arrangement_skips_anomalies_during_mission_control_and_space_transitions() {
+    let tiled = window(10);
+    let parked = window(20);
+    let outputs = outputs();
+    let main = outputs.main().frame;
+    let thumb_tiled = crate::Rect {
+        x: 200,
+        y: 120,
+        width: 300,
+        height: 180,
+    };
+    let thumb_parked = crate::Rect {
+        x: 600,
+        y: 120,
+        width: 86,
+        height: 48,
+    };
+    let mut backend = FakeBackend {
+        observation: Some(observation(&tiled, main)),
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(tiled.clone(), main);
+    backend
+        .frames
+        .insert(parked.clone(), main_parked_frame(main));
+    let mut runtime = runtime_with_parked(backend, [(parked.clone(), main)]);
+    bind(&mut runtime, WorkspaceId::ONE, &tiled);
+    bind(&mut runtime, WorkspaceId::new(2).unwrap(), &parked);
+    let cancelled = AtomicBool::new(false);
+
+    // Establish settled state on screen.
+    runtime.cycle(outputs.clone(), &cancelled).unwrap();
+    runtime.check_arrangement(&outputs);
+
+    // 1. Short Mission Control glance (< ANOMALY_SETTLE total gap) clears a pre-MC
+    // pending timer so it cannot bridge MC and fire immediately after MC closes.
+    runtime
+        .backend
+        .server_frames
+        .insert(tiled.clone(), thumb_tiled);
+    runtime
+        .backend
+        .server_frames
+        .insert(parked.clone(), thumb_parked);
+    runtime.backend.advance(Duration::from_secs(1));
+    runtime.check_arrangement(&outputs);
+    runtime.cycle_cues_cache = None;
+    runtime.backend.mission_control_active = true;
+    runtime.backend.advance(Duration::from_secs(1));
+    runtime.check_arrangement(&outputs);
+    runtime.backend.mission_control_active = false;
+    runtime.backend.advance(Duration::from_secs(2));
+    runtime.check_arrangement(&outputs);
+    assert!(
+        !runtime
+            .backend
+            .journal
+            .iter()
+            .any(|event| matches!(event, JournalEvent::Anomaly { .. })),
+        "short Mission Control glance must reset pending anomalies: {:?}",
+        runtime.backend.journal
+    );
+
+    // 2. Sustained Mission Control (5s): WindowServer reports scaled thumbnails for both
+    // visible tiles and parked windows; neither cycle() nor check_arrangement() may log anomalies.
+    runtime.backend.mission_control_active = true;
+    for _ in 0..5 {
+        runtime.backend.advance(Duration::from_secs(1));
+        runtime.cycle(outputs.clone(), &cancelled).unwrap();
+        runtime.check_arrangement(&outputs);
+    }
+    assert!(
+        !runtime
+            .backend
+            .journal
+            .iter()
+            .any(|event| matches!(event, JournalEvent::Anomaly { .. })),
+        "Mission Control thumbnails must not record anomalies: {:?}",
+        runtime.backend.journal
+    );
+
+    // 3. Mission Control closes: exit zoom settle still holds off anomaly checks.
+    runtime.backend.mission_control_active = false;
+    runtime.backend.advance(Duration::from_millis(100));
+    runtime.cycle(outputs.clone(), &cancelled).unwrap();
+    runtime.check_arrangement(&outputs);
+    assert!(
+        !runtime
+            .backend
+            .journal
+            .iter()
+            .any(|event| matches!(event, JournalEvent::Anomaly { .. })),
+        "Mission Control exit settle must not record anomalies: {:?}",
+        runtime.backend.journal
+    );
+
+    // 4. After Mission Control exit settle expires, a Space slide hold independently
+    // skips anomaly checks and clears any pending timer within ANOMALY_SETTLE.
+    runtime.backend.advance(Duration::from_secs(1));
+    runtime.check_arrangement(&outputs);
+    runtime.backend.advance(Duration::from_secs(1));
+    runtime.backend.space_changed_at = Some(runtime.backend.now());
+    runtime.check_arrangement(&outputs);
+    runtime.backend.advance(Duration::from_secs(2));
+    runtime.check_arrangement(&outputs);
+    assert!(
+        !runtime
+            .backend
+            .journal
+            .iter()
+            .any(|event| matches!(event, JournalEvent::Anomaly { .. })),
+        "active Space slide must skip anomalies and reset pending: {:?}",
+        runtime.backend.journal
+    );
+
+    // 5. After holds expire, a persistent visible parked window still reports ParkedVisible.
+    runtime.backend.server_frames.insert(tiled.clone(), main);
+    for _ in 0..3 {
+        runtime.backend.advance(Duration::from_secs(2));
+        runtime.check_arrangement(&outputs);
+    }
+    assert!(
+        runtime.backend.journal.iter().any(|event| matches!(
+            event,
+            JournalEvent::Anomaly { anomaly, .. }
+                if anomaly.kind == AnomalyKind::ParkedVisible && anomaly.window == parked.window_id
+        )),
+        "persistent post-MC drift must still report ParkedVisible: {:?}",
+        runtime.backend.journal
     );
 }

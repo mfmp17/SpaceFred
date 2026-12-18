@@ -1,71 +1,83 @@
 # Recovery And Uninstall
 
-Spaceman moves inactive-workspace windows beyond visible display edges, checking that no neighboring
-display is covered (apart from a one-pixel-wide slice of the title bar at a bottom corner, which macOS
-keeps on screen). Before doing so, it atomically records each original frame in:
+Spaceman parks inactive-workspace windows just past an exposed display corner (leaving at most a
+1-pixel slice on screen and avoiding neighboring displays). Before moving any window off-screen, it
+atomically records its original frame in:
 
 ```text
 ~/Library/Application Support/Spaceman/parked-windows.json
 ```
 
-**Preserve that file until pause or quit restoration is confirmed.** Deleting it first can discard
-the only record of where an off-screen window belongs.
+**Keep `parked-windows.json` until pause or quit restoration is confirmed.** Deleting it early
+discards the coordinates needed to bring off-screen windows back.
 
 ## Normal Recovery
 
-1. Ask Spaceman to pause: `spaceman ctl pause`.
-2. Poll `spaceman ctl status` until mode is `paused`, not `restoring`.
-3. If needed, ask it to quit: `spaceman ctl quit`.
-4. Wait for `pgrep -x spaceman-agent` to return no process.
-5. Check that formerly hidden windows are visible before changing state files.
+1. Pause automatic tiling: `spaceman ctl pause`.
+2. Check `spaceman ctl status` until `"mode"` is `"paused"` (not `"restoring"`) and `"busy"` is `false`.
+3. Quit if desired: `spaceman ctl quit`, then wait for `pgrep -x spaceman-agent` to exit.
+4. Confirm that formerly hidden windows are visible on screen before touching state files.
 
-Pause and quit retry failed restorations. Do not kill the process while the menu says `Restoring
-windows` unless it is irrecoverably stuck.
+`pause` retries failed restorations until they succeed. `quit` (and macOS logout, restart, or
+shutdown) retries for up to 15 seconds and then exits, keeping any unrestored entries in
+`parked-windows.json` for the next launch (exiting immediately if the worker thread is gone), so a
+completed quit alone does not prove every window returned; run `pause` first when confirmation
+matters. `spaceman ctl restart` and in-app `Install & restart` cancel after 45 seconds and keep
+running rather than swapping the app bundle with windows still parked. Never kill `spaceman-agent`
+while the menu reports `Restoring windows` unless it is genuinely stuck.
+
+Unplugged target displays fall back to `main`, and arrival is confirmed by window-server position so
+size-clamping apps still finish restoring. Parked windows that Accessibility cannot currently reach
+(such as on an inactive macOS Space or during display sleep) retain their recovery entries and retry
+until the window server drops the window or its app quits (sleep/lid-close and the lock screen also
+preserve workspace slots until a display has been awake and unlocked for 30 seconds of continuous
+checks, so a brief wake on the lock screen never counts toward it).
 
 ## After A Crash
 
-Reopen the same installed app without deleting state:
+Reopen the installed app without deleting state:
 
 ```sh
 open "/Applications/SpaceFred.app"
 ```
 
-If workspace state is absent or invalid, startup first attempts to restore every window recorded in
-`parked-windows.json`. If valid workspace state exists, the app resumes that persisted workspace
-model and restores windows as their workspaces become visible. Parked entries without an owner in
-that model are recovered before automatic reconciliation; this handles a crash between persisting a
-park and persisting its new workspace ownership. A failed or unconfirmed recovery retains its entry
-and prevents automatic reconciliation until a retry succeeds. Then use `spaceman ctl pause` if the
-goal is to return all windows and stop tiling. If Accessibility permission or startup hotkey
-registration is unavailable, startup remains paused and attempts to restore all parked windows.
+When `workspace-state.json` is absent or invalid, startup restores every entry in
+`parked-windows.json` first. When `workspace-state.json` is valid, startup resumes that model,
+recovers any orphaned `parked-windows.json` entries before automatic reconciliation starts, and
+restores workspace windows as they become visible (or all of them immediately if Accessibility or
+hotkeys are unavailable). Run `spaceman ctl pause` afterward if you want every window restored on
+screen with tiling off.
 
-If the app will not stay open, preserve a copy of the whole state directory before manual diagnosis:
+If `parked-windows.json` is partially damaged but still a JSON array, startup restores all readable
+entries and quarantines unreadable ones to mode-`0600` `parked-windows.corrupt.json`
+(`.corrupt.2.json`, and so on) with an `agent.log` note. A non-array file halts startup untouched. If
+Spaceman will not stay open, back up the directory before inspecting anything:
 
 ```sh
 cp -R "$HOME/Library/Application Support/Spaceman" \
   "$HOME/Desktop/Spaceman-recovery-state"
 ```
 
-Do not edit physical window IDs or frames casually. They are recovery metadata, not a supported
-configuration surface. A stale entry for a window that no longer exists is harmless compared with
-losing metadata for a live parked window.
+Never hand-edit window IDs or frames in `parked-windows.json`; stale entries for closed windows are
+harmless compared with losing a live window's recovery frame.
 
 ## Diagnosing Odd Arrangements
 
-When windows end up on the wrong workspace, stay visible after a switch, or vanish, run:
+When windows land on the wrong workspace, stay visible across a switch, or disappear, run:
 
 ```sh
-spaceman doctor        # the whole journal
-spaceman doctor 24     # the last 24 hours
+spaceman ctl wrong     # mark journal.jsonl and snapshot current frames immediately
+spaceman doctor        # summarize the full journal
+spaceman doctor 24     # summarize the last 24 hours
 ```
 
-The arrangement journal (`journal.jsonl`) records a full snapshot of every window's owner, frame, and
-parked state at startup and every 30 minutes, a diff whenever that arrangement changes, and the
-start and end of each model/screen disagreement that lasts three seconds. It includes agent starts,
-exit restorations, and remembered placements recalled after relaunches, so a reboot that lost
-placements shows whether restoration ran before exit and which windows were recalled afterwards.
-See [Controls](controls.md#cli) for the anomaly kinds. Share journal excerpts only after reviewing them:
-they contain bundle identifiers and geometry, though never window titles.
+`journal.jsonl` (rotated at 4 MiB to `journal.jsonl.1`) records startup and 30-minute full snapshots,
+`ctl wrong` markers, arrangement diffs, starts/exits, recalled placements, Secure Input holds, and
+model/screen disagreements lasting at least 3 seconds (see [Controls › CLI](controls.md#cli) for
+anomaly kinds). With `[labs] activity = true`, Settings › Activity surfaces 24-hour journal health,
+recent arrangement events, process vitals, `Show in Finder`, and `Save snapshot`; `agent.log` (and
+`agent.log.prev`) records runtime decisions and errors. Review logs or snapshots before sharing:
+they contain bundle IDs and frames, never window titles.
 
 ## Safe Uninstall
 
@@ -88,6 +100,6 @@ Only after restoration is confirmed may you remove configuration and state:
 rm -rf "$HOME/Library/Application Support/Spaceman"
 ```
 
-Remove Spaceman from **System Settings > Privacy & Security > Accessibility** (System & App Protection
-Override on macOS 27.3 and later) if desired. Spaceman
-does not install a daemon, kernel extension, system extension, or network service.
+Optionally remove Spaceman from System Settings › Privacy & Security › Accessibility (`System & App
+Protection Override` on macOS 27.3+). Spaceman installs no background daemon, kernel extension,
+system extension, or network service.

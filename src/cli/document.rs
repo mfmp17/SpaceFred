@@ -5,13 +5,15 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+pub(crate) use spaceman::config::LabsDoc;
 use spaceman::{
     DisplaySelector, WorkspaceId, Workspaces,
     config::{
-        Config, HudPosition, HudStyle, LabFeature, LayoutMode, MenuBarIcon, MouseFollowsFocus,
-        RouteWindows, UpdateChannel, config_path, lock_config, write_config_atomic,
+        Config, HudPosition, HudStyle, LayoutMode, MenuBarIcon, MouseFollowsFocus, RouteWindows,
+        UpdateChannel, WorkspaceLaunch, config_path, lock_config, write_config_atomic,
     },
     spacing::{Spacing, SpacingKey, check_outer},
+    swipe::{Fingers, SwipeThreshold},
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -30,121 +32,6 @@ pub(crate) struct ConfigDoc {
     /// `[shortcuts]`, carried through untouched: no CLI command edits it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcuts: Option<ShortcutsDoc>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct LabsDoc {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scratchpad: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activity: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub portrait_edge_rows: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub physical_displays: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recent_focus: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub swipe_switch: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub empty_workspace_focus: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub float_follows_display: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_steps: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub four_finger_swipe: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub single_window_height: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route_all_windows: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub menu_bar_icon_style: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus_follows_mouse: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_overlay: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command_tab: Option<bool>,
-}
-
-impl LabsDoc {
-    fn is_empty(&self) -> bool {
-        self.scratchpad.is_none()
-            && self.activity.is_none()
-            && self.portrait_edge_rows.is_none()
-            && self.physical_displays.is_none()
-            && self.recent_focus.is_none()
-            && self.swipe_switch.is_none()
-            && self.empty_workspace_focus.is_none()
-            && self.float_follows_display.is_none()
-            && self.workspace_steps.is_none()
-            && self.four_finger_swipe.is_none()
-            && self.single_window_height.is_none()
-            && self.route_all_windows.is_none()
-            && self.menu_bar_icon_style.is_none()
-            && self.focus_follows_mouse.is_none()
-            && self.window_overlay.is_none()
-            && self.command_tab.is_none()
-    }
-
-    /// The switch as the file asks for it: off while unset.
-    pub(crate) fn enabled(&self, feature: LabFeature) -> bool {
-        self.slot(feature).unwrap_or(false)
-    }
-
-    /// Whether the file sets the switch at all.
-    pub(crate) fn is_set(&self, feature: LabFeature) -> bool {
-        self.slot(feature).is_some()
-    }
-
-    /// Sets the switch; off removes the key, and the table with it once empty.
-    pub(crate) fn set(&mut self, feature: LabFeature, on: bool) {
-        *self.slot_mut(feature) = on.then_some(true);
-    }
-
-    const fn slot(&self, feature: LabFeature) -> Option<bool> {
-        match feature {
-            LabFeature::Scratchpad => self.scratchpad,
-            LabFeature::Activity => self.activity,
-            LabFeature::PortraitEdgeRows => self.portrait_edge_rows,
-            LabFeature::PhysicalDisplays => self.physical_displays,
-            LabFeature::RecentFocus => self.recent_focus,
-            LabFeature::SwipeSwitch => self.swipe_switch,
-            LabFeature::EmptyWorkspaceFocus => self.empty_workspace_focus,
-            LabFeature::FloatFollowsDisplay => self.float_follows_display,
-            LabFeature::WorkspaceSteps => self.workspace_steps,
-            LabFeature::FourFingerSwipe => self.four_finger_swipe,
-            LabFeature::SingleWindowHeight => self.single_window_height,
-            LabFeature::RouteAllWindows => self.route_all_windows,
-            LabFeature::MenuBarIconStyle => self.menu_bar_icon_style,
-            LabFeature::FocusFollowsMouse => self.focus_follows_mouse,
-            LabFeature::WindowOverlay => self.window_overlay,
-            LabFeature::CommandTab => self.command_tab,
-        }
-    }
-
-    const fn slot_mut(&mut self, feature: LabFeature) -> &mut Option<bool> {
-        match feature {
-            LabFeature::Scratchpad => &mut self.scratchpad,
-            LabFeature::Activity => &mut self.activity,
-            LabFeature::PortraitEdgeRows => &mut self.portrait_edge_rows,
-            LabFeature::PhysicalDisplays => &mut self.physical_displays,
-            LabFeature::RecentFocus => &mut self.recent_focus,
-            LabFeature::SwipeSwitch => &mut self.swipe_switch,
-            LabFeature::EmptyWorkspaceFocus => &mut self.empty_workspace_focus,
-            LabFeature::FloatFollowsDisplay => &mut self.float_follows_display,
-            LabFeature::WorkspaceSteps => &mut self.workspace_steps,
-            LabFeature::FourFingerSwipe => &mut self.four_finger_swipe,
-            LabFeature::SingleWindowHeight => &mut self.single_window_height,
-            LabFeature::RouteAllWindows => &mut self.route_all_windows,
-            LabFeature::MenuBarIconStyle => &mut self.menu_bar_icon_style,
-            LabFeature::FocusFollowsMouse => &mut self.focus_follows_mouse,
-            LabFeature::WindowOverlay => &mut self.window_overlay,
-            LabFeature::CommandTab => &mut self.command_tab,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -191,9 +78,19 @@ pub(crate) struct SettingsDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trackpad_swipe: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trackpad_swipe_fingers: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trackpad_swipe_threshold: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trackpad_swipe_suppress_scroll: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub menu_bar_icon: Option<MenuBarIcon>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_on_builtin_display: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_display_workspaces: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_new_windows: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_window_max_width: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -242,8 +139,13 @@ impl SettingsDoc {
             && self.update_channel.is_none()
             && self.mouse_follows_focus.is_none()
             && self.trackpad_swipe.is_none()
+            && self.trackpad_swipe_fingers.is_none()
+            && self.trackpad_swipe_threshold.is_none()
+            && self.trackpad_swipe_suppress_scroll.is_none()
             && self.menu_bar_icon.is_none()
             && self.pause_on_builtin_display.is_none()
+            && self.per_display_workspaces.is_none()
+            && self.float_new_windows.is_none()
             && self.single_window_max_width.is_none()
             && self.single_window_max_height.is_none()
             && self.workspace_order.is_none()
@@ -342,20 +244,37 @@ impl SettingsDoc {
         self.mouse_follows_focus.unwrap_or_default()
     }
 
-    /// The file's `trackpad_swipe`, `true` while unset. Swipes follow it only with
-    /// `[labs] swipe_switch` on; `config get` and `config show` report the file's value either way.
+    /// The file's `trackpad_swipe`, `true` while unset.
     pub(crate) fn effective_trackpad_swipe(&self) -> bool {
         self.trackpad_swipe.unwrap_or(true)
     }
 
-    /// The file's `menu_bar_icon`, `full` while unset. The menu bar follows it only with
-    /// `[labs] menu_bar_icon_style` on; `config get` and `config show` report the file's value.
+    pub(crate) fn effective_trackpad_swipe_threshold(&self) -> u8 {
+        self.trackpad_swipe_threshold
+            .and_then(|value| SwipeThreshold::check(value).ok())
+            .unwrap_or_default()
+            .percent()
+    }
+
+    pub(crate) fn effective_trackpad_swipe_suppress_scroll(&self) -> bool {
+        self.trackpad_swipe_suppress_scroll.unwrap_or(true)
+    }
+
+    /// The file's `menu_bar_icon`, `full` while unset.
     pub(crate) fn effective_menu_bar_icon(&self) -> MenuBarIcon {
         self.menu_bar_icon.unwrap_or_default()
     }
 
     pub(crate) fn effective_pause_on_builtin_display(&self) -> bool {
         self.pause_on_builtin_display.unwrap_or(false)
+    }
+
+    pub(crate) fn effective_per_display_workspaces(&self) -> bool {
+        self.per_display_workspaces.unwrap_or(false)
+    }
+
+    pub(crate) fn effective_float_new_windows(&self) -> bool {
+        self.float_new_windows.unwrap_or(false)
     }
 }
 
@@ -380,7 +299,10 @@ pub(crate) struct RuleDoc {
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceDoc {
     pub workspace: WorkspaceId,
-    pub monitor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<WorkspaceLaunch>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -392,8 +314,13 @@ pub(crate) struct EffectiveSettings {
     pub update_channel: &'static str,
     pub mouse_follows_focus: &'static str,
     pub trackpad_swipe: bool,
+    pub trackpad_swipe_fingers: u8,
+    pub trackpad_swipe_threshold: u8,
+    pub trackpad_swipe_suppress_scroll: bool,
     pub menu_bar_icon: &'static str,
     pub pause_on_builtin_display: bool,
+    pub per_display_workspaces: bool,
+    pub float_new_windows: bool,
     pub single_window_max_width: i32,
     pub single_window_max_height: i32,
     pub workspace_order: Vec<WorkspaceId>,
@@ -480,6 +407,24 @@ impl ConfigDoc {
         toml::from_str(source).map_err(|error| format!("{}: {error}", path.display()))
     }
 
+    /// Effective finger count for workspace swipes: `settings.trackpad_swipe_fingers`, or `4`
+    /// when legacy `[labs] four_finger_swipe = true` is set without it, otherwise `3`.
+    pub(crate) fn effective_trackpad_swipe_fingers(&self) -> u8 {
+        if let Some(value) = self.settings.trackpad_swipe_fingers
+            && let Ok(fingers) = Fingers::check(value)
+        {
+            return fingers.count();
+        }
+        if self
+            .labs
+            .is_some_and(|labs| labs.four_finger_swipe == Some(true))
+        {
+            Fingers::Four.count()
+        } else {
+            Fingers::Three.count()
+        }
+    }
+
     pub(crate) fn effective_settings(&self) -> EffectiveSettings {
         let spacing = self.settings.effective_spacing();
         EffectiveSettings {
@@ -490,8 +435,15 @@ impl ConfigDoc {
             update_channel: self.settings.effective_update_channel().as_str(),
             mouse_follows_focus: self.settings.effective_mouse_follows_focus().as_str(),
             trackpad_swipe: self.settings.effective_trackpad_swipe(),
+            trackpad_swipe_fingers: self.effective_trackpad_swipe_fingers(),
+            trackpad_swipe_threshold: self.settings.effective_trackpad_swipe_threshold(),
+            trackpad_swipe_suppress_scroll: self
+                .settings
+                .effective_trackpad_swipe_suppress_scroll(),
             menu_bar_icon: self.settings.effective_menu_bar_icon().as_str(),
             pause_on_builtin_display: self.settings.effective_pause_on_builtin_display(),
+            per_display_workspaces: self.settings.effective_per_display_workspaces(),
+            float_new_windows: self.settings.effective_float_new_windows(),
             single_window_max_width: spacing.single_window_max_width,
             single_window_max_height: spacing.single_window_max_height,
             workspace_order: self.settings.workspace_order.clone().unwrap_or_default(),
@@ -517,7 +469,7 @@ impl ConfigDoc {
         let view = EffectiveConfigToml {
             version: self.version,
             settings: self.effective_settings(),
-            labs: self.labs,
+            labs: self.labs.and_then(LabsDoc::active),
             rules: &self.rules,
             workspaces: &self.workspaces,
             shortcuts: self.shortcuts.as_ref(),
@@ -557,16 +509,23 @@ impl ConfigDoc {
         let (result, removed_rules) = edit(&mut doc)?;
         if let Some(removed_rules) = removed_rules {
             let rendered = doc.render_toml()?;
-            let text = source
-                .as_deref()
-                .and_then(|source| {
-                    if removed_rules.is_empty() {
-                        return Self::merged(source, &rendered);
-                    }
-                    let trimmed = super::merge::remove_entries(source, "rules", &removed_rules)?;
-                    Self::merged(&trimmed, &rendered)
-                })
-                .unwrap_or(rendered);
+            let text = match source.as_deref() {
+                None => rendered,
+                Some(source) => {
+                    let merged = if removed_rules.is_empty() {
+                        Self::merged(source, &rendered)
+                    } else {
+                        super::merge::remove_entries(source, "rules", &removed_rules)
+                            .and_then(|trimmed| Self::merged(&trimmed, &rendered))
+                    };
+                    merged.ok_or_else(|| {
+                        format!(
+                            "refused to rewrite {} because comments and formatting could not be preserved",
+                            path.display()
+                        )
+                    })?
+                }
+            };
             if source.as_deref() != Some(text.as_str()) {
                 write_config_atomic(path, text.as_bytes())
                     .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
@@ -576,8 +535,8 @@ impl ConfigDoc {
     }
 
     /// `source` edited to hold `rendered`'s content, when that edit is valid and
-    /// reads back as exactly `rendered`; otherwise `None`, and the caller writes
-    /// `rendered` itself.
+    /// reads back as exactly `rendered`; otherwise `None`, so the caller refuses
+    /// to overwrite the file and strip its comments.
     fn merged(source: &str, rendered: &str) -> Option<String> {
         let merged = super::merge::merge_into(source, rendered)?;
         Config::parse(&merged).ok()?;
@@ -597,7 +556,14 @@ impl ConfigDoc {
         self.workspaces
             .iter()
             .find(|entry| entry.workspace == workspace)
-            .map(|entry| entry.monitor.as_str())
+            .and_then(|entry| entry.monitor.as_deref())
+    }
+
+    pub(crate) fn workspace_launch_spec(&self, workspace: WorkspaceId) -> Option<&WorkspaceLaunch> {
+        self.workspaces
+            .iter()
+            .find(|entry| entry.workspace == workspace)
+            .and_then(|entry| entry.launch.as_ref())
     }
 
     pub(crate) fn active_workspaces(&self) -> Vec<WorkspaceId> {
@@ -636,7 +602,7 @@ pub(crate) fn resolve_config_path(override_path: Option<&Path>) -> Result<PathBu
 }
 
 pub(crate) fn default_monitor_for(workspace: WorkspaceId) -> &'static str {
-    match Workspaces::default().assignment(workspace) {
+    match Workspaces::default_assignment(workspace) {
         DisplaySelector::Main => "main",
         DisplaySelector::Secondary => "secondary",
         DisplaySelector::Preferred(_) => "main",

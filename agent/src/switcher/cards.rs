@@ -1,21 +1,28 @@
-//! Desk Switcher view: obsidian glass stage, selected-window header (app name + workspace,
-//! never a window title), miniature workspace desk cards on `hud::grow::scale_tile_in`,
-//! critically damped springing focus ring, and a quiet keycap footer. Shared between the live
-//! overlay and Playground scenes.
+//! The Desk Switcher's stage: the `⌘Tab` app pill on top and, [`look::PILL_GAP`] below, one
+//! straight row of desks, each its own Liquid Glass capsule ([`look::glass`]) with its windows
+//! straight on the glass ([`look::DESK_INSET`] in, concentric with its corners) under a
+//! concentric corner badge, then, [`look::FLOAT_BREATH`] past the last desk, one round glass orb
+//! per floating window, all under one critically damped springing focus ring. No tray, no header
+//! row. The row's contents rest at [`look::DOCK_REST_OPACITY`] while Tab flicks through apps and
+//! wake (full strength, a [`look::DOCK_LIFT`] lift) under the pointer, from the arrow keys or
+//! while dragging. No footer, never a window title. Shared between the live overlay and
+//! Playground scenes.
 
 use std::collections::HashMap;
 
-use rune::{Cursor, El, Shadow, Transition, col, el, row, text, tok::motion::pair::SETTLE};
+use rune::{Cursor, El, Transition, el, row, text, tok::motion::pair::SETTLE};
 use spaceman::{
     WorkspaceId,
     app::{UiSwitcherSelection, UiSwitcherState},
-    window_mru::SwitchWindowTarget,
 };
 
 use super::{
     SwitcherOverlay,
-    layout::{CanvasLayout, CardLayout, DisplayLayout, RingTarget},
-    look, tiles,
+    drag::{DragState, ghost},
+    layout::{CardContent, CardLayout, DropTarget, FloatSection, RingTarget},
+    look,
+    pill::{StageLayout, render_pill, text_width},
+    tiles,
 };
 use crate::{apps, hud::Icons};
 
@@ -32,9 +39,55 @@ pub struct StageView<'a> {
     /// Reduce Motion: fade in place, cross-fade focus ring without travel.
     pub still: bool,
     pub icons: &'a Icons,
+    /// Sharper icons for the top row, which draws them far bigger than [`Self::icons`] covers.
+    pub pill_icons: &'a Icons,
     pub names: &'a HashMap<String, String>,
     pub hair: f32,
+    /// Dark or Light appearance.
+    pub pal: look::Palette,
     pub live: bool,
+    /// The pointer is over the desk row.
+    pub dock_hovered: bool,
+    pub drag: Option<&'a DragState>,
+    /// How tall a box the stage is centred in: it drops so the pill sits at that box's
+    /// vertical centre, as far as the desks still fit.
+    pub room: f32,
+}
+
+impl StageView<'_> {
+    /// A drag past its slop is under way.
+    pub(super) fn dragging(&self) -> bool {
+        self.drag.is_some_and(|drag| drag.moved)
+    }
+
+    /// Where the drag would land, while dragging.
+    fn drop_target(&self) -> Option<DropTarget> {
+        self.drag.filter(|drag| drag.moved)?.target
+    }
+
+    fn dock_awake(&self) -> bool {
+        self.state.in_desks || self.dock_hovered || self.dragging()
+    }
+
+    /// How far the desk row has lifted: what a point on its canvas needs to land where it shows.
+    #[must_use]
+    pub fn dock_lift(&self) -> f32 {
+        if self.dock_awake() {
+            look::DOCK_LIFT
+        } else {
+            0.0
+        }
+    }
+
+    /// The `D` filter is on and `workspace` isn't the current one.
+    pub(super) fn dims(&self, workspace: WorkspaceId) -> bool {
+        self.state.current_only && current_workspace(self) != Some(workspace)
+    }
+
+    /// The desk holding the selection.
+    fn holds_selection(&self, workspace: WorkspaceId) -> bool {
+        self.selected.is_some_and(|sel| sel.workspace == workspace)
+    }
 }
 
 /// Complete Desk Switcher stage wrapped in its entrance/exit motion.
@@ -44,190 +97,348 @@ pub fn render_stage(view: &StageView<'_>) -> El {
     } else {
         (look::EXIT, 0.0)
     };
-    let scale = if view.shown || view.still {
-        1.0
-    } else {
-        look::REST_SCALE
-    };
-    let drop = if view.shown || view.still {
-        0.0
-    } else {
-        look::ENTER_DROP
-    };
-
-    let layout = CanvasLayout::build(&view.state.snapshot, view.hair);
-    let mut stage = col()
+    let rest = view.shown || view.still;
+    let layout = StageLayout::build(view.state, view.dragging());
+    let mut stage = el()
         .key("switcher-stage")
-        .padding(look::STAGE_PAD)
-        .child(top_bar(view))
-        .child(cards_canvas(view, &layout))
-        .child(footer(view.hair));
-
-    stage = look::glass(stage, view.hair);
-    if view.live {
-        stage = stage
-            .hit()
-            .on_background_press(|_: &mut SwitcherOverlay| {});
+        .size(layout.width, layout.height)
+        .child(render_pill(view, &layout))
+        .child(render_dock(view, &layout));
+    if let Some(drag) = view.drag.filter(|drag| drag.moved) {
+        stage = stage.child(ghost(view, drag, layout.width));
     }
     if view.fresh {
         stage = stage.instant_changes();
     }
-
     row()
         .key("switcher-slot")
         .center()
+        .pt(layout.centring_lift(view.room))
         .opacity(opacity)
         .opacity_motion(spring)
-        .scale(scale)
+        .scale(if rest { 1.0 } else { look::REST_SCALE })
         .scale_motion(spring)
-        .offset(0.0, drop)
+        .offset(0.0, if rest { 0.0 } else { look::ENTER_DROP })
         .offset_motion(spring)
         .child(stage)
 }
 
-/// Selected app icon + app name + workspace badge (never a window title!), plus the backtick
-/// filter pill when `current_only` is active.
-fn top_bar(view: &StageView<'_>) -> El {
-    let info = selected_summary(view);
-    let mut left = row().key("switcher-title").gap(7.0).center_y();
-    if let Some(bundle) = &info.bundle {
-        left = left.child(app_icon(view.icons, bundle, 18.0));
-    }
-    let mut labels = row().key("switcher-labels").gap(5.0).center_y().child(
-        text(&info.primary)
-            .key("switcher-primary")
-            .font(look::selected_app_style())
-            .color(look::text()),
-    );
-    if let Some(secondary) = &info.secondary {
-        labels = labels
-            .child(
-                text("·")
-                    .key("switcher-sep")
-                    .font(look::selected_meta_style())
-                    .color(look::faint()),
-            )
-            .child(
-                text(secondary)
-                    .key("switcher-secondary")
-                    .font(look::selected_meta_style())
-                    .color(look::quiet()),
-            );
-    }
-    left = left.child(labels);
+/// Lifts `element` with the waking desk row.
+fn lifted(view: &StageView<'_>, element: El) -> El {
+    element
+        .offset(0.0, -view.dock_lift())
+        .offset_motion(look::WAKE)
+}
 
-    let filter_pill = view.state.current_only.then(|| {
-        let label = current_workspace(view).map_or_else(
-            || "Current workspace only".to_owned(),
-            |ws| format!("Workspace {ws} only"),
+/// The desk row: no glass of its own, only the box the pointer wakes. Its glass capsules and
+/// orbs come first, then one layer of everything drawn over the glass.
+fn render_dock(view: &StageView<'_>, stage: &StageLayout) -> El {
+    let [x, y, w, h] = stage.dock;
+    let layout = &stage.canvas;
+    let mut dock = el().key("switcher-dock").absolute(x, y).size(w, h);
+    if view.live {
+        dock = dock
+            .hit()
+            .on_background_press(|_: &mut SwitcherOverlay| {})
+            .on_hover_change(|overlay: &mut SwitcherOverlay, inside, _| {
+                overlay.on_dock_hover(inside);
+            });
+    }
+    for card in &layout.cards {
+        dock = dock.child(desk_glass(view, card));
+    }
+    if let Some(floats) = &layout.floats {
+        dock = dock.children(orb_glass(view, floats));
+    }
+    dock.child(ink(view, stage))
+}
+
+/// Everything drawn over the glass, in canvas space: desk tints and drop highlights, empty
+/// desks' numerals, every window, the corner badges and the focus ring.
+fn ink(view: &StageView<'_>, stage: &StageLayout) -> El {
+    let layout = &stage.canvas;
+    let mut ink = el()
+        .key("switcher-dock-ink")
+        .absolute(0.0, 0.0)
+        .size(layout.width, layout.height)
+        .opacity(if view.dock_awake() {
+            1.0
+        } else {
+            look::DOCK_REST_OPACITY
+        })
+        .opacity_motion(look::WAKE);
+    for card in &layout.cards {
+        ink = ink.children(desk_ink(view, card));
+    }
+    if let Some(floats) = &layout.floats {
+        ink = ink.children(orb_ink(view, floats));
+    }
+    // Windows are the layer's own children, keyed by window, so one that moves to another desk,
+    // or floats, flies there.
+    for card in &layout.cards {
+        ink = ink.children(tiles::windows(view, card, stage));
+    }
+    if let Some(floats) = &layout.floats {
+        ink = ink.children(tiles::floats(view, floats, stage));
+    }
+    for card in &layout.cards {
+        ink = ink.children(badge(view, card));
+    }
+    if let Some(selection) = view.selected
+        && let Some(ring) = layout
+            .focus_ring_for(selection)
+            .or_else(|| layout.screen_ring_for(selection.workspace))
+    {
+        ink = ink.child(focus_ring(view, ring, selection));
+    }
+    lifted(view, ink)
+}
+
+/// A desk's own Liquid Glass capsule; an empty one is a target in itself.
+fn desk_glass(view: &StageView<'_>, card: &CardLayout) -> El {
+    let ws = card.workspace;
+    let wk = ws.unique_key();
+    let [sx, sy, sw, sh] = card.screen;
+    let mut desk = look::glass(
+        el().key(format!("desk-{wk}"))
+            .absolute(sx, sy)
+            .size(sw, sh)
+            .opacity(if view.dims(ws) { 0.38 } else { 1.0 })
+            .opacity_motion(look::HOVER),
+        look::DESK_RADIUS,
+        view.hair,
+        view.pal,
+        view.live,
+    );
+    if matches!(card.content, CardContent::Empty) {
+        let selection = UiSwitcherSelection {
+            workspace: ws,
+            target: None,
+        };
+        desk = wire_press(
+            desk,
+            view.live,
+            selection,
+            format!("Switch to empty workspace {ws}"),
         );
+    } else {
+        desk = desk.a11y_hidden();
+    }
+    lifted(view, desk)
+}
+
+/// What a desk shows over its glass: the faint light of the desk holding the selection, or a
+/// drag's highlight, and an empty desk's quiet numeral.
+fn desk_ink(view: &StageView<'_>, card: &CardLayout) -> Vec<El> {
+    let ws = card.workspace;
+    let wk = ws.unique_key();
+    let pal = view.pal;
+    let [sx, sy, sw, sh] = card.screen;
+    let opacity = if view.dims(ws) { 0.38 } else { 1.0 };
+    let hot = view.drop_target() == Some(DropTarget::Desk(ws));
+    let lit = view.holds_selection(ws) && !view.dragging();
+    let mut out = Vec::new();
+    if hot || lit {
+        let mut light = el()
+            .key(format!("desk-light-{wk}"))
+            .absolute(sx, sy)
+            .size(sw, sh)
+            .radius(look::DESK_RADIUS)
+            .continuous_corners()
+            .a11y_hidden();
+        light = if hot {
+            let (fill, stroke) = pal.hot();
+            light.fill(fill).border(1.5, stroke)
+        } else {
+            light.fill(pal.desk_tint())
+        };
+        out.push(light.transition(Transition::opacity().springs(SETTLE)));
+    }
+    if matches!(card.content, CardContent::Empty) {
+        out.push(
+            row()
+                .key(format!("desk-empty-{wk}"))
+                .absolute(sx, sy)
+                .size(sw, sh)
+                .center()
+                .opacity(opacity)
+                .a11y_hidden()
+                .child(
+                    text(ws.to_string())
+                        .key(format!("desk-empty-num-{wk}"))
+                        .font(look::empty_numeral_style())
+                        .color(pal.empty_numeral()),
+                ),
+        );
+    }
+    out
+}
+
+/// An occupied desk's workspace badge, centred on the capsule's corner arc centre, over its
+/// corner tile: solid on the desk holding the selection, soft frost elsewhere. A two-character
+/// label widens it into a pill from the same left cap.
+fn badge(view: &StageView<'_>, card: &CardLayout) -> Option<El> {
+    if matches!(card.content, CardContent::Empty) {
+        return None;
+    }
+    let ws = card.workspace;
+    let wk = ws.unique_key();
+    let label = ws.to_string();
+    let active = view.holds_selection(ws);
+    let (fill, ink) = view.pal.badge(active);
+    let style = look::badge_style(active);
+    let width = if label.chars().count() > 1 {
+        (text_width(&label, style.size, style.weight) + 2.0 * look::BADGE_PAD_X).max(look::BADGE_D)
+    } else {
+        look::BADGE_D
+    };
+    let (x, y) = card.badge_origin();
+    Some(
         row()
-            .key("switcher-filter")
-            .h(20.0)
-            .px(8.0)
-            .radius(6.0)
-            .fill(look::white(0.10))
-            .border(view.hair, look::white(0.18))
-            .center_y()
+            .key(format!("desk-badge-{wk}"))
+            .absolute(x, y)
+            .size(width, look::BADGE_D)
+            .radius(look::BADGE_R)
+            .fill(fill)
+            .center()
+            .opacity(if view.dims(ws) { 0.38 } else { 1.0 })
+            .a11y_hidden()
             .child(
                 text(label)
-                    .key("switcher-filter-text")
-                    .font(look::filter_pill_style())
-                    .color(look::text()),
-            )
-    });
-
-    row()
-        .key("switcher-top")
-        .w_full()
-        .h(22.0)
-        .mb(14.0)
-        .center_y()
-        .child(left)
-        .child(el().key("switcher-top-spacer").grow(1.0))
-        .children(filter_pill)
+                    .key(format!("desk-badge-num-{wk}"))
+                    .font(style)
+                    .color(ink),
+            ),
+    )
 }
 
-struct SelectedSummary {
-    bundle: Option<String>,
-    primary: String,
-    secondary: Option<String>,
-}
-
-fn selected_summary(view: &StageView<'_>) -> SelectedSummary {
-    let Some(selection) = view.selected else {
-        return SelectedSummary {
-            bundle: None,
-            primary: "No open windows".to_owned(),
-            secondary: None,
-        };
+/// Every round glass orb past the desks: one per float, the `+N`, or a drag's drop orb.
+fn orb_glass(view: &StageView<'_>, floats: &FloatSection) -> Vec<El> {
+    let orb = |key: String, [x, y, w, h]: [f32; 4]| {
+        lifted(
+            view,
+            look::glass(
+                el().key(key).absolute(x, y).size(w, h).a11y_hidden(),
+                look::ORB_RADIUS,
+                view.hair,
+                view.pal,
+                view.live,
+            ),
+        )
     };
-    let ws = selection.workspace;
-    let Some(target) = selection.target else {
-        return SelectedSummary {
-            bundle: None,
-            primary: format!("Workspace {ws}"),
-            secondary: Some("Empty".to_owned()),
-        };
-    };
-
-    let (bundle, kind) = find_window_meta(view, ws, target);
-    let app_name = bundle.as_deref().map_or_else(
-        || format!("Workspace {ws}"),
-        |id| {
-            view.names
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| apps::fallback_name(id))
-        },
-    );
-    let secondary = match kind {
-        Some(tag) => Some(format!("Workspace {ws} · {tag}")),
-        None => Some(format!("Workspace {ws}")),
-    };
-    SelectedSummary {
-        bundle,
-        primary: app_name,
-        secondary,
-    }
-}
-
-fn find_window_meta(
-    view: &StageView<'_>,
-    workspace: WorkspaceId,
-    target: SwitchWindowTarget,
-) -> (Option<String>, Option<&'static str>) {
-    for display in &view.state.snapshot.displays {
-        for entry in &display.workspaces {
-            if entry.workspace != workspace {
-                continue;
-            }
-            match target {
-                SwitchWindowTarget::Slot(slot) => {
-                    if let Some(tile) = entry.tiles.iter().find(|t| t.tile.key == slot.0) {
-                        let tag = entry.fullscreen.then_some("Fullscreen");
-                        return (tile.tile.bundle.clone(), tag);
-                    }
-                }
-                SwitchWindowTarget::Window(window_id) => {
-                    if let Some(float) = entry.floating.iter().find(|f| f.window_id == window_id) {
-                        return (float.bundle.clone(), Some("Floating"));
-                    }
-                }
-            }
-        }
-    }
-    let from_recent = view
-        .state
-        .snapshot
-        .recent
+    let mut out: Vec<El> = floats
+        .orbs
         .iter()
-        .find(|w| w.workspace == workspace && w.target == target)
-        .and_then(|w| w.bundle.clone());
-    (from_recent, None)
+        .map(|float| {
+            let ws = float.workspace;
+            orb(format!("orb-{}", float.window_id), float.rect)
+                .opacity(if view.dims(ws) { 0.38 } else { 1.0 })
+                .opacity_motion(look::HOVER)
+        })
+        .collect();
+    if let Some((rect, _)) = floats.more {
+        out.push(orb("orb-more".to_owned(), rect));
+    }
+    if let Some(rect) = floats.pocket {
+        out.push(
+            orb("orb-drop".to_owned(), rect)
+                .label("Float")
+                .transition(Transition::opacity().springs(SETTLE)),
+        );
+    }
+    out
 }
 
-fn current_workspace(view: &StageView<'_>) -> Option<WorkspaceId> {
+/// What the orbs show over their glass: a drag's highlight on each, the `+N`, and the drop
+/// orb's float glyph.
+fn orb_ink(view: &StageView<'_>, floats: &FloatSection) -> Vec<El> {
+    let pal = view.pal;
+    let hot = view.drop_target() == Some(DropTarget::Float);
+    let mut out = Vec::new();
+    if hot {
+        let (fill, stroke) = pal.hot();
+        let rects = floats
+            .orbs
+            .iter()
+            .map(|float| float.rect)
+            .chain(floats.more.map(|(rect, _)| rect))
+            .chain(floats.pocket);
+        out.extend(rects.enumerate().map(|(index, [x, y, w, h])| {
+            el().key(format!("orb-hot-{index}"))
+                .absolute(x, y)
+                .size(w, h)
+                .radius(look::ORB_RADIUS)
+                .fill(fill)
+                .border(1.5, stroke)
+                .a11y_hidden()
+        }));
+    }
+    if let Some(([x, y, w, h], count)) = floats.more {
+        out.push(
+            row()
+                .key("orb-more-label")
+                .absolute(x, y)
+                .size(w, h)
+                .center()
+                .a11y_hidden()
+                .child(
+                    text(format!("+{count}"))
+                        .key("orb-more-num")
+                        .font(look::more_style())
+                        .color(pal.quiet()),
+                ),
+        );
+    }
+    if let Some([x, y, w, h]) = floats.pocket {
+        let ink = if hot { pal.text() } else { pal.quiet() };
+        out.push(
+            row()
+                .key("orb-drop-glyph")
+                .absolute(x, y)
+                .size(w, h)
+                .center()
+                .a11y_hidden()
+                .child(tiles::float_glyph(look::FLOAT_GLYPH, ink))
+                .transition(Transition::opacity().springs(SETTLE)),
+        );
+    }
+    out
+}
+
+/// The single springing selection focus ring: a crisp highlight on the selection's own edge,
+/// above the tiles, never taking the pointer.
+fn focus_ring(view: &StageView<'_>, ring: RingTarget, selection: UiSwitcherSelection) -> El {
+    let key = if view.still {
+        format!(
+            "switcher-ring-{}-{:?}",
+            selection.workspace.unique_key(),
+            selection.target
+        )
+    } else {
+        "switcher-focus-ring".to_owned()
+    };
+    let outset = look::RING_OUTSET;
+    let mut ring_el = el()
+        .key(key)
+        .absolute(ring.x - outset, ring.y - outset)
+        .size(ring.w + 2.0 * outset, ring.h + 2.0 * outset)
+        .radius(ring.radius + outset)
+        .continuous_corners()
+        .border(look::RING_STROKE, view.pal.ring())
+        .opacity(if view.dragging() { 0.0 } else { 1.0 })
+        .opacity_motion(look::HOVER)
+        .transition(Transition::opacity().springs(SETTLE))
+        .a11y_hidden();
+    if !view.still && !view.fresh {
+        ring_el = ring_el
+            .motion(look::RING)
+            .lead(look::RING_LEAD, look::RING_TRAIL);
+    }
+    ring_el
+}
+
+/// The workspace the user is on.
+pub(super) fn current_workspace(view: &StageView<'_>) -> Option<WorkspaceId> {
     view.state
         .snapshot
         .active
@@ -236,248 +447,8 @@ fn current_workspace(view: &StageView<'_>) -> Option<WorkspaceId> {
         .or_else(|| view.state.snapshot.displays.first().and_then(|d| d.visible))
 }
 
-fn next_mru_rank(view: &StageView<'_>) -> Option<usize> {
-    let active_rank = view.state.snapshot.active.as_ref().and_then(|active| {
-        view.state
-            .snapshot
-            .recent
-            .iter()
-            .position(|window| window == active)
-    });
-    match active_rank {
-        Some(0) => (view.state.snapshot.recent.len() > 1).then_some(1),
-        _ => (!view.state.snapshot.recent.is_empty()).then_some(0),
-    }
-}
-
-fn cards_canvas(view: &StageView<'_>, layout: &CanvasLayout) -> El {
-    let mut canvas = el()
-        .key("switcher-canvas")
-        .size(layout.width, layout.height);
-
-    let next_rank = next_mru_rank(view);
-    let current_ws = current_workspace(view);
-    let active_ws = view.state.snapshot.active.as_ref().map(|w| w.workspace);
-
-    for display in &layout.displays {
-        if let Some(label_y) = display.label_y {
-            canvas = canvas.child(display_header(display, label_y, active_ws));
-        }
-        for card in &display.cards {
-            let dimmed = view.state.current_only && current_ws != Some(card.workspace);
-            canvas = canvas.child(desk_card(view, card, next_rank, dimmed));
-        }
-    }
-
-    if let Some(selection) = view.selected
-        && let Some(ring) = layout
-            .focus_ring_for(selection)
-            .or_else(|| layout.screen_ring_for(selection.workspace))
-    {
-        canvas = canvas.child(focus_ring(ring, selection, view.still));
-    }
-
-    canvas
-}
-
-fn display_header(display: &DisplayLayout, label_y: f32, active_ws: Option<WorkspaceId>) -> El {
-    let has_active = active_ws.is_some() && display.visible == active_ws;
-    let mut header = row()
-        .key(format!("display-label-{}", display.number))
-        .absolute(0.0, label_y)
-        .h(look::DISPLAY_LABEL_H)
-        .gap(6.0)
-        .center_y()
-        .child(
-            text(format!("Display {}", display.number))
-                .key(format!("display-name-{}", display.number))
-                .font(look::display_label_style())
-                .color(if has_active {
-                    look::quiet()
-                } else {
-                    look::faint()
-                }),
-        );
-    if has_active {
-        header = header.child(
-            el().key(format!("display-dot-{}", display.number))
-                .size(4.5, 4.5)
-                .radius(2.25)
-                .fill(look::white(0.55)),
-        );
-    }
-    header
-}
-
-fn desk_card(
-    view: &StageView<'_>,
-    card: &CardLayout,
-    next_rank: Option<usize>,
-    dimmed: bool,
-) -> El {
-    let selected_here = view
-        .selected
-        .is_some_and(|sel| sel.workspace == card.workspace);
-
-    let mut group = el()
-        .key(format!("card-{}", card.workspace))
-        .absolute(card.x, card.y)
-        .size(card.width, card.total_h)
-        .opacity(if dimmed { 0.38 } else { 1.0 })
-        .opacity_motion(look::HOVER)
-        .child(card_header(view, card, selected_here))
-        .child(tiles::desk_screen(view, card, selected_here, next_rank));
-
-    for float in &card.floats {
-        group = group.child(tiles::float_chip(view, card.workspace, float, next_rank));
-    }
-
-    group
-}
-
-fn card_header(view: &StageView<'_>, card: &CardLayout, selected_here: bool) -> El {
-    let (badge_fill, badge_ink) = if selected_here {
-        (look::text(), look::ink_on_bright())
-    } else if card.visible {
-        (look::white(0.14), look::text())
-    } else {
-        (look::white(0.06), look::quiet())
-    };
-    let badge = row()
-        .key(format!("ws-badge-{}", card.workspace))
-        .h(18.0)
-        .min_w(20.0)
-        .px(6.0)
-        .radius(5.0)
-        .fill(badge_fill)
-        .center()
-        .child(
-            text(card.workspace.to_string())
-                .key(format!("ws-num-{}", card.workspace))
-                .font(look::ws_badge_style(selected_here))
-                .color(badge_ink),
-        );
-
-    let mut cues = row()
-        .key(format!("ws-cues-{}", card.workspace))
-        .gap(5.0)
-        .center_y();
-    if card.fullscreen {
-        cues = cues.child(tiles::fullscreen_glyph(view.hair, selected_here));
-    }
-    if card.visible {
-        cues = cues.child(
-            el().key(format!("ws-vis-{}", card.workspace))
-                .size(5.0, 5.0)
-                .radius(2.5)
-                .fill(look::white(if selected_here { 0.85 } else { 0.50 })),
-        );
-    }
-
-    row()
-        .key(format!("ws-head-{}", card.workspace))
-        .absolute(0.0, 0.0)
-        .size(card.width, look::HEADER_H)
-        .px(1.0)
-        .center_y()
-        .child(badge)
-        .child(el().key(format!("ws-sp-{}", card.workspace)).grow(1.0))
-        .child(cues)
-}
-
-/// The single springing selection focus ring, rendered above tiles with zero pointer capture so
-/// clicks and hover pass cleanly to the targets underneath.
-fn focus_ring(ring: RingTarget, selection: UiSwitcherSelection, still: bool) -> El {
-    let key = if still {
-        format!(
-            "switcher-ring-{}-{:?}",
-            selection.workspace, selection.target
-        )
-    } else {
-        "switcher-focus-ring".to_owned()
-    };
-    let outset = look::RING_OUTSET;
-    let glow = Shadow {
-        y: 0.0,
-        blur: 10.0,
-        spread: 0.0,
-        color: look::white(0.18),
-        ..Shadow::default()
-    };
-    let mut el = el()
-        .key(key)
-        .absolute(ring.x - outset, ring.y - outset)
-        .size(ring.w + 2.0 * outset, ring.h + 2.0 * outset)
-        .radius(ring.radius + outset)
-        .border(look::RING_STROKE, look::ring_stroke())
-        .box_shadow(glow)
-        .transition(Transition::opacity().springs(SETTLE))
-        .a11y_hidden();
-    if !still {
-        el = el
-            .motion(look::RING)
-            .lead(look::RING_LEAD, look::RING_TRAIL);
-    }
-    el
-}
-
-fn footer(hair: f32) -> El {
-    let hint = |key_id: &str, keycap: &str, label: &str| {
-        row()
-            .key(key_id)
-            .gap(5.0)
-            .center_y()
-            .child(
-                row()
-                    .key(format!("{key_id}-cap"))
-                    .h(17.0)
-                    .min_w(18.0)
-                    .px(5.0)
-                    .radius(4.0)
-                    .fill(look::white(0.075))
-                    .border(hair, look::white(0.14))
-                    .center()
-                    .child(
-                        text(keycap)
-                            .key(format!("{key_id}-k"))
-                            .font(look::keycap_style())
-                            .color(look::quiet()),
-                    ),
-            )
-            .child(
-                text(label)
-                    .key(format!("{key_id}-l"))
-                    .font(look::hint_style())
-                    .color(look::faint()),
-            )
-    };
-
-    col()
-        .key("switcher-footer-wrap")
-        .w_full()
-        .mt(14.0)
-        .gap(10.0)
-        .child(
-            el().key("switcher-footer-rule")
-                .w_full()
-                .h(hair)
-                .fill(look::white(0.08)),
-        )
-        .child(
-            row()
-                .key("switcher-footer")
-                .w_full()
-                .gap(14.0)
-                .center_y()
-                .child(hint("hint-tab", "Tab", "cycle"))
-                .child(hint("hint-desk", "←→", "desks"))
-                .child(hint("hint-bring", "M", "bring here"))
-                .child(hint("hint-filter", "`", "this desk"))
-                .child(hint("hint-esc", "Esc", "cancel")),
-        )
-}
-
-pub(super) fn wire_target(
+/// A target that only hovers and presses: an empty desk.
+pub(super) fn wire_press(
     element: El,
     live: bool,
     selection: UiSwitcherSelection,
@@ -497,22 +468,17 @@ pub(super) fn wire_target(
         })
 }
 
-pub(super) fn tile_a11y_label(
-    view: &StageView<'_>,
-    bundle: Option<&str>,
-    workspace: WorkspaceId,
-) -> String {
-    match bundle {
-        Some(bundle) => {
-            let name = view
-                .names
+/// The app's display name (never a window title).
+pub(super) fn app_name(view: &StageView<'_>, bundle: Option<&str>) -> String {
+    bundle.map_or_else(
+        || "Window".to_owned(),
+        |bundle| {
+            view.names
                 .get(bundle)
                 .cloned()
-                .unwrap_or_else(|| apps::fallback_name(bundle));
-            format!("Switch to {name} on workspace {workspace}")
-        }
-        None => format!("Switch to workspace {workspace}"),
-    }
+                .unwrap_or_else(|| apps::fallback_name(bundle))
+        },
+    )
 }
 
 pub(super) fn app_icon(icons: &Icons, bundle: &str, size: f32) -> El {
@@ -526,12 +492,13 @@ pub(super) fn app_icon(icons: &Icons, bundle: &str, size: f32) -> El {
                 .map(String::from)
                 .unwrap_or_default();
             base.radius(size * 0.24)
-                .fill(look::white(0.16))
+                .continuous_corners()
+                .fill(rune::oklch(0.62, 0.02, 255.0))
                 .center()
                 .child(
                     text(initial)
                         .font(rune::TextStyle::new((size * 0.58).max(7.0), 600.0))
-                        .color(look::text()),
+                        .color(look::white(0.95)),
                 )
         }
     }

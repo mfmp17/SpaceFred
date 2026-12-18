@@ -39,7 +39,10 @@ enum SettleFocus {
     /// The press went to the focused window: focus stays with its tabs.
     Remaining,
     /// Keying the source moved focus off this window (#597): it gets it back.
-    HandBack(crate::PhysicalWindowId),
+    HandBack {
+        window: crate::PhysicalWindowId,
+        shown: Option<(crate::PhysicalWindowId, WorkspaceId)>,
+    },
     /// Keying moved focus off nothing reported: leave it alone.
     Keep,
 }
@@ -48,6 +51,9 @@ enum SettleFocus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Keyed {
     left: Option<crate::PhysicalWindowId>,
+    /// Live `shown_focus` for `left` before keying the source, so handing focus
+    /// back to a pinned or unmanaged window restores its display workspace.
+    left_shown: Option<(crate::PhysicalWindowId, WorkspaceId)>,
     /// The window was parked on a hidden workspace and keyed under a
     /// departure guard, without a focus request.
     parked: bool,
@@ -81,7 +87,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         follow: bool,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         self.ensure_managed_workspace(target)?;
         // Capture who had focus when the command arrived, before waiting for an
         // earlier detach whose settlement may switch workspaces or focus the
@@ -117,7 +123,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 log_event!("move tab: {window:?} has no tab to detach; moving the window");
                 // Keyed only for the press: hand focus back and move the
                 // window the way `move` moves one that is not focused.
-                let keyed = keyed.map(|keyed| self.hand_back_keyed(keyed, &window));
+                let keyed = keyed.map(|keyed| self.hand_back_keyed(keyed, &window, &outputs));
                 if keyed.is_none() && self.current_focus().as_ref() == Some(&window) {
                     if follow {
                         self.move_focused_follow(target, outputs, cancelled)
@@ -151,17 +157,22 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
             macos::TabDetachResult::Error(error) => {
                 if let Some(keyed) = keyed {
-                    self.hand_back_keyed(keyed, &window);
+                    self.hand_back_keyed(keyed, &window, &outputs);
                 }
-                Err(format!("Move Tab to New Window failed: {error}"))
+                Err(format!("Move Tab to New Window failed: {error}").into())
             }
             macos::TabDetachResult::Detached => {
                 log_event!("move tab: detached a tab of {window:?} for workspace {target}");
                 let settle_focus = match keyed {
                     None => SettleFocus::Remaining,
                     Some(Keyed {
-                        left: Some(left), ..
-                    }) => SettleFocus::HandBack(left),
+                        left: Some(left),
+                        left_shown,
+                        ..
+                    }) => SettleFocus::HandBack {
+                        window: left,
+                        shown: left_shown,
+                    },
                     Some(Keyed { left: None, .. }) => SettleFocus::Keep,
                 };
                 self.tab_detach = Some(PendingTabDetach {
@@ -208,10 +219,16 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
             return Ok(None);
         }
+        let left_shown = self
+            .focus
+            .live_shown_focus()
+            .filter(|(shown, _)| effective.as_ref() == Some(shown))
+            .cloned();
         if self.is_visible(source, outputs) {
             if self.request_focus(window, [reported, effective.clone()]) {
                 return Ok(Some(Keyed {
                     left: effective,
+                    left_shown,
                     parked: false,
                 }));
             }
@@ -219,6 +236,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             self.guard_departure(Some(window.clone()), Some(window.app.clone()));
             return Ok(Some(Keyed {
                 left: effective,
+                left_shown,
                 parked: true,
             }));
         }
@@ -226,12 +244,45 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     /// Undoes `key_window_for_detach` when the press detached nothing.
-    fn hand_back_keyed(&mut self, keyed: Keyed, window: &crate::PhysicalWindowId) {
+    fn hand_back_keyed(
+        &mut self,
+        keyed: Keyed,
+        window: &crate::PhysicalWindowId,
+        outputs: &macos::DisplayOutputs,
+    ) {
         if keyed.parked {
             self.clear_suppressed_focus();
         }
-        if let Some(left) = keyed.left {
-            let _: bool = self.request_focus(&left, [Some(window.clone())]);
+        if let Some(left) = keyed.left
+            && self.request_focus(&left, [Some(window.clone())])
+        {
+            self.restore_hand_back_shown_focus(&left, keyed.left_shown, outputs);
+        }
+    }
+
+    /// Restores prior `shown_focus` when handing focus back to a pinned or unmanaged window,
+    /// because `request_focus` only records owned windows that follow their workspace.
+    fn restore_hand_back_shown_focus(
+        &mut self,
+        left: &crate::PhysicalWindowId,
+        left_shown: Option<(crate::PhysicalWindowId, WorkspaceId)>,
+        outputs: &macos::DisplayOutputs,
+    ) {
+        if !self.stays_on_screen(left) && self.workspaces.workspace_of_any(left).is_some() {
+            return;
+        }
+        if let Some((shown_window, shown_workspace)) = left_shown
+            && shown_window == *left
+        {
+            if self.stays_on_screen(left) {
+                self.note_requested_shown_focus(left, shown_workspace, outputs);
+            } else {
+                self.focus.note_shown_focus(shown_window, shown_workspace);
+            }
+        } else if let Some(home) = self.workspaces.workspace_of_any(left) {
+            self.note_requested_shown_focus(left, home, outputs);
+        } else {
+            self.focus.forget_shown_focus();
         }
     }
 
@@ -245,7 +296,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<Option<(crate::PhysicalWindowId, crate::PhysicalWindowId)>, String> {
+    ) -> Result<Option<(crate::PhysicalWindowId, crate::PhysicalWindowId)>, WorkerError> {
         let mut was_cancelled = false;
         while let Some(pending) = self.tab_detach.as_ref() {
             let expires_at = pending.expires_at;
@@ -398,10 +449,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
 
     /// Per-window evidence about `window` on `workspace`, which no longer owns it.
     fn forget_window_state(&mut self, workspace: WorkspaceId, window: &crate::PhysicalWindowId) {
-        self.constrained[workspace.index()].remove(window);
-        self.applied[workspace.index()].remove(window);
-        self.apply_attempts[workspace.index()].remove(window);
+        self.frame_state[workspace.index()].remove_window(window);
         self.minimum_sizes.remove(window);
+        self.space_transition.departed_layouts.forget_window(window);
     }
 
     /// At the end of a cycle: hands focus where `move-tab` promised once the
@@ -412,7 +462,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         mut status: CycleStatus,
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let Some(pending) = self.tab_detach.take() else {
             return Ok(status);
         };
@@ -448,6 +498,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             log_event!("move tab: {detached:?} did not reach workspace {target}");
             return Ok(status);
         }
+        self.cycle_cues_cache = None;
         // Routing already put it on the target's display, parked there if the target is hidden.
         let target_visible = self.is_visible(target, outputs);
         if pending.follow && !target_visible {
@@ -462,20 +513,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             )?;
             status.failed += failed;
         } else {
-            let focus = match (pending.follow, &pending.settle_focus) {
-                (true, _) => Some(&detached),
-                (false, SettleFocus::Remaining) => Some(&remaining),
-                (false, SettleFocus::HandBack(left)) => Some(left),
-                (false, SettleFocus::Keep) => None,
+            let (focus, hand_back_shown) = match (pending.follow, &pending.settle_focus) {
+                (true, _) => (Some(&detached), None),
+                (false, SettleFocus::Remaining) => (Some(&remaining), None),
+                (false, SettleFocus::HandBack { window, shown }) => (Some(window), shown.clone()),
+                (false, SettleFocus::Keep) => (None, None),
             };
+            let is_hand_back =
+                !pending.follow && matches!(pending.settle_focus, SettleFocus::HandBack { .. });
             // Handing focus back leaves the window keyed for the press behind
             // too; it may still be reported while the request is in flight.
-            let keyed = (!pending.follow
-                && matches!(pending.settle_focus, SettleFocus::HandBack(_)))
-            .then(|| pending.source_window.clone());
+            let keyed = is_hand_back.then(|| pending.source_window.clone());
             let reported = self.backend.focused_window();
+            let mut refocused = false;
             match focus {
                 Some(focus) if self.request_focus(focus, [reported, keyed]) => {
+                    refocused = true;
+                    if is_hand_back {
+                        self.restore_hand_back_shown_focus(focus, hand_back_shown, outputs);
+                    }
                     if pending.follow {
                         self.record_focused_workspace(target);
                         // The pointer follows the tab the command sent and
@@ -498,6 +554,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             if !target_visible {
                 // Focus follow must not chase the parked tab back to its workspace.
                 self.guard_departure(Some(detached.clone()), Some(detached.app.clone()));
+            }
+            if refocused {
+                let visible = self.visible_workspaces(outputs);
+                status.menu = self.workspace_menu(&visible, outputs).into_boxed_slice();
             }
         }
         self.persist_workspace_state_if_changed()?;

@@ -10,10 +10,13 @@
 //! | `Open`   | the switcher | on             | `⌘` up: commit; `Esc`, a hold or a tap timeout: cancel |
 //!
 //! A quick tap never shows anything: it goes straight to the most recent window other than the
-//! focused one, in one `switch-target`. While open, `Tab` / `⇧Tab` step through the windows most
-//! recent first, `\`` keeps only the current workspace's, `←/→` (`H`/`L`) move between
-//! workspaces, `↑/↓` (`K`/`J`) between one workspace's windows, `1`-`9` pick a workspace, `M`
-//! brings the window to the current workspace, `Q` quits its app and `⇧H` hides it.
+//! focused one, in one `switch-target`. While open, `Tab` / `⇧Tab` step through the apps most
+//! recent first (each at its most recent window), `\`` / `⇧\`` through the selected app's
+//! windows, `D` keeps only the current workspace's, `←/→` (`H`/`L`) move between workspaces,
+//! `↓` (`J`) moves into the desk tray and then between one workspace's windows, `↑` (`K`) back
+//! to the apps, `1`-`9` pick a workspace, `M` brings the window to the current workspace, `F`
+//! floats or tiles it in place, `Q` quits its app and `⇧H` hides it. A pointer drop moves a
+//! window to another workspace, or floats or tiles it, and the switcher stays open on it.
 
 use std::time::{Duration, Instant};
 
@@ -29,21 +32,25 @@ const SAME_PRESS: Duration = Duration::from_millis(30);
 pub struct Choice {
     pub workspace: WorkspaceId,
     pub target: SwitchWindowTarget,
-    /// Its app, for `Q` and `⇧H`.
+    /// Its app, for `Q` and `⇧H`, and the app it groups under.
     pub bundle: Option<String>,
+    /// Its window number: the selection follows it when a move or float changes its target.
+    pub window: u32,
 }
 
 /// What one session chooses from, read once as it starts.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Choices {
-    /// Managed windows, most recently focused first.
+    /// Managed windows, most recently focused first, then the ones never focused.
     pub windows: Vec<Choice>,
     /// The focused window, in `windows`, while its workspace shows.
     pub active: Option<usize>,
     /// The workspaces in the switcher's order, display by display.
     pub workspaces: Vec<WorkspaceId>,
-    /// The workspace the user is on: what `\`` keeps and where `M` brings a window.
+    /// The workspace the user is on: what `D` keeps and where `M` brings a window.
     pub current: Option<WorkspaceId>,
+    /// The workspaces on screen, one per display: only their windows float or tile.
+    pub shown: Vec<WorkspaceId>,
 }
 
 /// What the switcher points at.
@@ -55,6 +62,22 @@ pub enum Selection {
     Workspace(WorkspaceId),
 }
 
+/// Which half of the switcher the keyboard is in: the app row, or the desk tray below it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Zone {
+    #[default]
+    Apps,
+    Desks,
+}
+
+/// One app in the switcher's row, by bundle ID (a window without one is its own app).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppGroup {
+    pub bundle: Option<String>,
+    /// Its windows by their place in [`Choices::windows`], most recent first.
+    pub windows: Vec<usize>,
+}
+
 /// A key the scoped tap heard while the switcher is open.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SwitcherKey {
@@ -62,8 +85,14 @@ pub enum SwitcherKey {
         backward: bool,
     },
     Escape,
-    /// `\``: only the current workspace's windows, or every window again.
-    Grave,
+    /// `\`` / `⇧\``: the selected app's next (or previous) window.
+    Grave {
+        backward: bool,
+    },
+    /// `D`: only the current workspace's windows, or every window again.
+    ThisDesk,
+    /// `F`: float the selected window in place, or tile it again.
+    Float,
     Left,
     Right,
     Up,
@@ -91,6 +120,14 @@ pub enum SwitcherCommand {
         workspace: WorkspaceId,
         target: SwitchWindowTarget,
         to: WorkspaceId,
+    },
+    /// Put `target` on `to` (its own workspace too), floating (`Some(true)`), tiled
+    /// (`Some(false)`) or as it is, without switching: the switcher stays open on it.
+    Place {
+        workspace: WorkspaceId,
+        target: SwitchWindowTarget,
+        to: WorkspaceId,
+        float: Option<bool>,
     },
     /// Quit the app with this bundle ID.
     Quit(String),
@@ -128,8 +165,9 @@ pub struct Switcher {
     phase: Phase,
     choices: Choices,
     selection: Option<Selection>,
-    /// `\`` is on: only the current workspace's windows.
+    /// `D` is on: only the current workspace's windows.
     current_only: bool,
+    zone: Zone,
     /// The scoped tap's last `Tab`, to drop Carbon's report of the same press.
     tap_tab_at: Option<Instant>,
 }
@@ -141,6 +179,7 @@ impl Default for Switcher {
             choices: Choices::default(),
             selection: None,
             current_only: false,
+            zone: Zone::Apps,
             tap_tab_at: None,
         }
     }
@@ -172,6 +211,32 @@ impl Switcher {
     #[must_use]
     pub const fn current_only(&self) -> bool {
         self.current_only
+    }
+
+    #[must_use]
+    pub const fn zone(&self) -> Zone {
+        self.zone
+    }
+
+    /// The apps on show, in the order their most recent window was focused, each with its
+    /// windows most recent first.
+    #[must_use]
+    pub fn apps(&self) -> Vec<AppGroup> {
+        let mut apps: Vec<AppGroup> = Vec::new();
+        for index in self.visible() {
+            let bundle = &self.choices.windows[index].bundle;
+            match apps
+                .iter_mut()
+                .find(|app| bundle.is_some() && app.bundle == *bundle)
+            {
+                Some(app) => app.windows.push(index),
+                None => apps.push(AppGroup {
+                    bundle: bundle.clone(),
+                    windows: vec![index],
+                }),
+            }
+        }
+        apps
     }
 
     /// Where the selection goes: its workspace and window.
@@ -237,7 +302,11 @@ impl Switcher {
                 self.step(backward);
             }
             SwitcherKey::Escape => return self.cancel(),
-            SwitcherKey::Grave => {
+            SwitcherKey::Grave { backward } => {
+                self.zone = Zone::Apps;
+                self.step_app_window(backward);
+            }
+            SwitcherKey::ThisDesk => {
                 self.current_only = !self.current_only && self.choices.current.is_some();
                 let kept = match self.selection {
                     Some(Selection::Window(index)) => self.visible().contains(&index),
@@ -247,26 +316,49 @@ impl Switcher {
                     self.selection = self.first(false);
                 }
             }
+            SwitcherKey::Float => {
+                let shown = |choice: &&Choice| self.choices.shown.contains(&choice.workspace);
+                let command =
+                    self.selected_window()
+                        .filter(shown)
+                        .map(|choice| SwitcherCommand::Place {
+                            workspace: choice.workspace,
+                            target: choice.target,
+                            to: choice.workspace,
+                            float: Some(!matches!(choice.target, SwitchWindowTarget::Window(_))),
+                        });
+                return Outcome {
+                    command,
+                    changed: false,
+                };
+            }
             SwitcherKey::Left => self.step_workspace(true),
             SwitcherKey::Right => self.step_workspace(false),
-            SwitcherKey::Up => self.step_in_workspace(true),
+            SwitcherKey::Up if self.zone == Zone::Desks => self.zone = Zone::Apps,
+            SwitcherKey::Up => return Outcome::default(),
+            SwitcherKey::Down if self.zone == Zone::Apps => self.zone = Zone::Desks,
             SwitcherKey::Down => self.step_in_workspace(false),
-            SwitcherKey::Workspace(number) => match WorkspaceId::new(number) {
-                Ok(workspace) if self.order().contains(&workspace) => {
-                    self.select_workspace(workspace);
+            SwitcherKey::Workspace(number) => {
+                let anchor = self.selected_workspace().or(self.choices.current);
+                let order = self.order();
+                let preferred = anchor
+                    .and_then(|ws| ws.with_number(number))
+                    .filter(|ws| order.contains(ws))
+                    .or_else(|| order.iter().copied().find(|ws| ws.number() == Some(number)));
+                match preferred {
+                    Some(workspace) => self.select_workspace(workspace),
+                    None => return Outcome::default(),
                 }
-                _ => return Outcome::default(),
-            },
+            }
             SwitcherKey::Bring => {
                 let command = self.bring_command();
                 let closed = self.close();
                 return Outcome { command, ..closed };
             }
             SwitcherKey::Quit | SwitcherKey::Hide => {
-                let bundle = match self.selection {
-                    Some(Selection::Window(index)) => self.choices.windows[index].bundle.clone(),
-                    _ => None,
-                };
+                let bundle = self
+                    .selected_window()
+                    .and_then(|choice| choice.bundle.clone());
                 let command = bundle.map(|bundle| match key {
                     SwitcherKey::Quit => SwitcherCommand::Quit(bundle),
                     _ => SwitcherCommand::Hide(bundle),
@@ -341,6 +433,38 @@ impl Switcher {
         }
     }
 
+    /// A pointer drop while open: `target` goes to `to`, floating, tiled or as it is, and stays
+    /// selected there. The switcher stays open.
+    pub fn place(
+        &mut self,
+        workspace: WorkspaceId,
+        target: SwitchWindowTarget,
+        to: WorkspaceId,
+        float: Option<bool>,
+    ) -> Outcome {
+        if !self.is_open() {
+            return Outcome::default();
+        }
+        if let Some(index) = self
+            .choices
+            .windows
+            .iter()
+            .position(|choice| choice.workspace == workspace && choice.target == target)
+        {
+            self.selection = Some(Selection::Window(index));
+        }
+        self.zone = Zone::Desks;
+        Outcome {
+            command: Some(SwitcherCommand::Place {
+                workspace,
+                target,
+                to,
+                float,
+            }),
+            changed: true,
+        }
+    }
+
     /// Ends the session without switching: `Esc`, a hold on the hotkeys, tiling stopping, or
     /// macOS turning a tap off.
     pub fn cancel(&mut self) -> Outcome {
@@ -353,20 +477,32 @@ impl Switcher {
 
     /// The worker's newer snapshot while a session runs: the same window stays selected.
     pub fn refresh(&mut self, choices: Choices) -> Outcome {
-        if !self.is_active() || choices == self.choices {
+        if !self.is_active() {
+            return Outcome::default();
+        }
+        let choices = in_session_order(&self.choices.windows, choices);
+        if choices == self.choices {
             return Outcome::default();
         }
         let selected = self.selected();
+        let followed = self.selected_window().map(|choice| choice.window);
         self.choices = choices;
-        self.selection = match selected {
-            Some((workspace, Some(target))) => self
+        let by_number = followed.filter(|&window| window != 0).and_then(|window| {
+            self.choices
+                .windows
+                .iter()
+                .position(|choice| choice.window == window)
+        });
+        self.selection = match (by_number, selected) {
+            (Some(index), _) => Some(Selection::Window(index)),
+            (None, Some((workspace, Some(target)))) => self
                 .choices
                 .windows
                 .iter()
                 .position(|choice| choice.workspace == workspace && choice.target == target)
                 .map(Selection::Window),
-            Some((workspace, None)) => Some(Selection::Workspace(workspace)),
-            None => None,
+            (None, Some((workspace, None))) => Some(Selection::Workspace(workspace)),
+            (None, None) => None,
         }
         .or_else(|| self.first(false));
         Outcome {
@@ -402,24 +538,66 @@ impl Switcher {
             .collect()
     }
 
-    /// Where a session starts: the most recent window other than the focused one, or the
-    /// oldest going backward.
+    /// Where a session starts: the most recent window other than the focused one (so a quick
+    /// tap goes back and forth between the last two), or going backward the least recent app's
+    /// most recent window.
     fn first(&self, backward: bool) -> Option<Selection> {
-        let mut candidates = self
-            .visible()
-            .into_iter()
-            .filter(|&index| Some(index) != self.choices.active);
+        let others = |index: &usize| Some(*index) != self.choices.active;
         let index = if backward {
-            candidates.next_back()
+            self.apps()
+                .iter()
+                .rev()
+                .find_map(|app| app.windows.iter().copied().find(others))
         } else {
-            candidates.next()
+            self.visible().into_iter().find(others)
         };
         index.map(Selection::Window)
     }
 
+    /// `Tab` / `⇧Tab`: the next (or previous) app, at its most recent window.
     fn step(&mut self, backward: bool) {
-        let visible = self.visible();
-        self.step_among(&visible, backward);
+        self.zone = Zone::Apps;
+        let apps = self.apps();
+        if apps.is_empty() {
+            return;
+        }
+        let at = match self.selection {
+            Some(Selection::Window(index)) => {
+                apps.iter().position(|app| app.windows.contains(&index))
+            }
+            _ => None,
+        };
+        let len = apps.len();
+        let next = match (at, backward) {
+            (Some(at), false) => (at + 1) % len,
+            (Some(at), true) => (at + len - 1) % len,
+            (None, false) => 0,
+            (None, true) => len - 1,
+        };
+        self.selection = Some(Selection::Window(apps[next].windows[0]));
+    }
+
+    /// `\`` / `⇧\``: the selected app's next (or previous) window, most recent first.
+    fn step_app_window(&mut self, backward: bool) {
+        let Some(Selection::Window(index)) = self.selection else {
+            self.selection = self.first(backward);
+            return;
+        };
+        let Some(app) = self
+            .apps()
+            .into_iter()
+            .find(|app| app.windows.contains(&index))
+        else {
+            return;
+        };
+        self.step_among(&app.windows, backward);
+    }
+
+    fn selected_window(&self) -> Option<&Choice> {
+        match self.selection? {
+            Selection::Window(index) => self.choices.windows.get(index),
+            Selection::Workspace(_) => None,
+        }
     }
 
     fn step_among(&mut self, among: &[usize], backward: bool) {
@@ -458,6 +636,7 @@ impl Switcher {
     }
 
     fn step_workspace(&mut self, backward: bool) {
+        self.zone = Zone::Desks;
         let order = self.order();
         if order.is_empty() {
             return;
@@ -477,6 +656,7 @@ impl Switcher {
 
     /// Selects `workspace`'s most recent window, or the workspace itself when it has none.
     fn select_workspace(&mut self, workspace: WorkspaceId) {
+        self.zone = Zone::Desks;
         if self.choices.current != Some(workspace) {
             self.current_only = false;
         }
@@ -518,6 +698,30 @@ impl Switcher {
             }
         })
     }
+}
+
+/// `fresh` with its windows in the order `before` had them (new ones after, as they come), so
+/// the app row never reshuffles under the pointer while a session runs; its focused window
+/// follows.
+fn in_session_order(before: &[Choice], mut fresh: Choices) -> Choices {
+    let active = fresh
+        .active
+        .and_then(|index| fresh.windows.get(index))
+        .map(|choice| (choice.workspace, choice.target));
+    let place = |choice: &Choice| {
+        before
+            .iter()
+            .position(|known| choice.window != 0 && known.window == choice.window)
+            .unwrap_or(usize::MAX)
+    };
+    fresh.windows.sort_by_key(place);
+    fresh.active = active.and_then(|(workspace, target)| {
+        fresh
+            .windows
+            .iter()
+            .position(|choice| choice.workspace == workspace && choice.target == target)
+    });
+    fresh
 }
 
 #[cfg(test)]

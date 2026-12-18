@@ -3,9 +3,10 @@ use super::*;
 /// What a request for the workspace that is already up on its display does.
 ///
 /// A repeat press of the active workspace's shortcut (`Control+2` while on
-/// Space 2) walks the focus through that workspace's tiles, which is the only
-/// way to reach them in Fullscreen Layout. A menu-bar or HUD click on the same
-/// workspace is a re-selection, not a repeat: it leaves focus where it is.
+/// Space 2) walks the focus through that workspace's live shown windows (tiles,
+/// then floats, matching `Option+backtick`), so floats buried under Fullscreen
+/// Layout remain reachable. A menu-bar or HUD click on the same workspace is a
+/// re-selection, not a repeat: it leaves focus where it is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::app) enum RepeatSwitch {
     CycleFocus,
@@ -14,30 +15,32 @@ pub(in crate::app) enum RepeatSwitch {
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// The windows of a workspace already on screen that selecting it may
-    /// focus. A window the user minimized (⌘M) or whose app they hid (⌘H) is
-    /// left out: focusing it, as the remembered float, would bring it back
-    /// (#633). Only windows the window server does not show are asked, so
-    /// an ordinary selection makes no extra Accessibility reads.
-    pub(super) fn shown_focus_candidates(
+    /// focus. Still-parked windows and windows the user minimized (⌘M) or
+    /// whose app they hid (⌘H) are left out: focusing them would target an
+    /// off-screen window or bring back a set-aside one (#633). Only windows
+    /// the window server does not show are asked, so an ordinary selection
+    /// makes no extra Accessibility reads.
+    pub(in crate::app) fn shown_focus_candidates(
         &mut self,
         workspace: WorkspaceId,
     ) -> Vec<crate::PhysicalWindowId> {
         let mut windows = self.workspaces.windows(workspace);
+        windows.retain(|window| !self.parked.contains_key(window));
         let Some(onscreen) = self.backend.onscreen_window_frames() else {
             return windows;
         };
         windows.retain(|window| {
-            onscreen.contains_key(&window.window_id)
-                || self.parked.contains_key(window)
-                || !self.backend.confirms_set_aside(window)
+            onscreen.contains_key(&window.window_id) || !self.backend.confirms_set_aside(window)
         });
         windows
     }
 
-    /// Step focus to the next tile of an already-focused workspace, wrapping at
-    /// the end of the tile order. A workspace with one tile (or none) has
-    /// nowhere to go, and a failed focus falls back to the plain re-focus, so
-    /// this reports whether it moved focus at all.
+    /// Step focus to the next live shown window of an already-focused workspace
+    /// (tiles in stable order, then floats, excluding parked and minimized or
+    /// hidden windows — the same ring `Option+backtick` walks), wrapping at the
+    /// end. A workspace with one live window (or none) has nowhere to go, and a
+    /// failed focus falls back to the plain re-focus, so this reports whether
+    /// it moved focus at all.
     pub(super) fn cycle_focus_on_repeat(
         &mut self,
         workspace: WorkspaceId,
@@ -45,12 +48,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: &macos::DisplayOutputs,
         origin: CommandOrigin,
     ) -> Result<bool, String> {
-        let windows = self.workspaces.engine(workspace).bound_windows();
+        let windows = self.shown_focus_candidates(workspace);
         let target = match windows.iter().position(|window| window == focused) {
             Some(_) if windows.len() < 2 => return Ok(false),
             Some(index) => windows[(index + 1) % windows.len()].clone(),
-            // A float of this workspace has no place in the tile order (#178):
-            // the repeat press steps onto the remembered tile, or the first one.
+            // Focus is outside the live ring (for example a freshly shown or
+            // excluded window): enter at the remembered window, or the first one.
             None => match self
                 .workspaces
                 .preferred_focus(workspace)

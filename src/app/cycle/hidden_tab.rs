@@ -31,6 +31,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         bundle_id: &str,
         incoming: &crate::ObservedWindow,
+        focused: Option<&crate::PhysicalWindowId>,
         windows: &[crate::ObservedWindow],
         evidence: &HiddenTabEvidence<'_>,
         onscreen: &mut Option<Option<HashMap<u32, crate::Rect>>>,
@@ -50,7 +51,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // (Pause restored them) and that the snapshot does not list. Their last on-screen
         // frame, which this cycle's parking recorded if it parked them, starts at the
         // incoming tab's origin.
-        let candidates: Vec<_> = WorkspaceId::all()
+        let candidates: Vec<_> = WorkspaceId::all_slots()
             .filter(|workspace| {
                 !visible
                     .iter()
@@ -103,7 +104,9 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         {
             return None;
         }
-        if !self.hand_slot_to(&outgoing, &incoming.id) {
+        if !self.has_positive_tab_evidence(&incoming.id, focused)
+            || !self.hand_slot_to(&outgoing, &incoming.id)
+        {
             return None;
         }
         log_event!(

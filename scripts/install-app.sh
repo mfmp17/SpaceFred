@@ -241,9 +241,34 @@ if pgrep -x spaceman-agent >/dev/null 2>&1; then
   ) </dev/null >/dev/null 2>&1 &
   exit 1
 fi
-rm -rf "$installed_bundle" "$install_root/Pane.app"
-ditto "$source_bundle" "$installed_bundle"
-codesign --verify --deep --strict "$installed_bundle"
+staged_bundle="$install_root/.Spaceman.app.new.$$"
+backup_bundle="$install_root/.Spaceman.app.old.$$"
+rollback_and_exit() {
+  if [ ! -d "$installed_bundle" ] && [ -d "$backup_bundle" ]; then
+    mv "$backup_bundle" "$installed_bundle" || true
+  fi
+  rm -rf "$staged_bundle"
+  if [ -n "$restoring_pids" ] && [ -d "$installed_bundle" ]; then
+    open_installed || true
+  fi
+  exit 1
+}
+rm -rf "$staged_bundle" "$backup_bundle"
+if ! ditto "$source_bundle" "$staged_bundle"; then
+  rollback_and_exit
+fi
+if ! codesign --verify --deep --strict "$staged_bundle"; then
+  rollback_and_exit
+fi
+if [ -d "$installed_bundle" ]; then
+  if ! mv "$installed_bundle" "$backup_bundle"; then
+    rollback_and_exit
+  fi
+fi
+if ! mv "$staged_bundle" "$installed_bundle"; then
+  rollback_and_exit
+fi
+rm -rf "$backup_bundle" "$install_root/Pane.app"
 mkdir -p "$cli_root"
 rm -f "$cli_root/pane"
 ln -sf "$installed_bundle/Contents/MacOS/spaceman" "$cli_root/spaceman"

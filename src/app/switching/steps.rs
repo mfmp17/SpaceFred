@@ -1,11 +1,9 @@
-//! The Workspace Steps Lab: `switch next|prev` shows the next or previous workspace of the
+//! Workspace steps: `switch next|prev` shows the next or previous workspace of the
 //! focused display, taking the same stops as a swipe; `move next|prev [--follow]` sends the
 //! focused window one step along every enabled workspace of its display. Both stop at the ends.
 
 use super::*;
 use crate::WorkspaceStep;
-
-const LAB_OFF: &str = "Workspace steps are off (set [labs] workspace_steps = true in config.toml)";
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// Shows the visible workspace's neighbor among the focused display's visible and occupied
@@ -15,10 +13,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         step: WorkspaceStep,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
-        if !self.config.labs().workspace_steps {
-            return Err(LAB_OFF.into());
-        }
+    ) -> Result<CycleStatus, WorkerError> {
         let visible = self.visible_workspaces(&outputs);
         // The display the focused window (including a dragged pin) is seen on, or with no
         // visible window focused, the workspace switched to last.
@@ -45,10 +40,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         follow: bool,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
-        if !self.config.labs().workspace_steps {
-            return Err(LAB_OFF.into());
-        }
+    ) -> Result<CycleStatus, WorkerError> {
         let visible = self.visible_workspaces(&outputs);
         let (focused, window) = self.focused_visible_workspace(&visible, &outputs)?;
         let window = window.ok_or("Focused window is unavailable")?;
@@ -77,8 +69,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         display_id: &str,
         outputs: &macos::DisplayOutputs,
     ) -> Vec<WorkspaceId> {
-        self.config
-            .ordered_workspaces()
+        self.ordered_workspaces_for_display(display_id, outputs)
+            .into_iter()
             .filter(|workspace| {
                 let selector = self.workspaces.assignment(*workspace);
                 self.workspaces.is_enabled(*workspace)

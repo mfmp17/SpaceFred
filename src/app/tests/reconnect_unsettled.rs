@@ -14,8 +14,11 @@ struct Case {
 /// Age every timer the runtime started by `by`, instead of sleeping.
 fn age(rt: &mut WorkspaceRuntime<FakeBackend>, by: Duration) {
     let back = |at: &mut Instant| *at = at.checked_sub(by).unwrap_or(*at);
-    for applied in &mut rt.applied {
-        applied.values_mut().for_each(|frame| back(&mut frame.at));
+    for state in &mut rt.frame_state {
+        state
+            .applied
+            .values_mut()
+            .for_each(|frame| back(&mut frame.at));
     }
     rt.backend.advance(by);
 }
@@ -125,28 +128,35 @@ fn a_display_change_disarms_readback_but_keeps_a_refusing_app_frozen() {
     let limit = super::super::cycle::APPLY_ATTEMPT_LIMIT;
     let one = WorkspaceId::ONE.index();
     rt.note_outputs(&outputs());
-    rt.applied[one].insert(
+    rt.frame_state[one].applied.insert(
         huddle.clone(),
         super::super::cycle::AppliedFrame {
             target,
             at: rt.backend.now(),
         },
     );
-    rt.constrained[one].insert(huddle.clone(), (target, frame(350)));
-    rt.apply_attempts[one].insert(huddle.clone(), (target, limit));
+    rt.frame_state[one]
+        .constrained
+        .insert(huddle.clone(), (target, frame(350)));
+    rt.frame_state[one]
+        .apply_attempts
+        .insert(huddle.clone(), (target, limit));
     rt.note_outputs(&outputs());
     assert!(
-        rt.applied[one].contains_key(&huddle),
+        rt.frame_state[one].applied.contains_key(&huddle),
         "unchanged displays keep readback armed"
     );
     let alone = macos::DisplayOutputs::new(vec![outputs().displays()[0].clone()]).unwrap();
     rt.note_outputs(&alone);
-    assert!(rt.applied[one].is_empty());
+    assert!(rt.frame_state[one].applied.is_empty());
     assert_eq!(
-        rt.constrained[one].get(&huddle),
+        rt.frame_state[one].constrained.get(&huddle),
         Some(&(target, frame(350)))
     );
-    assert_eq!(rt.apply_attempts[one].get(&huddle), Some(&(target, limit)));
+    assert_eq!(
+        rt.frame_state[one].apply_attempts.get(&huddle),
+        Some(&(target, limit))
+    );
 }
 
 #[test]

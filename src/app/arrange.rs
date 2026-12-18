@@ -9,6 +9,16 @@ use crate::onboarding_plan::{ArrangedSlot, Arrangement, Inventory, Lane, OpenWin
 
 use super::*;
 
+/// Concise notice when Undo restored parked windows but some windows kept their tiled size.
+#[must_use]
+pub fn undo_partial_restore_message(kept: usize) -> Option<String> {
+    match kept {
+        0 => None,
+        1 => Some("1 window kept its tiled size".to_owned()),
+        count => Some(format!("{count} windows kept their tiled size")),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ArrangeState {
     /// Where the arrangement sends windows no workspace owns yet, until the cycle that adopts
@@ -18,6 +28,8 @@ pub(super) struct ArrangeState {
     floats: HashSet<crate::PhysicalWindowId>,
     /// Each window's frame before the last arrangement, for Undo.
     undo: HashMap<crate::PhysicalWindowId, crate::Rect>,
+    /// How many windows couldn't be resized back on the last Undo (`Some` only when > 0).
+    undo_kept: Option<usize>,
 }
 
 impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
@@ -90,7 +102,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .collect();
         parked.sort_by(|left, right| left.0.cmp(&right.0));
         for (window, frame) in parked {
-            let resizable = self.workspaces.workspace_of(&window).is_some();
+            let resizable = self.workspaces.workspace_of(&window).is_some()
+                || self.workspaces.is_manual_float(&window);
             if let Some(bundle_id) = self.bundle_id(&window.app).map(str::to_owned) {
                 inventory.add_window(
                     &bundle_id,
@@ -112,12 +125,13 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         arrangement: &Arrangement,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let observation = self
             .backend
             .snapshot(0, &outputs)
             .map_err(|error| format!("Observation error: {error}"))?;
         self.arranging = ArrangeState::default();
+        let visible = self.visible_workspaces(&outputs);
         let mut taken: HashMap<&str, usize> = HashMap::new();
         let mut moves = Vec::new();
         let mut floats = Vec::new();
@@ -145,16 +159,37 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 let index = taken.entry(arranged.bundle_id.as_str()).or_default();
                 let slot = arranged.slots[(*index).min(arranged.slots.len() - 1)];
                 *index += 1;
-                let owner = self.workspaces.workspace_of_any(&window.id);
                 match slot {
                     ArrangedSlot::Tile(target) if !self.arrangeable(target) => {}
-                    ArrangedSlot::Tile(target) => match owner {
-                        Some(owner) if owner != target => moves.push((window.id.clone(), target)),
-                        Some(_) => {}
-                        None => {
+                    ArrangedSlot::Tile(target) => {
+                        let is_scratchpad = matches!(
+                            self.workspaces.residency(&window.id),
+                            Some(crate::workspace::Residency::Scratchpad { .. })
+                        );
+                        let on_managed_display = visible.iter().any(|resolved| {
+                            self.scope.manages_selector(&resolved.selector)
+                                && resolved.screen.contains_center(window.frame)
+                        });
+                        if self.config.float_new_windows()
+                            && on_managed_display
+                            && self.workspaces.workspace_of(&window.id).is_none()
+                            && !is_scratchpad
+                            && !self.config.patch(&app.bundle_id, window).floats()
+                        {
+                            self.workspaces.forget_floating(&window.id);
                             self.arranging.targets.insert(window.id.clone(), target);
+                        } else {
+                            match self.workspaces.workspace_of_any(&window.id) {
+                                Some(owner) if owner != target => {
+                                    moves.push((window.id.clone(), target));
+                                }
+                                Some(_) => {}
+                                None => {
+                                    self.arranging.targets.insert(window.id.clone(), target);
+                                }
+                            }
                         }
-                    },
+                    }
                     ArrangedSlot::Float => match self.workspaces.workspace_of(&window.id) {
                         Some(owner) => floats.push((window.id.clone(), owner)),
                         None => {
@@ -212,6 +247,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: Option<&macos::DisplayOutputs>,
         cancelled: &AtomicBool,
     ) -> WorkerResult {
+        self.abandon_gesture(outputs, cancelled);
         if let Some(outputs) = outputs {
             self.note_outputs(outputs);
         }
@@ -224,6 +260,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         let requested = self.parked.len();
         self.clear_scratchpad();
+        self.space_transition.departed_layouts.clear();
         let failed = self.restore_all();
         self.journal_restore("undo arrangement", requested, failed);
         let mut windows: Vec<_> = originals.into_iter().collect();
@@ -253,6 +290,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .count();
         if kept > 0 {
             log_event!("undo arrangement: {kept} window(s) kept their tiled size");
+            self.arranging.undo_kept = Some(kept);
         }
         for (window, _) in &windows {
             if let Some(owner) = self.workspaces.workspace_of_any(window) {
@@ -261,5 +299,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
         self.flush_workspace_state();
         self.restored(failed)
+    }
+
+    /// Takes the count of windows whose original size Undo couldn't restore, once.
+    pub(super) fn take_undo_kept(&mut self) -> Option<usize> {
+        self.arranging.undo_kept.take()
     }
 }

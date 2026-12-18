@@ -7,6 +7,7 @@ use spaceman::{
         UpdateChannel, load_path,
     },
     spacing::{self, SpacingKey},
+    swipe::{Fingers, SwipeThreshold},
 };
 
 use super::{
@@ -16,6 +17,7 @@ use super::{
         resolve_config_path, to_json_pretty,
     },
     help,
+    workspaces::split_json_flag,
 };
 
 #[derive(Serialize)]
@@ -62,8 +64,13 @@ enum SettingKey {
     UpdateChannel,
     MouseFollowsFocus,
     TrackpadSwipe,
+    TrackpadSwipeFingers,
+    TrackpadSwipeThreshold,
+    TrackpadSwipeSuppressScroll,
     MenuBarIcon,
     PauseOnBuiltinDisplay,
+    PerDisplayWorkspaces,
+    FloatNewWindows,
     Outer,
     Spacing(SpacingKey),
 }
@@ -78,14 +85,21 @@ impl SettingKey {
             "update_channel" => Ok(Self::UpdateChannel),
             "mouse_follows_focus" => Ok(Self::MouseFollowsFocus),
             "trackpad_swipe" => Ok(Self::TrackpadSwipe),
+            "trackpad_swipe_fingers" => Ok(Self::TrackpadSwipeFingers),
+            "trackpad_swipe_threshold" => Ok(Self::TrackpadSwipeThreshold),
+            "trackpad_swipe_suppress_scroll" => Ok(Self::TrackpadSwipeSuppressScroll),
             "menu_bar_icon" => Ok(Self::MenuBarIcon),
             "pause_on_builtin_display" => Ok(Self::PauseOnBuiltinDisplay),
+            "per_display_workspaces" => Ok(Self::PerDisplayWorkspaces),
+            "float_new_windows" => Ok(Self::FloatNewWindows),
             spacing::OUTER => Ok(Self::Outer),
             other => SpacingKey::parse(other).map(Self::Spacing).ok_or_else(|| {
                 format!(
                     "unknown setting {raw:?}; valid keys: hud, hud_style, hud_position, layout, \
-                     update_channel, mouse_follows_focus, trackpad_swipe, menu_bar_icon, \
-                     pause_on_builtin_display, gaps.inner, gaps.outer, gaps.top, gaps.bottom, \
+                     update_channel, mouse_follows_focus, trackpad_swipe, \
+                     trackpad_swipe_fingers, trackpad_swipe_threshold, \
+                     trackpad_swipe_suppress_scroll, menu_bar_icon, pause_on_builtin_display, \
+                     per_display_workspaces, float_new_windows, gaps.inner, gaps.outer, gaps.top, gaps.bottom, \
                      gaps.left, gaps.right, single_window_max_width, single_window_max_height"
                 )
             }),
@@ -101,15 +115,21 @@ impl SettingKey {
             Self::UpdateChannel => "update_channel",
             Self::MouseFollowsFocus => "mouse_follows_focus",
             Self::TrackpadSwipe => "trackpad_swipe",
+            Self::TrackpadSwipeFingers => "trackpad_swipe_fingers",
+            Self::TrackpadSwipeThreshold => "trackpad_swipe_threshold",
+            Self::TrackpadSwipeSuppressScroll => "trackpad_swipe_suppress_scroll",
             Self::MenuBarIcon => "menu_bar_icon",
             Self::PauseOnBuiltinDisplay => "pause_on_builtin_display",
+            Self::PerDisplayWorkspaces => "per_display_workspaces",
+            Self::FloatNewWindows => "float_new_windows",
             Self::Outer => spacing::OUTER,
             Self::Spacing(key) => key.path(),
         }
     }
 
     /// What the file asks for, every unset key at its default, as text and as JSON.
-    fn read(self, settings: &SettingsDoc) -> (String, serde_json::Value) {
+    fn read(self, doc: &ConfigDoc) -> (String, serde_json::Value) {
+        let settings = &doc.settings;
         match self {
             Self::Hud => {
                 let hud = settings.effective_hud();
@@ -151,12 +171,32 @@ impl SettingKey {
                 let on = settings.effective_trackpad_swipe();
                 (on.to_string(), serde_json::Value::Bool(on))
             }
+            Self::TrackpadSwipeFingers => {
+                let value = doc.effective_trackpad_swipe_fingers();
+                (value.to_string(), serde_json::Value::from(value))
+            }
+            Self::TrackpadSwipeThreshold => {
+                let value = settings.effective_trackpad_swipe_threshold();
+                (value.to_string(), serde_json::Value::from(value))
+            }
+            Self::TrackpadSwipeSuppressScroll => {
+                let on = settings.effective_trackpad_swipe_suppress_scroll();
+                (on.to_string(), serde_json::Value::Bool(on))
+            }
             Self::MenuBarIcon => {
                 let icon = settings.effective_menu_bar_icon().as_str();
                 (icon.to_owned(), serde_json::Value::String(icon.to_owned()))
             }
             Self::PauseOnBuiltinDisplay => {
                 let on = settings.effective_pause_on_builtin_display();
+                (on.to_string(), serde_json::Value::Bool(on))
+            }
+            Self::PerDisplayWorkspaces => {
+                let on = settings.effective_per_display_workspaces();
+                (on.to_string(), serde_json::Value::Bool(on))
+            }
+            Self::FloatNewWindows => {
+                let on = settings.effective_float_new_windows();
                 (on.to_string(), serde_json::Value::Bool(on))
             }
             Self::Outer => {
@@ -180,8 +220,13 @@ impl SettingKey {
             Self::UpdateChannel => settings.update_channel.is_some(),
             Self::MouseFollowsFocus => settings.mouse_follows_focus.is_some(),
             Self::TrackpadSwipe => settings.trackpad_swipe.is_some(),
+            Self::TrackpadSwipeFingers => settings.trackpad_swipe_fingers.is_some(),
+            Self::TrackpadSwipeThreshold => settings.trackpad_swipe_threshold.is_some(),
+            Self::TrackpadSwipeSuppressScroll => settings.trackpad_swipe_suppress_scroll.is_some(),
             Self::MenuBarIcon => settings.menu_bar_icon.is_some(),
             Self::PauseOnBuiltinDisplay => settings.pause_on_builtin_display.is_some(),
+            Self::PerDisplayWorkspaces => settings.per_display_workspaces.is_some(),
+            Self::FloatNewWindows => settings.float_new_windows.is_some(),
             Self::Outer => settings.gaps.outer.is_some(),
             Self::Spacing(key) => settings.has_spacing(key),
         }
@@ -197,8 +242,13 @@ impl SettingKey {
             Self::UpdateChannel => settings.update_channel = None,
             Self::MouseFollowsFocus => settings.mouse_follows_focus = None,
             Self::TrackpadSwipe => settings.trackpad_swipe = None,
+            Self::TrackpadSwipeFingers => settings.trackpad_swipe_fingers = None,
+            Self::TrackpadSwipeThreshold => settings.trackpad_swipe_threshold = None,
+            Self::TrackpadSwipeSuppressScroll => settings.trackpad_swipe_suppress_scroll = None,
             Self::MenuBarIcon => settings.menu_bar_icon = None,
             Self::PauseOnBuiltinDisplay => settings.pause_on_builtin_display = None,
+            Self::PerDisplayWorkspaces => settings.per_display_workspaces = None,
+            Self::FloatNewWindows => settings.float_new_windows = None,
             Self::Outer => settings.gaps.outer = None,
             Self::Spacing(key) => settings.clear_spacing(key),
         }
@@ -232,27 +282,19 @@ impl Key {
             Self::Setting(key) => key.as_str(),
             Self::Lab(LabFeature::Scratchpad) => "labs.scratchpad",
             Self::Lab(LabFeature::Activity) => "labs.activity",
-            Self::Lab(LabFeature::PortraitEdgeRows) => "labs.portrait_edge_rows",
-            Self::Lab(LabFeature::PhysicalDisplays) => "labs.physical_displays",
-            Self::Lab(LabFeature::RecentFocus) => "labs.recent_focus",
-            Self::Lab(LabFeature::SwipeSwitch) => "labs.swipe_switch",
-            Self::Lab(LabFeature::EmptyWorkspaceFocus) => "labs.empty_workspace_focus",
-            Self::Lab(LabFeature::FloatFollowsDisplay) => "labs.float_follows_display",
-            Self::Lab(LabFeature::WorkspaceSteps) => "labs.workspace_steps",
-            Self::Lab(LabFeature::FourFingerSwipe) => "labs.four_finger_swipe",
-            Self::Lab(LabFeature::SingleWindowHeight) => "labs.single_window_height",
-            Self::Lab(LabFeature::RouteAllWindows) => "labs.route_all_windows",
-            Self::Lab(LabFeature::MenuBarIconStyle) => "labs.menu_bar_icon_style",
             Self::Lab(LabFeature::FocusFollowsMouse) => "labs.focus_follows_mouse",
             Self::Lab(LabFeature::WindowOverlay) => "labs.window_overlay",
             Self::Lab(LabFeature::CommandTab) => "labs.command_tab",
+            Self::Lab(LabFeature::SwipeScrub) => "labs.swipe_scrub",
+            Self::Lab(LabFeature::FocusBorder) => "labs.focus_border",
+            Self::Lab(LabFeature::DimInactiveDisplays) => "labs.dim_inactive_displays",
         }
     }
 
     /// What the file asks for, every unset key at its default, as text and as JSON.
     fn read(self, doc: &ConfigDoc) -> (String, serde_json::Value) {
         match self {
-            Self::Setting(key) => key.read(&doc.settings),
+            Self::Setting(key) => key.read(doc),
             Self::Lab(feature) => {
                 let on = doc.labs.is_some_and(|labs| labs.enabled(feature));
                 (on.to_string(), serde_json::Value::Bool(on))
@@ -290,27 +332,6 @@ pub(crate) fn run(executable: &str, args: &[&str], path_override: Option<&Path>)
     }
 }
 
-fn split_json_flag<'a>(args: &[&'a str]) -> Result<(bool, Vec<&'a str>), String> {
-    let mut json = false;
-    let mut positional = Vec::new();
-    let mut after_double_dash = false;
-    for &arg in args {
-        if !after_double_dash && arg == "--" {
-            after_double_dash = true;
-            continue;
-        }
-        if !after_double_dash && arg == "--json" {
-            json = true;
-            continue;
-        }
-        if !after_double_dash && arg.starts_with('-') {
-            return Err(format!("unknown option: {arg}"));
-        }
-        positional.push(arg);
-    }
-    Ok((json, positional))
-}
-
 fn run_path(args: &[&str], path_override: Option<&Path>) -> Result<String, String> {
     let (json, positional) = split_json_flag(args)?;
     if !positional.is_empty() {
@@ -342,7 +363,7 @@ fn run_show(args: &[&str], path_override: Option<&Path>) -> Result<String, Strin
             exists,
             version: doc.version,
             settings,
-            labs: doc.labs,
+            labs: doc.labs.and_then(LabsDoc::active),
             rules,
             workspaces: doc.workspaces,
             shortcuts: doc.shortcuts,
@@ -381,8 +402,13 @@ enum SettingValue {
     UpdateChannel(UpdateChannel),
     MouseFollowsFocus(MouseFollowsFocus),
     TrackpadSwipe(bool),
+    TrackpadSwipeFingers(Fingers),
+    TrackpadSwipeThreshold(SwipeThreshold),
+    TrackpadSwipeSuppressScroll(bool),
     MenuBarIcon(MenuBarIcon),
     PauseOnBuiltinDisplay(bool),
+    PerDisplayWorkspaces(bool),
+    FloatNewWindows(bool),
     Outer(i64),
     Spacing(SpacingKey, i64),
     Lab(LabFeature, bool),
@@ -391,13 +417,7 @@ enum SettingValue {
 impl SettingValue {
     fn parse(key: SettingKey, raw_value: &str) -> Result<Self, String> {
         match key {
-            SettingKey::Hud => match raw_value {
-                "true" => Ok(Self::Hud(true)),
-                "false" => Ok(Self::Hud(false)),
-                _ => Err(format!(
-                    "invalid value for hud: expected 'true' or 'false', got {raw_value:?}"
-                )),
-            },
+            SettingKey::Hud => parse_switch(Key::Setting(key), raw_value).map(Self::Hud),
             SettingKey::HudStyle => HudStyle::parse(raw_value)
                 .map(Self::HudStyle)
                 .ok_or_else(|| {
@@ -433,13 +453,24 @@ impl SettingValue {
                         "invalid value for mouse_follows_focus: expected 'off', 'display', or 'window', got {raw_value:?}"
                     )
                 }),
-            SettingKey::TrackpadSwipe => match raw_value {
-                "true" => Ok(Self::TrackpadSwipe(true)),
-                "false" => Ok(Self::TrackpadSwipe(false)),
-                _ => Err(format!(
-                    "invalid value for trackpad_swipe: expected 'true' or 'false', got {raw_value:?}"
-                )),
-            },
+            SettingKey::TrackpadSwipe => {
+                parse_switch(Key::Setting(key), raw_value).map(Self::TrackpadSwipe)
+            }
+            SettingKey::TrackpadSwipeFingers => {
+                let parsed: i64 = raw_value.parse().map_err(|_| {
+                    format!(
+                        "invalid value for {}: expected 3 or 4, got {raw_value:?}",
+                        key.as_str()
+                    )
+                })?;
+                Fingers::check(parsed).map(Self::TrackpadSwipeFingers)
+            }
+            SettingKey::TrackpadSwipeThreshold => {
+                let parsed = parse_percent(key, raw_value)?;
+                SwipeThreshold::check(parsed).map(Self::TrackpadSwipeThreshold)
+            }
+            SettingKey::TrackpadSwipeSuppressScroll => parse_switch(Key::Setting(key), raw_value)
+                .map(Self::TrackpadSwipeSuppressScroll),
             SettingKey::MenuBarIcon => MenuBarIcon::parse(raw_value)
                 .map(Self::MenuBarIcon)
                 .ok_or_else(|| {
@@ -447,13 +478,15 @@ impl SettingValue {
                         "invalid value for menu_bar_icon: expected 'full', 'compact', or 'off', got {raw_value:?}"
                     )
                 }),
-            SettingKey::PauseOnBuiltinDisplay => match raw_value {
-                "true" => Ok(Self::PauseOnBuiltinDisplay(true)),
-                "false" => Ok(Self::PauseOnBuiltinDisplay(false)),
-                _ => Err(format!(
-                    "invalid value for pause_on_builtin_display: expected 'true' or 'false', got {raw_value:?}"
-                )),
-            },
+            SettingKey::PauseOnBuiltinDisplay => {
+                parse_switch(Key::Setting(key), raw_value).map(Self::PauseOnBuiltinDisplay)
+            }
+            SettingKey::PerDisplayWorkspaces => {
+                parse_switch(Key::Setting(key), raw_value).map(Self::PerDisplayWorkspaces)
+            }
+            SettingKey::FloatNewWindows => {
+                parse_switch(Key::Setting(key), raw_value).map(Self::FloatNewWindows)
+            }
             SettingKey::Outer => {
                 let parsed = parse_points(key, raw_value)?;
                 spacing::check_outer(parsed)?;
@@ -531,6 +564,33 @@ fn run_set(args: &[&str], path_override: Option<&Path>) -> Result<String, String
                     serde_json::Value::Bool(parsed),
                 )
             }
+            SettingValue::TrackpadSwipeFingers(parsed) => {
+                let count = parsed.count();
+                doc.settings.trackpad_swipe_fingers = Some(i64::from(count));
+                if let Some(labs) = &mut doc.labs {
+                    labs.four_finger_swipe = None;
+                }
+                doc.prune_labs();
+                (
+                    format!("set trackpad_swipe_fingers = {count}"),
+                    serde_json::Value::from(count),
+                )
+            }
+            SettingValue::TrackpadSwipeThreshold(parsed) => {
+                let percent = parsed.percent();
+                doc.settings.trackpad_swipe_threshold = Some(i64::from(percent));
+                (
+                    format!("set trackpad_swipe_threshold = {percent}"),
+                    serde_json::Value::from(percent),
+                )
+            }
+            SettingValue::TrackpadSwipeSuppressScroll(parsed) => {
+                doc.settings.trackpad_swipe_suppress_scroll = Some(parsed);
+                (
+                    format!("set trackpad_swipe_suppress_scroll = {parsed}"),
+                    serde_json::Value::Bool(parsed),
+                )
+            }
             SettingValue::MenuBarIcon(parsed) => {
                 doc.settings.menu_bar_icon = Some(parsed);
                 (
@@ -542,6 +602,20 @@ fn run_set(args: &[&str], path_override: Option<&Path>) -> Result<String, String
                 doc.settings.pause_on_builtin_display = Some(parsed);
                 (
                     format!("set pause_on_builtin_display = {parsed}"),
+                    serde_json::Value::Bool(parsed),
+                )
+            }
+            SettingValue::PerDisplayWorkspaces(parsed) => {
+                doc.settings.per_display_workspaces = Some(parsed);
+                (
+                    format!("set per_display_workspaces = {parsed}"),
+                    serde_json::Value::Bool(parsed),
+                )
+            }
+            SettingValue::FloatNewWindows(parsed) => {
+                doc.settings.float_new_windows = Some(parsed);
+                (
+                    format!("set float_new_windows = {parsed}"),
                     serde_json::Value::Bool(parsed),
                 )
             }
@@ -590,6 +664,18 @@ fn run_reset(args: &[&str], path_override: Option<&Path>) -> Result<String, Stri
     let path = resolve_config_path(path_override)?;
     let (text, value) = ConfigDoc::edit_locked(&path, |doc| {
         let changed = match key {
+            Key::Setting(SettingKey::TrackpadSwipeFingers) => {
+                let had_setting = doc.settings.trackpad_swipe_fingers.take().is_some();
+                let had_legacy = doc
+                    .labs
+                    .as_mut()
+                    .and_then(|labs| labs.four_finger_swipe.take())
+                    .is_some();
+                if had_legacy {
+                    doc.prune_labs();
+                }
+                had_setting || had_legacy
+            }
             Key::Setting(setting) => {
                 let changed = setting.is_set(&doc.settings);
                 if changed {
@@ -625,7 +711,7 @@ fn run_reset(args: &[&str], path_override: Option<&Path>) -> Result<String, Stri
     }
 }
 
-/// `true` or `false`, the only values a `[labs]` switch takes.
+/// `true` or `false`, the only values a boolean `[settings]` or `[labs]` switch takes.
 fn parse_switch(key: Key, raw: &str) -> Result<bool, String> {
     match raw {
         "true" => Ok(true),
@@ -642,6 +728,17 @@ fn parse_points(key: SettingKey, raw: &str) -> Result<i64, String> {
         format!(
             "invalid value for {}: expected a whole number of points, got {raw:?}",
             key.as_str()
+        )
+    })
+}
+
+fn parse_percent(key: SettingKey, raw: &str) -> Result<i64, String> {
+    raw.parse().map_err(|_| {
+        format!(
+            "invalid value for {}: expected a whole number between {} and {}, got {raw:?}",
+            key.as_str(),
+            SwipeThreshold::MIN.percent(),
+            SwipeThreshold::MAX.percent(),
         )
     })
 }

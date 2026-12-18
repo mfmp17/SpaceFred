@@ -7,14 +7,20 @@ fn execute(
     rt: &mut WorkspaceRuntime<FakeBackend>,
     action: WorkerAction,
     outputs: &macos::DisplayOutputs,
-) -> Result<serde_json::Value, String> {
-    let Some(WorkerResult::Status { result, debug, .. }) = rt.execute(
+) -> Result<serde_json::Value, WorkerError> {
+    let Some(WorkerResult::Status { result, .. }) = rt.execute(
         WorkerCommand::Action(action, outputs.clone()),
         &AtomicBool::new(false),
     ) else {
         panic!("missing worker status");
     };
     assert_eq!(result?.failed, 0);
+    let Some(WorkerResult::Debug(Some(debug))) = rt.execute(
+        WorkerCommand::Debug(Some(outputs.clone())),
+        &AtomicBool::new(false),
+    ) else {
+        panic!("missing worker debug");
+    };
     Ok(serde_json::to_value(debug).unwrap())
 }
 

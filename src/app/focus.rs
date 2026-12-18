@@ -12,7 +12,9 @@ use crate::workspace::WorkspaceId;
 use crate::{AppInstanceId, PhysicalWindowId};
 
 mod chosen;
+mod cues;
 mod hover;
+mod recent;
 mod requests;
 mod target;
 
@@ -61,6 +63,13 @@ pub(super) struct DepartureGuard {
     /// The frontmost application then, for when Accessibility reports no
     /// focused window for it (or one that is not frontmost).
     pub(super) app: Option<AppInstanceId>,
+    /// Keeps rescuing a guarded off-screen modal whose rescue failed transiently even across an
+    /// in-flight focus request or past the 3 s Space-slide window.
+    pub(super) modal_rescue_pending: bool,
+    /// Window and workspace that departed on a `focused = None` cycle when a fallback
+    /// focus replaced `shown_focus`, so a delayed handoff to that app's parked sibling
+    /// is still guarded until this departure guard clears (#906).
+    pub(super) departed: Option<(PhysicalWindowId, WorkspaceId)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -76,7 +85,7 @@ pub(super) enum FocusPhase {
     /// Focus left behind; only a fresh, different report ends the guard.
     GuardedDeparture {
         guard: DepartureGuard,
-        /// When a focus follow that failed (not cancelled) began.
+        /// When a focus follow that failed (not cancelled) began (for the 3 s Space-slide retry).
         failed_follow_at: Option<Instant>,
     },
 }
@@ -93,8 +102,7 @@ pub(super) struct WorkspaceHistory {
 pub(super) struct FocusTracker {
     phase: FocusPhase,
     history: WorkspaceHistory,
-    /// An empty workspace chosen on another display while a window there kept
-    /// focus (`[labs] empty_workspace_focus`).
+    /// An empty workspace chosen on another display while a window there kept focus.
     empty_choice: Option<EmptyChoice>,
     /// The last focus Spaceman requested, for a late sibling handoff.
     handoff: Option<Handoff>,
@@ -106,6 +114,22 @@ pub(super) struct FocusTracker {
     last_warp: Option<(i32, i32)>,
     /// Managed windows by accepted focus, across workspaces: the Desk Switcher's order.
     mru: crate::window_mru::WindowMru,
+    /// The last accepted focus and the shown workspace it sat on, managed or
+    /// not: a floating or ignored window never leads the history above, and a
+    /// closed float leaves it at once, yet closing either can hand focus to a
+    /// parked sibling (#906).
+    shown_focus: Option<(PhysicalWindowId, WorkspaceId)>,
+    /// Whether `shown_focus` is currently live (false while retained across a
+    /// `focused = None` cycle for the set-aside sibling-focus guard).
+    shown_focus_live: bool,
+    /// Of `shown_focus` and a guarded departure, those an observation has
+    /// listed as windows. A transient popup (an `AXUnknown` menu such as
+    /// Chrome's profile menu) is never listed, so its closing is the user
+    /// choosing something in it, not macOS handing focus on (#970).
+    listed_focus: Vec<PhysicalWindowId>,
+    /// When focus (or an explicit workspace choice / consumed desktop click) was last
+    /// established, so passive empty-desktop click detection only reacts to newer clicks.
+    last_focus_at: Option<Instant>,
 }
 
 impl FocusRequest {
@@ -218,6 +242,9 @@ impl FocusTracker {
             && !(request.live(now) && request.explains(reported.as_ref()))
         {
             self.end_request();
+        }
+        if effective.is_none() {
+            self.shown_focus_live = false;
         }
         effective
     }
@@ -391,11 +418,36 @@ impl FocusTracker {
         }
     }
 
+    /// Attaches the departed `(window, workspace)` to the active departure guard.
+    pub(super) fn set_guard_departed(&mut self, departed: (PhysicalWindowId, WorkspaceId)) {
+        match &mut self.phase {
+            FocusPhase::InFlight {
+                departure: Some(guard),
+                ..
+            }
+            | FocusPhase::GuardedDeparture { guard, .. } => guard.departed = Some(departed),
+            _ => {}
+        }
+    }
+
     /// Drops the departure guard: Accessibility reported a new focus.
     pub(super) fn clear_guard(&mut self) {
         match &mut self.phase {
             FocusPhase::InFlight { departure, .. } => *departure = None,
             phase => *phase = FocusPhase::Synced,
+        }
+    }
+
+    /// Removes matching windows from an in-flight focus request's `stale` list (used when a
+    /// departing app returns onto screen within `FOCUS_SETTLE` so its child modal can rescue).
+    pub(super) fn prune_stale_matching(
+        &mut self,
+        mut drop_window: impl FnMut(&PhysicalWindowId) -> bool,
+    ) {
+        if let FocusPhase::InFlight { request, .. } = &mut self.phase {
+            request
+                .stale
+                .retain(|entry| entry.as_ref().is_none_or(|window| !drop_window(window)));
         }
     }
 
@@ -432,6 +484,63 @@ impl FocusTracker {
         };
     }
 
+    /// Marks the guarded window as needing continued off-screen modal rescue retries independently
+    /// of the 3 s Space-slide `failed_follow_at` timer.
+    pub(super) fn mark_modal_rescue_pending(&mut self) {
+        match &mut self.phase {
+            FocusPhase::GuardedDeparture { guard, .. } => guard.modal_rescue_pending = true,
+            FocusPhase::InFlight {
+                departure: Some(guard),
+                ..
+            } => guard.modal_rescue_pending = true,
+            _ => {
+                self.phase = FocusPhase::GuardedDeparture {
+                    guard: DepartureGuard {
+                        modal_rescue_pending: true,
+                        ..DepartureGuard::default()
+                    },
+                    failed_follow_at: None,
+                };
+            }
+        }
+    }
+
+    pub(super) fn clear_modal_rescue_pending(&mut self) {
+        match &mut self.phase {
+            FocusPhase::GuardedDeparture { guard, .. }
+            | FocusPhase::InFlight {
+                departure: Some(guard),
+                ..
+            } => guard.modal_rescue_pending = false,
+            _ => {}
+        }
+    }
+
+    pub(super) const fn modal_rescue_pending(&self) -> bool {
+        matches!(
+            &self.phase,
+            FocusPhase::GuardedDeparture {
+                guard: DepartureGuard {
+                    modal_rescue_pending: true,
+                    ..
+                },
+                ..
+            }
+        )
+    }
+
+    pub(super) const fn allows_modal_rescue_retry(&self) -> bool {
+        self.failed_follow_at().is_some() || self.modal_rescue_pending()
+    }
+
+    /// Whether `window` is currently held back as a departing focus (either in `DepartureGuard`
+    /// or as a stale report of an in-flight focus request) and not awaiting modal rescue retry.
+    pub(super) fn guards_departing_window(&self, now: Instant, window: &PhysicalWindowId) -> bool {
+        !self.allows_modal_rescue_retry()
+            && (self.guard().and_then(|g| g.window.as_ref()) == Some(window)
+                || self.explains(now, Some(window)))
+    }
+
     pub(super) const fn failed_follow_at(&self) -> Option<Instant> {
         match &self.phase {
             FocusPhase::GuardedDeparture {
@@ -454,12 +563,70 @@ impl FocusTracker {
         self.history
     }
 
+    pub(super) const fn last_focus_at(&self) -> Option<Instant> {
+        self.last_focus_at
+    }
+
+    pub(super) fn note_focus_at(&mut self, now: Instant) {
+        self.last_focus_at = Some(now);
+    }
+
     pub(super) const fn mru(&self) -> &crate::window_mru::WindowMru {
         &self.mru
     }
 
     pub(super) const fn mru_mut(&mut self) -> &mut crate::window_mru::WindowMru {
         &mut self.mru
+    }
+
+    /// The last accepted focus on a shown workspace, and that workspace.
+    pub(super) const fn shown_focus(&self) -> Option<&(PhysicalWindowId, WorkspaceId)> {
+        self.shown_focus.as_ref()
+    }
+
+    /// The accepted focus on a shown workspace while it is still live (not
+    /// retained across a `focused = None` cycle for the sibling-focus guard).
+    pub(super) fn live_shown_focus(&self) -> Option<&(PhysicalWindowId, WorkspaceId)> {
+        self.shown_focus_live
+            .then_some(self.shown_focus.as_ref())
+            .flatten()
+    }
+
+    pub(super) fn note_shown_focus(&mut self, window: PhysicalWindowId, workspace: WorkspaceId) {
+        self.shown_focus = Some((window, workspace));
+        self.shown_focus_live = true;
+    }
+
+    /// Records which of the shown focus and a guarded departure `listed`
+    /// reports as observed windows, forgetting any that is neither any more.
+    pub(super) fn note_listed_focus(&mut self, listed: impl Fn(&PhysicalWindowId) -> bool) {
+        let tracked: Vec<PhysicalWindowId> = self
+            .shown_focus
+            .iter()
+            .chain(self.guard().and_then(|guard| guard.departed.as_ref()))
+            .map(|(window, _)| window.clone())
+            .collect();
+        self.listed_focus.retain(|window| tracked.contains(window));
+        for window in tracked {
+            if !self.listed_focus.contains(&window) && listed(&window) {
+                self.listed_focus.push(window);
+            }
+        }
+    }
+
+    /// Whether an observation listed `window` while it was the shown focus or
+    /// a guarded departure.
+    pub(super) fn was_listed(&self, window: &PhysicalWindowId) -> bool {
+        self.listed_focus.contains(window)
+    }
+
+    pub(super) fn clear_live_shown_focus(&mut self) {
+        self.shown_focus_live = false;
+    }
+
+    pub(super) fn forget_shown_focus(&mut self) {
+        self.shown_focus = None;
+        self.shown_focus_live = false;
     }
 
     /// Remembers that the workspace took focus. The first record after a launch
@@ -490,8 +657,62 @@ impl FocusTracker {
         self.fullscreen_restore.contains(&workspace)
     }
 
+    pub(in crate::app) fn in_flight_stale(&self) -> Vec<Option<PhysicalWindowId>> {
+        match &self.phase {
+            FocusPhase::InFlight { request, .. } => {
+                let mut stale = request.stale.clone();
+                let target = Some(request.target.clone());
+                if !stale.contains(&target) {
+                    stale.push(target);
+                }
+                stale
+            }
+            _ => Vec::new(),
+        }
+    }
+
     pub(super) fn settle_fullscreen(&mut self, workspace: WorkspaceId) {
         self.fullscreen_restore.remove(&workspace);
+    }
+
+    pub(in crate::app) fn rehome_workspace(&mut self, source: WorkspaceId, target: WorkspaceId) {
+        if source == target {
+            return;
+        }
+        if self.history.current == Some(source) {
+            self.history.current = Some(target);
+        }
+        if self.history.previous == Some(source) {
+            self.history.previous = Some(target);
+        }
+        if self.history.current.is_some() && self.history.current == self.history.previous {
+            self.history.previous = None;
+        }
+        if self
+            .empty_choice
+            .as_ref()
+            .is_some_and(|choice| choice.workspace == source)
+        {
+            self.empty_choice = None;
+        }
+        if self.fullscreen_restore.remove(&source) {
+            self.fullscreen_restore.insert(target);
+        }
+        if let Some((_, workspace)) = &mut self.shown_focus
+            && *workspace == source
+        {
+            *workspace = target;
+        }
+        if let FocusPhase::InFlight {
+            departure: Some(guard),
+            ..
+        }
+        | FocusPhase::GuardedDeparture { guard, .. } = &mut self.phase
+            && let Some((_, workspace)) = &mut guard.departed
+            && *workspace == source
+        {
+            *workspace = target;
+        }
     }
 }
 

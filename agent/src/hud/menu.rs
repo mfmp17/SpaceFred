@@ -69,14 +69,17 @@ impl HudSink for LiveHudSink {
 
     fn set_app_place(&self, bundle_id: &str, place: Option<Place>) -> Result<(), String> {
         let mut doc = crate::rules::Doc::load();
-        doc.set_app_place(bundle_id, place);
-        doc.save()?;
+        doc.edit_and_save(|doc| {
+            doc.set_app_place(bundle_id, place);
+            Ok(())
+        })?;
         self.bridge.send(spaceman::app::UiAction::Retile);
-        self.window.update_if(|ui, _| {
+        self.window.update_if(move |ui, _| {
             if ui.drag.is_some() {
+                ui.doc.mark_reload_pending();
                 return false;
             }
-            ui.doc = crate::rules::Doc::load();
+            ui.doc = doc.clone();
             ui.look_up_apps();
             true
         });
@@ -116,6 +119,7 @@ pub fn build_app_menu(
     } else {
         PopupItem::new(ID_TOGGLE_PIN, format!("Pin {app_name} on all workspaces")).symbol("pin")
     };
+    let workspace = workspace.canonical();
     let route_item = |id: &str, home: WorkspaceId| {
         PopupItem::new(id, format!("Always open {app_name} on Workspace {home}"))
             .symbol("arrow.down.right.square")
@@ -144,6 +148,7 @@ pub fn resolve_app_menu_pick(
     current: Option<Place>,
     floats_by_default: bool,
 ) -> Option<Option<Place>> {
+    let workspace = workspace.canonical();
     // Floating, the way this app floats with the fewest rules: a built-in float needs none.
     let floating = (!floats_by_default).then_some(Place::Float);
     match picked {

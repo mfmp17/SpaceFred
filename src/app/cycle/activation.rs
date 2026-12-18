@@ -133,7 +133,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         frontmost: Option<&AppInstanceId>,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+        offscreen_modal: Option<crate::PhysicalWindowId>,
+    ) -> Result<CycleStatus, WorkerError> {
         let input = self
             .backend
             .recent_input()
@@ -147,19 +148,23 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         );
         let follow_started = self.backend.now();
         // A follow answers focus the user already moved: the pointer stays.
-        let followed = self.switch_with(
-            workspace,
-            outputs.clone(),
-            cancelled,
-            super::super::switching::RepeatSwitch::KeepFocus,
-            super::super::commands::CommandOrigin::Passive,
-        );
+        let followed = if let Some(dialog) = offscreen_modal {
+            self.switch_for_offscreen_modal(workspace, outputs.clone(), cancelled, dialog)
+        } else {
+            self.switch_with(
+                workspace,
+                outputs.clone(),
+                cancelled,
+                super::super::switching::RepeatSwitch::KeepFocus,
+                super::super::commands::CommandOrigin::Passive,
+            )
+        };
         // An activation (or a finished drag) cancels background cycles, often
         // the very one this follow answers (a notification click). A cancelled
         // follow lets the next cycle follow again; a switch that fails for any
         // other reason keeps focus suppressed so it can't loop, unless a macOS
         // Space slide explains the failure.
-        if matches!(&followed, Err(error) if error.ends_with("cancelled")) {
+        if matches!(&followed, Err(WorkerError::Cancelled)) {
             self.clear_suppressed_focus();
         } else if followed.is_err() {
             self.focus.follow_failed(follow_started);

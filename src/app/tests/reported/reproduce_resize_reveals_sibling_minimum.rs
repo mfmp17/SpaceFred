@@ -38,10 +38,6 @@ fn displays() -> macos::DisplayOutputs {
     .unwrap()
 }
 
-fn ws(n: u8) -> WorkspaceId {
-    WorkspaceId::new(n).unwrap()
-}
-
 fn command<B: WorkspaceBackend>(rt: &mut WorkspaceRuntime<B>, action: WorkerAction) -> CycleStatus {
     let Some(WorkerResult::Status { result, .. }) = rt.execute(
         WorkerCommand::Action(action, displays()),
@@ -282,8 +278,12 @@ impl WorkspaceBackend for RecordingToleranceBackend {
     fn pointer_location(&mut self) -> Option<(i32, i32)> {
         self.inner.pointer_location()
     }
-    fn hover_window_at(&mut self, point: (i32, i32)) -> Option<u32> {
-        self.inner.hover_window_at(point)
+    fn hover_window_at(
+        &mut self,
+        point: (i32, i32),
+        outputs: &macos::DisplayOutputs,
+    ) -> Option<u32> {
+        self.inner.hover_window_at(point, outputs)
     }
     fn mouse_down(&mut self) -> bool {
         self.inner.mouse_down()

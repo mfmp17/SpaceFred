@@ -60,6 +60,7 @@ fn a_departure_guard_survives_a_request_and_its_settling() {
     focus.guard_departure(DepartureGuard {
         window: Some(win(1)),
         app: Some(win(1).app),
+        ..DepartureGuard::default()
     });
     focus.request(now, win(2), []);
     assert_eq!(focus.guarded_window(), Some(&win(1)));
@@ -87,6 +88,7 @@ fn a_failed_follow_keeps_the_guard_and_is_forgotten_on_its_own() {
     focus.guard_departure(DepartureGuard {
         window: Some(win(1)),
         app: None,
+        ..DepartureGuard::default()
     });
     focus.follow_failed(now);
     assert_eq!(focus.failed_follow_at(), Some(now));
@@ -108,4 +110,27 @@ fn history_seeds_once_then_tracks_the_last_two_workspaces() {
         (history.current, history.previous),
         (Some(WorkspaceId::TWO), Some(WorkspaceId::ONE))
     );
+}
+
+#[test]
+fn modal_rescue_pending_survives_inflight_request_and_reclaim_late() {
+    let now = Instant::now();
+    let mut focus = FocusTracker::default();
+    focus.guard_departure(DepartureGuard {
+        window: Some(win(1)),
+        app: Some(win(1).app),
+        ..DepartureGuard::default()
+    });
+    focus.mark_modal_rescue_pending();
+    assert!(focus.modal_rescue_pending());
+
+    focus.request(now, win(2), []);
+    focus.reclaim_late(now, &win(3));
+    focus.end_request();
+    assert!(
+        focus.modal_rescue_pending(),
+        "modal_rescue_pending on DepartureGuard must survive InFlight -> end_request"
+    );
+    focus.clear_modal_rescue_pending();
+    assert!(!focus.modal_rescue_pending());
 }

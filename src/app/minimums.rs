@@ -64,6 +64,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if self.workspaces.deck(workspace).is_monocle() {
             return false;
         }
+        // A minimum has to be a size the layout can actually give the window.
+        // A window clamped to the whole display (as an app that refuses to
+        // shrink reports) is not one: with gaps or padding, the tile that spans
+        // the layout canvas is already narrower, so recording the display width
+        // would leave an unfittable minimum behind.
+        let usable = self.layout_settings(output).usable();
         let mut refused = false;
         for result in results {
             let (macos::ApplyOutcome::Constrained, Some(actual)) = (result.outcome, result.actual)
@@ -71,10 +77,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 continue;
             };
             let target = result.target;
-            let wider =
-                actual.width > target.width + MINIMUM_TOLERANCE && actual.width <= output.width;
-            let taller =
-                actual.height > target.height + MINIMUM_TOLERANCE && actual.height <= output.height;
+            let wider = actual.width > target.width + MINIMUM_TOLERANCE;
+            let taller = actual.height > target.height + MINIMUM_TOLERANCE;
             if !wider && !taller {
                 continue;
             }
@@ -83,10 +87,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .entry(result.window.clone())
                 .or_insert((0, 0));
             if wider {
-                minimum.0 = minimum.0.max(actual.width);
+                minimum.0 = minimum.0.max(actual.width.min(usable.width));
             }
             if taller {
-                minimum.1 = minimum.1.max(actual.height);
+                minimum.1 = minimum.1.max(actual.height.min(usable.height));
             }
             refused = true;
         }

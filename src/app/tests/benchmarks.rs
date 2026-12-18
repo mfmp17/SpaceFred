@@ -106,3 +106,48 @@ fn benchmark_new_window_event_to_correct_frame() {
         samples[samples.len() - 1]
     );
 }
+
+pub(super) fn benchmark_backend(window_count: u32) -> FakeBackend {
+    let app = AppInstanceId {
+        pid: 1,
+        launched_at: 1,
+    };
+    let mut frames = HashMap::new();
+    let mut windows = Vec::new();
+    for id in 1..=window_count {
+        let window = crate::PhysicalWindowId {
+            app: app.clone(),
+            window_id: id,
+        };
+        let frame = crate::Rect {
+            x: if id <= window_count / 2 { 50 } else { 1050 },
+            y: 20,
+            width: 400,
+            height: 300,
+        };
+        frames.insert(window.clone(), frame);
+        windows.push(crate::ObservedWindow {
+            id: window,
+            frame,
+            resizable: true,
+            title: None,
+            document: None,
+        });
+    }
+    FakeBackend {
+        frames,
+        observation: Some(crate::NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: vec![crate::AppObservation::Complete {
+                app: crate::ObservedApplication {
+                    id: app,
+                    bundle_id: "com.example.Benchmark".into(),
+                },
+                focused: None,
+                windows,
+            }],
+        }),
+        ..FakeBackend::default()
+    }
+}

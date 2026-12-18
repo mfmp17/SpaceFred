@@ -7,23 +7,10 @@
 use super::super::*;
 use crate::WorkspaceStep;
 
-fn ws(n: u8) -> WorkspaceId {
-    WorkspaceId::new(n).unwrap()
-}
-
 fn win(n: u32) -> crate::PhysicalWindowId {
     let mut window = window(n);
     window.app.pid = n as i32;
     window
-}
-
-fn rect(x: i32, y: i32, width: i32, height: i32) -> crate::Rect {
-    crate::Rect {
-        x,
-        y,
-        width,
-        height,
-    }
 }
 
 /// Main landscape, a left portrait (`secondary-id`) and a right portrait (`third-id`).
@@ -69,8 +56,6 @@ const CONFIG: &str = "version = 1
 [settings]
 layout = 'columns'
 workspace_order = [6, 4, 5, 8, 7, 9]
-[labs]
-workspace_steps = true
 [[workspaces]]
 workspace = 4
 monitor = 'secondary-id'

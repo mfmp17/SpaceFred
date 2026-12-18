@@ -35,9 +35,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     ) {
         let now = self.backend.now();
         let displays = self.displays.known_outputs();
-        let constrained = &mut self.constrained[workspace.index()];
-        let applied = &mut self.applied[workspace.index()];
-        let attempts = &mut self.apply_attempts[workspace.index()];
+        let state = &mut self.frame_state[workspace.index()];
+        let constrained = &mut state.constrained;
+        let applied = &mut state.applied;
+        let attempts = &mut state.apply_attempts;
         for result in results {
             match (result.outcome, result.actual) {
                 (macos::ApplyOutcome::Constrained, Some(actual)) => {

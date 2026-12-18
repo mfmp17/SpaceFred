@@ -49,6 +49,9 @@ pub struct HitWindow<'a> {
     pub layer: i64,
     pub alpha: f64,
     pub frame: Rect,
+    /// Whether this window passes mouse events through to windows underneath
+    /// (`NSWindow.ignoresMouseEvents`), known for Spaceman's own windows.
+    pub ignores_mouse_events: bool,
     /// `kCGWindowOwnerName` as reported by WindowServer, if present.
     pub owner_name: Option<&'a str>,
     /// Application bundle identifier when known (handles localized owner names).
@@ -107,11 +110,13 @@ pub fn should_strip_option(ctx: &OptionClickContext<'_>) -> bool {
         if window.layer >= POP_UP_MENU_LAYER {
             return false;
         }
-        // Skip Spaceman's own non-menu overlay windows (HUD, Window Overlay) so
-        // they never mask the real app window underneath. Spaceman's menu bar
-        // icon is protected by `menu_bar_strips` and the system menu bar at
-        // layer 24 directly behind it.
-        if window.owner_pid == ctx.self_pid {
+        // Skip Spaceman's own click-through overlay windows (pass-through Window
+        // Overlay dim, Focus Border/Dim, Drag Outline, Ghost Slots) so they never
+        // mask the real app window underneath. Interactive Spaceman overlay panels
+        // (`!ignores_mouse_events`, such as a Window Overlay card, clickable HUD,
+        // or Desk Switcher) handle the click themselves, so they fall through to
+        // the `layer >= DOCK_LAYER` check below and preserve Option (#930).
+        if window.owner_pid == ctx.self_pid && window.ignores_mouse_events {
             continue;
         }
         // Stop on desktop/wallpaper (layer < 0), Dock (layer 20), menu bar /
@@ -153,6 +158,7 @@ mod tests {
             layer,
             alpha: 1.0,
             frame,
+            ignores_mouse_events: false,
             owner_name: Some("App"),
             bundle_id: Some("com.example.App"),
         }
@@ -245,6 +251,7 @@ mod tests {
                     layer,
                     alpha: 1.0,
                     frame: rect(0, 0, 1728, 30),
+                    ignores_mouse_events: false,
                     owner_name: Some("ThirdPartyStatus"),
                     bundle_id: Some("com.example.Status"),
                 },
@@ -271,6 +278,7 @@ mod tests {
                 layer: POP_UP_MENU_LAYER,
                 alpha: 1.0,
                 frame: rect(1200, 37, 260, 320),
+                ignores_mouse_events: false,
                 owner_name: Some("Spaceman"),
                 bundle_id: Some("anomaly.spaceman"),
             },
@@ -297,6 +305,7 @@ mod tests {
                 layer: DOCK_LAYER,
                 alpha: 1.0,
                 frame: rect(400, 1010, 900, 70),
+                ignores_mouse_events: false,
                 owner_name: Some("Dock"),
                 bundle_id: Some("com.apple.dock"),
             },
@@ -328,6 +337,7 @@ mod tests {
                     layer: 3,
                     alpha: 1.0,
                     frame: rect(1200, 45, 360, 420),
+                    ignores_mouse_events: false,
                     owner_name,
                     bundle_id,
                 },
@@ -356,6 +366,7 @@ mod tests {
             layer: -2_147_483_623,
             alpha: 1.0,
             frame: rect(0, 0, 1728, 1117),
+            ignores_mouse_events: false,
             owner_name: Some("Wallpaper"),
             bundle_id: Some("com.apple.wallpaper.agent"),
         }];
@@ -391,6 +402,7 @@ mod tests {
                 layer: 25,
                 alpha: 0.0,
                 frame: rect(0, 0, 1728, 1117),
+                ignores_mouse_events: false,
                 owner_name: Some("GhostOverlay"),
                 bundle_id: None,
             },
@@ -400,15 +412,17 @@ mod tests {
                 layer: 25,
                 alpha: f64::NAN,
                 frame: rect(0, 0, 1728, 1117),
+                ignores_mouse_events: false,
                 owner_name: Some("NanOverlay"),
                 bundle_id: None,
             },
-            // Spaceman's own non-activating HUD / Window Overlay.
+            // Spaceman's own click-through overlay (pass-through dim, focus cues, drag outline).
             HitWindow {
                 owner_pid: SELF_PID,
                 layer: 25,
                 alpha: 1.0,
                 frame: rect(0, 0, 1728, 1117),
+                ignores_mouse_events: true,
                 owner_name: Some("Spaceman"),
                 bundle_id: Some("anomaly.spaceman"),
             },
@@ -426,14 +440,14 @@ mod tests {
         }));
 
         // When Spaceman's menu bar icon (self_pid, layer 25) sits over the
-        // auto-hidden system menu bar (layer 24), skipping self_pid still hits
-        // the system menu bar and preserves Option.
+        // auto-hidden system menu bar (layer 24), it preserves Option.
         let auto_hidden_bar = [
             HitWindow {
                 owner_pid: SELF_PID,
                 layer: 25,
                 alpha: 1.0,
                 frame: rect(1200, 0, 48, 24),
+                ignores_mouse_events: false,
                 owner_name: Some("Spaceman"),
                 bundle_id: Some("anomaly.spaceman"),
             },
@@ -442,6 +456,7 @@ mod tests {
                 layer: MAIN_MENU_LAYER,
                 alpha: 1.0,
                 frame: rect(0, 0, 1728, 24),
+                ignores_mouse_events: false,
                 owner_name: Some("Window Server"),
                 bundle_id: None,
             },
@@ -455,6 +470,73 @@ mod tests {
             self_pid: SELF_PID,
             menu_bar_strips: &[],
             windows: &auto_hidden_bar,
+        }));
+    }
+
+    #[test]
+    fn preserves_option_on_interactive_window_overlay_card_over_unfocused_app() {
+        let bars = menu_bars();
+        // While the pointer is on a Window Overlay card, Rune flips the panel's
+        // ignoresMouseEvents to false. Even when the window underneath belongs to
+        // a different process than the frontmost app, the overlay panel handles
+        // the click itself, so Option must not be stripped (#930).
+        let windows = [
+            HitWindow {
+                owner_pid: SELF_PID,
+                layer: 25,
+                alpha: 1.0,
+                frame: rect(0, 0, 1728, 1117),
+                ignores_mouse_events: false,
+                owner_name: Some("Spaceman"),
+                bundle_id: Some("anomaly.spaceman"),
+            },
+            app_window(OTHER_PID, 0, rect(100, 100, 800, 600)),
+        ];
+        assert!(!should_strip_option(&OptionClickContext {
+            enabled: true,
+            option_held: true,
+            point: (300, 300),
+            frontmost_pid: Some(FRONT_PID),
+            self_pid: SELF_PID,
+            menu_bar_strips: &bars,
+            windows: &windows,
+        }));
+    }
+
+    #[test]
+    fn handles_spaceman_settings_window_like_normal_app_window() {
+        let bars = menu_bars();
+        let windows = [
+            HitWindow {
+                owner_pid: SELF_PID,
+                layer: 0,
+                alpha: 1.0,
+                frame: rect(200, 200, 900, 650),
+                ignores_mouse_events: false,
+                owner_name: Some("Spaceman"),
+                bundle_id: Some("anomaly.spaceman"),
+            },
+            app_window(FRONT_PID, 0, rect(0, 37, 1728, 1080)),
+        ];
+        // Option-clicking Settings from another frontmost app keeps that app visible.
+        assert!(should_strip_option(&OptionClickContext {
+            enabled: true,
+            option_held: true,
+            point: (400, 400),
+            frontmost_pid: Some(FRONT_PID),
+            self_pid: SELF_PID,
+            menu_bar_strips: &bars,
+            windows: &windows,
+        }));
+        // Option-clicking inside Settings while Settings itself is frontmost preserves Option.
+        assert!(!should_strip_option(&OptionClickContext {
+            enabled: true,
+            option_held: true,
+            point: (400, 400),
+            frontmost_pid: Some(SELF_PID),
+            self_pid: SELF_PID,
+            menu_bar_strips: &bars,
+            windows: &windows,
         }));
     }
 

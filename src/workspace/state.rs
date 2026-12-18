@@ -41,6 +41,24 @@ impl SavedSlot {
     }
 }
 
+/// Saved workspaces `1–10` for one non-main display when `settings.per_display_workspaces` is on.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct SavedDisplayPool {
+    pub(crate) selector: DisplaySelector,
+    pub(crate) active: WorkspaceId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous: Option<WorkspaceId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) layouts: Vec<crate::layout_tree::LayoutTree>,
+    pub(crate) slots: Vec<Vec<SavedSlot>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) floating: Vec<(crate::PhysicalWindowId, WorkspaceId)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) last_focused: Vec<Option<crate::SlotId>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) fullscreen_layout: Vec<bool>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct WorkspaceState {
     pub(super) active: Vec<(DisplaySelector, WorkspaceId)>,
@@ -68,6 +86,9 @@ pub(crate) struct WorkspaceState {
     /// workspace into fullscreen layout mode.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) maximized: Vec<Option<crate::SlotId>>,
+    /// Extra per-display workspace sets `1–10` when `settings.per_display_workspaces` is on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) display_pools: Vec<SavedDisplayPool>,
 }
 
 impl WorkspaceState {
@@ -81,67 +102,70 @@ impl WorkspaceState {
         {
             return Err("workspace state contains more than 36 workspaces".into());
         }
-        for (index, slots) in self.slots.iter().enumerate() {
-            let next_slot_id = slots
+        validate_workspace_lists(
+            "workspace",
+            &self.slots,
+            &self.layouts,
+            &[
+                ("last-focused", &self.last_focused),
+                ("maximized", &self.maximized),
+            ],
+        )?;
+        if self.display_pools.len() > WorkspaceId::EXTRA_DISPLAY_POOLS {
+            return Err("workspace state contains too many display workspace pools".into());
+        }
+        let mut selectors = HashSet::new();
+        for pool in &self.display_pools {
+            if pool.selector == DisplaySelector::Main {
+                return Err("main display cannot use an extra workspace pool".into());
+            }
+            if !selectors.insert(&pool.selector) {
+                return Err("duplicate display workspace pool selector".into());
+            }
+            if pool.active.number().is_none() {
+                return Err("display pool active workspace must be 1 through 10".into());
+            }
+            if pool.previous.is_some_and(|ws| ws.number().is_none()) {
+                return Err("display pool previous workspace must be 1 through 10".into());
+            }
+            if pool.slots.len() > WorkspaceId::NUMBERED_COUNT
+                || pool.layouts.len() > WorkspaceId::NUMBERED_COUNT
+                || pool.last_focused.len() > WorkspaceId::NUMBERED_COUNT
+                || pool.fullscreen_layout.len() > WorkspaceId::NUMBERED_COUNT
+            {
+                return Err("display pool contains more than 10 workspaces".into());
+            }
+            validate_workspace_lists(
+                "display pool workspace",
+                &pool.slots,
+                &pool.layouts,
+                &[("last-focused", &pool.last_focused)],
+            )?;
+            if pool
+                .floating
                 .iter()
-                .map(|slot| slot.id.0)
-                .max()
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or("workspace slot ID cannot be incremented")?;
-            if let Some(slot) = slots.iter().find(|slot| slot.weight == 0) {
-                return Err(format!(
-                    "workspace {}: slot {} has zero weight",
-                    index + 1,
-                    slot.id.0
-                ));
-            }
-            let slots = slots.iter().map(SavedSlot::slot).collect::<Vec<_>>();
-            crate::Model {
-                workspace: crate::model::Workspace {
-                    slots: slots.clone(),
-                },
-                continuity: HashMap::new(),
-                next_slot_id,
-            }
-            .validate()
-            .map_err(|error| format!("workspace {}: {error}", index + 1))?;
-            if let Some(layout) = self.layouts.get(index) {
-                layout
-                    .validate(&slots)
-                    .map_err(|error| format!("workspace {}: {error}", index + 1))?;
-            }
-        }
-        if self.layouts.len() > self.slots.len() {
-            return Err("workspace layouts have no matching slot state".into());
-        }
-        for (name, intents) in [
-            ("last-focused", &self.last_focused),
-            ("maximized", &self.maximized),
-        ] {
-            for (index, slot) in intents.iter().enumerate() {
-                if let Some(slot) = slot
-                    && !self
-                        .slots
-                        .get(index)
-                        .is_some_and(|slots| slots.iter().any(|candidate| candidate.id == *slot))
-                {
-                    return Err(format!(
-                        "workspace {} {name} slot {} does not exist",
-                        index + 1,
-                        slot.0
-                    ));
-                }
+                .any(|(_, workspace)| workspace.number().is_none())
+            {
+                return Err("display pool floating workspace must be 1 through 10".into());
             }
         }
         let mut tiled = HashSet::new();
-        for window in self.slots.iter().flatten().map(SavedSlot::identity_window) {
+        let all_slots = self
+            .slots
+            .iter()
+            .chain(self.display_pools.iter().flat_map(|pool| &pool.slots))
+            .flatten();
+        for window in all_slots.map(SavedSlot::identity_window) {
             if !tiled.insert(window) {
                 return Err("tiled window is owned by multiple workspaces".into());
             }
         }
         let mut floating = HashSet::new();
-        for (window, _) in &self.floating {
+        let all_floating = self
+            .floating
+            .iter()
+            .chain(self.display_pools.iter().flat_map(|pool| &pool.floating));
+        for (window, _) in all_floating {
             if tiled.contains(window) {
                 return Err("window is both tiled and floating".into());
             }
@@ -178,4 +202,62 @@ impl WorkspaceState {
         }
         used
     }
+}
+
+fn validate_workspace_lists(
+    label: &str,
+    slots_list: &[Vec<SavedSlot>],
+    layouts: &[crate::layout_tree::LayoutTree],
+    intents: &[(&str, &[Option<crate::SlotId>])],
+) -> Result<(), String> {
+    for (index, slots) in slots_list.iter().enumerate() {
+        let next_slot_id = slots
+            .iter()
+            .map(|slot| slot.id.0)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("workspace slot ID cannot be incremented")?;
+        if let Some(slot) = slots.iter().find(|slot| slot.weight == 0) {
+            return Err(format!(
+                "{label} {}: slot {} has zero weight",
+                index + 1,
+                slot.id.0
+            ));
+        }
+        let slots = slots.iter().map(SavedSlot::slot).collect::<Vec<_>>();
+        crate::Model {
+            workspace: crate::model::Workspace {
+                slots: slots.clone(),
+            },
+            continuity: HashMap::new(),
+            next_slot_id,
+        }
+        .validate()
+        .map_err(|error| format!("{label} {}: {error}", index + 1))?;
+        if let Some(layout) = layouts.get(index) {
+            layout
+                .validate(&slots)
+                .map_err(|error| format!("{label} {}: {error}", index + 1))?;
+        }
+    }
+    if layouts.len() > slots_list.len() {
+        return Err("workspace layouts have no matching slot state".into());
+    }
+    for &(name, list) in intents {
+        for (index, slot) in list.iter().enumerate() {
+            if let Some(slot) = slot
+                && !slots_list
+                    .get(index)
+                    .is_some_and(|slots| slots.iter().any(|candidate| candidate.id == *slot))
+            {
+                return Err(format!(
+                    "{label} {} {name} slot {} does not exist",
+                    index + 1,
+                    slot.0
+                ));
+            }
+        }
+    }
+    Ok(())
 }

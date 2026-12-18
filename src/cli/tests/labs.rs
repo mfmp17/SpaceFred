@@ -42,7 +42,7 @@ fn config_gets_sets_and_resets_labs_activity() {
     .unwrap();
     assert_eq!(show["labs"]["activity"], true);
     // Unset switches stay out of the JSON instead of printing null.
-    assert_eq!(show["labs"].get("workspace_steps"), None);
+    assert_eq!(show["labs"].get("window_overlay"), None);
     assert_eq!(show["labs"].get("scratchpad"), None);
     let shown = Config::parse(&temp.run(&["config", "show"]).stdout.unwrap()).unwrap();
     assert!(shown.labs().activity);
@@ -93,15 +93,14 @@ fn config_show_lists_only_the_lab_switches_the_file_sets() {
     assert_eq!(labs.get("scratchpad"), Some(&Value::Bool(true)));
     for unset in [
         "activity",
-        "portrait_edge_rows",
-        "physical_displays",
-        "recent_focus",
-        "swipe_switch",
+        "focus_follows_mouse",
+        "window_overlay",
+        "command_tab",
     ] {
         assert!(!labs.contains_key(unset), "{unset} in {shown}");
     }
     let text = temp.run(&["config", "show"]).stdout.unwrap();
-    assert!(!text.contains("swipe_switch"), "{text}");
+    assert!(!text.contains("window_overlay"), "{text}");
 }
 
 #[test]
@@ -136,7 +135,7 @@ fn rules_add_windows_flag_writes_the_route_key_and_keeps_it() {
     );
     // Later edits through the CLI rewrite the file; the key must come through them.
     for edit in [
-        &["config", "set", "labs.route_all_windows", "true"][..],
+        &["config", "set", "layout", "columns"][..],
         &["rules", "add", "--app", "com.example.Notes", "--tile"],
     ] {
         let outcome = temp.run(edit);
@@ -151,8 +150,7 @@ fn rules_add_windows_flag_writes_the_route_key_and_keeps_it() {
     .unwrap();
     assert_eq!(listed["rules"][0]["windows"], "all");
     assert!(listed["rules"][1].get("windows").is_none());
-    let config = Config::parse(&temp.read()).unwrap();
-    assert!(config.labs().route_all_windows);
+    assert!(Config::parse(&temp.read()).is_ok());
 }
 
 #[test]
@@ -168,13 +166,6 @@ fn config_gets_sets_and_resets_menu_bar_icon() {
     let set = temp.run(&["config", "set", "settings.menu_bar_icon", "compact"]);
     assert_eq!(set.exit_code, 0, "{:?}", set.stderr);
     assert_eq!(set.stdout.as_deref(), Some("set menu_bar_icon = compact"));
-    // The file keeps the choice, but the menu bar waits for its Lab.
-    assert_eq!(
-        Config::parse(&temp.read()).unwrap().menu_bar_icon(),
-        MenuBarIcon::Full
-    );
-    let lab = temp.run(&["config", "set", "labs.menu_bar_icon_style", "true"]);
-    assert_eq!(lab.exit_code, 0, "{:?}", lab.stderr);
     assert_eq!(
         Config::parse(&temp.read()).unwrap().menu_bar_icon(),
         MenuBarIcon::Compact

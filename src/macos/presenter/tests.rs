@@ -312,3 +312,60 @@ fn lanes_are_bounded_and_exit_once_idle() {
     assert!(presenter.wait_idle(WAIT));
     assert_eq!(recorder.writes(10), [(7, 7), (8, 8)]);
 }
+
+#[test]
+fn window_handle_cache_remembers_missing_ids_without_thrashing_while_picking_up_new_windows() {
+    let mut cache = super::WindowHandleCache::default();
+    let mut walks = 0;
+
+    // Initial lookup enumerates once and caches window 10.
+    assert_eq!(
+        cache.get_or_enumerate(10, || {
+            walks += 1;
+            vec![(10, "h10")]
+        }),
+        Some(&"h10")
+    );
+    assert_eq!(walks, 1);
+
+    // Window 10 closes mid-hold: mark_gone prevents repeated 120 Hz AXWindows walks.
+    cache.mark_gone(10);
+    for _ in 0..5 {
+        assert_eq!(
+            cache.get_or_enumerate(10, || {
+                walks += 1;
+                Vec::new()
+            }),
+            None
+        );
+    }
+    assert_eq!(walks, 1);
+
+    // A genuinely new window 20 opened mid-hold triggers one re-enumeration and resolves.
+    assert_eq!(
+        cache.get_or_enumerate(20, || {
+            walks += 1;
+            vec![(20, "h20")]
+        }),
+        Some(&"h20")
+    );
+    assert_eq!(walks, 2);
+
+    // An unknown window 99 absent from enumeration is recorded missing and not re-walked.
+    assert_eq!(
+        cache.get_or_enumerate(99, || {
+            walks += 1;
+            vec![(20, "h20")]
+        }),
+        None
+    );
+    assert_eq!(walks, 3);
+    assert_eq!(
+        cache.get_or_enumerate(99, || {
+            walks += 1;
+            Vec::new()
+        }),
+        None
+    );
+    assert_eq!(walks, 3);
+}

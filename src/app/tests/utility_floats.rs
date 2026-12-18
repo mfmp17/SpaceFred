@@ -484,3 +484,493 @@ fn a_pin_rule_reload_leaves_a_parked_note_titled(quiet_title: &str) {
     }
     assert_eq!(active(&runtime), Some(WorkspaceId::TWO));
 }
+
+#[test]
+fn toggle_float_on_focused_pinned_float_tiles_it_onto_shown_workspace() {
+    let editor = window(10);
+    let mut runtime = runtime(FakeBackend {
+        frames: HashMap::from([(editor.clone(), frame(50))]),
+        observation: Some(observation(&editor, frame(50))),
+        focused: Some(editor.clone()),
+        ..FakeBackend::default()
+    });
+    let cancelled = AtomicBool::new(false);
+    runtime.cycle(outputs(), &cancelled).unwrap();
+    assert_eq!(
+        runtime.workspaces.workspace_of(&editor),
+        Some(WorkspaceId::ONE)
+    );
+
+    runtime.toggle_pin(outputs(), &cancelled).unwrap();
+    assert!(runtime.workspaces.is_pinned_by_hand(&editor));
+    assert_eq!(
+        runtime.workspaces.floating_workspace_of(&editor),
+        Some(WorkspaceId::ONE)
+    );
+
+    runtime.backend.focused = None;
+    runtime
+        .switch(WorkspaceId::TWO, outputs(), &cancelled)
+        .unwrap();
+    assert_eq!(active(&runtime), Some(WorkspaceId::TWO));
+    assert!(!runtime.parked.contains_key(&editor));
+
+    runtime.backend.focused = Some(editor.clone());
+    let editor_frame = runtime.backend.frames[&editor];
+    runtime.backend.observation = Some(observation(&editor, editor_frame));
+    runtime.toggle_float(outputs(), &cancelled).unwrap();
+
+    assert!(!runtime.workspaces.is_pinned(&editor));
+    assert_eq!(runtime.workspaces.floating_workspace_of(&editor), None);
+    assert_eq!(
+        runtime.workspaces.workspace_of(&editor),
+        Some(WorkspaceId::TWO)
+    );
+    assert!(!runtime.parked.contains_key(&editor));
+
+    let tiled_frame = runtime.backend.frames[&editor];
+    runtime.backend.observation = Some(observation(&editor, tiled_frame));
+    runtime.cycle(outputs(), &cancelled).unwrap();
+    assert_eq!(
+        runtime.workspaces.workspace_of(&editor),
+        Some(WorkspaceId::TWO)
+    );
+    assert!(!runtime.parked.contains_key(&editor));
+}
+
+#[test]
+fn toggle_float_on_rule_pinned_float_away_from_home_reports_stays_floating() {
+    let note_win = sticky(10);
+    let mut runtime = runtime_with_config(
+        stickies_backend(&[(note_win.clone(), note(40))]),
+        pin_config(),
+    );
+    let cancelled = AtomicBool::new(false);
+    runtime.cycle(outputs(), &cancelled).unwrap();
+    runtime
+        .switch(WorkspaceId::TWO, outputs(), &cancelled)
+        .unwrap();
+    runtime.backend.focused = Some(note_win.clone());
+    let err = runtime
+        .toggle_float(outputs(), &cancelled)
+        .err()
+        .expect("rule-pinned float must refuse to tile");
+    assert!(
+        err.to_string().contains("stays floating"),
+        "expected rule-pin refusal, got: {err}"
+    );
+    assert!(runtime.workspaces.is_pinned(&note_win));
+}
+
+#[test]
+fn toggle_float_refuses_to_tile_pinned_float_dragged_onto_unmanaged_display() {
+    let editor = window(10);
+    let mut runtime = runtime(FakeBackend {
+        frames: HashMap::from([(editor.clone(), frame(50))]),
+        observation: Some(observation(&editor, frame(50))),
+        focused: Some(editor.clone()),
+        ..FakeBackend::default()
+    });
+    runtime.scope = ManagementScope::Main;
+    let cancelled = AtomicBool::new(false);
+    runtime.cycle(outputs(), &cancelled).unwrap();
+    runtime.toggle_pin(outputs(), &cancelled).unwrap();
+    assert!(runtime.workspaces.is_pinned_by_hand(&editor));
+
+    let on_secondary = frame(1150);
+    runtime.backend.frames.insert(editor.clone(), on_secondary);
+    runtime.backend.observation = Some(observation(&editor, on_secondary));
+    runtime.backend.focused = Some(editor.clone());
+    let err = runtime
+        .toggle_float(outputs(), &cancelled)
+        .err()
+        .expect("pinned float on unmanaged display must refuse to tile");
+    assert!(
+        err.to_string()
+            .contains("outside the managed display scope"),
+        "expected scope error, got: {err}"
+    );
+    assert!(runtime.workspaces.is_pinned_by_hand(&editor));
+    assert_eq!(runtime.workspaces.workspace_of(&editor), None);
+}
+
+#[test]
+fn per_display_status_menu_tracks_pinned_and_ignored_focus_on_secondary() {
+    let tile = window(10);
+    let pin = sticky(11);
+    let ignored = crate::PhysicalWindowId {
+        app: AppInstanceId {
+            pid: 9,
+            launched_at: 9,
+        },
+        window_id: 12,
+    };
+    let on_secondary = note(1150);
+    let config = Config::parse(
+        "version = 1
+[settings]
+per_display_workspaces = true
+[[rules]]
+bundle_id = 'com.apple.Stickies'
+action = 'pin'
+[[rules]]
+bundle_id = 'com.example.Ignored'
+action = 'ignore'
+",
+    )
+    .unwrap();
+    let observe =
+        |tile_frame: crate::Rect, focused: &crate::PhysicalWindowId| crate::NativeObservation {
+            cycle: 0,
+            mouse_down: false,
+            applications: vec![
+                crate::AppObservation::Complete {
+                    app: crate::ObservedApplication {
+                        id: tile.app.clone(),
+                        bundle_id: "com.example.Editor".into(),
+                    },
+                    focused: (focused == &tile).then(|| tile.clone()),
+                    windows: vec![crate::ObservedWindow {
+                        id: tile.clone(),
+                        frame: tile_frame,
+                        resizable: true,
+                        title: None,
+                        document: None,
+                    }],
+                },
+                crate::AppObservation::Complete {
+                    app: crate::ObservedApplication {
+                        id: pin.app.clone(),
+                        bundle_id: STICKIES.into(),
+                    },
+                    focused: (focused == &pin).then(|| pin.clone()),
+                    windows: vec![crate::ObservedWindow {
+                        id: pin.clone(),
+                        frame: on_secondary,
+                        resizable: true,
+                        title: None,
+                        document: None,
+                    }],
+                },
+                crate::AppObservation::Complete {
+                    app: crate::ObservedApplication {
+                        id: ignored.app.clone(),
+                        bundle_id: "com.example.Ignored".into(),
+                    },
+                    focused: (focused == &ignored).then(|| ignored.clone()),
+                    windows: vec![crate::ObservedWindow {
+                        id: ignored.clone(),
+                        frame: on_secondary,
+                        resizable: true,
+                        title: None,
+                        document: None,
+                    }],
+                },
+            ],
+        };
+    let backend = FakeBackend {
+        frames: HashMap::from([
+            (tile.clone(), frame(50)),
+            (pin.clone(), on_secondary),
+            (ignored.clone(), on_secondary),
+        ]),
+        focused: Some(tile.clone()),
+        frontmost: Some(tile.app.clone()),
+        observation: Some(observe(frame(50), &tile)),
+        ..FakeBackend::default()
+    };
+    let mut rt = runtime_with_config(backend, config);
+    let cancelled = AtomicBool::new(false);
+
+    rt.cycle(outputs(), &cancelled).unwrap();
+    let tile_frame = rt.backend.frames[&tile];
+    rt.backend.observation = Some(observe(tile_frame, &tile));
+    let status = rt.cycle(outputs(), &cancelled).unwrap();
+    assert!(rt.workspaces.is_pinned(&pin));
+    assert_eq!(rt.workspaces.workspace_of_any(&ignored), None);
+    assert_eq!(rt.focus.history().current, Some(WorkspaceId::ONE));
+    assert!(status.menu[0].bind_number_shortcuts && !status.menu[1].bind_number_shortcuts);
+
+    // Focus pinned window on Secondary: history.current stays on Main, but menu shortcuts move.
+    rt.backend.focused = Some(pin.clone());
+    rt.backend.frontmost = Some(pin.app.clone());
+    rt.backend.observation = Some(observe(tile_frame, &pin));
+    let status = rt.cycle(outputs(), &cancelled).unwrap();
+    assert_eq!(rt.focus.history().current, Some(WorkspaceId::ONE));
+    assert!(!status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts);
+
+    // Switching Main to an empty workspace guards the pin and returns shortcuts to Main.
+    let status = rt.switch(WorkspaceId::TWO, outputs(), &cancelled).unwrap();
+    assert!(status.menu[0].bind_number_shortcuts && !status.menu[1].bind_number_shortcuts);
+
+    // Focusing an ignored window on Secondary moves shortcuts to Secondary too.
+    rt.backend.focused = Some(ignored.clone());
+    rt.backend.frontmost = Some(ignored.app.clone());
+    rt.backend.observation = Some(observe(tile_frame, &ignored));
+    let status = rt.cycle(outputs(), &cancelled).unwrap();
+    assert!(!status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts);
+
+    // Switching Main back to its occupied workspace immediately records shown_focus on Main.
+    let status = rt.switch(WorkspaceId::ONE, outputs(), &cancelled).unwrap();
+    assert!(status.menu[0].bind_number_shortcuts && !status.menu[1].bind_number_shortcuts);
+}
+
+fn two_app_obs(
+    first: (&crate::PhysicalWindowId, &str, Option<crate::Rect>),
+    second: (&crate::PhysicalWindowId, &str, Option<crate::Rect>),
+    focused: Option<&crate::PhysicalWindowId>,
+) -> crate::NativeObservation {
+    let make = |(win, bundle, rect): (&crate::PhysicalWindowId, &str, Option<crate::Rect>)| {
+        crate::AppObservation::Complete {
+            app: crate::ObservedApplication {
+                id: win.app.clone(),
+                bundle_id: bundle.into(),
+            },
+            focused: (focused == Some(win)).then(|| win.clone()),
+            windows: rect
+                .map(|frame| crate::ObservedWindow {
+                    id: win.clone(),
+                    frame,
+                    resizable: true,
+                    title: None,
+                    document: None,
+                })
+                .into_iter()
+                .collect(),
+        }
+    };
+    crate::NativeObservation {
+        cycle: 0,
+        mouse_down: false,
+        applications: vec![make(first), make(second)],
+    }
+}
+
+#[test]
+fn per_display_status_menu_falls_back_to_main_when_secondary_pin_or_ignored_closes() {
+    let secondary_ws = WorkspaceId::for_pool(1, 1).unwrap();
+    for action in ["pin", "ignore"] {
+        let (tile, aux, on_secondary) = (window(10), sticky(11), note(1150));
+        let config = Config::parse(&format!(
+            "version = 1\n[settings]\nper_display_workspaces = true\n[[rules]]\nbundle_id = '{STICKIES}'\naction = '{action}'\n"
+        ))
+        .unwrap();
+        let backend = FakeBackend {
+            frames: HashMap::from([(tile.clone(), frame(50)), (aux.clone(), on_secondary)]),
+            focused: Some(tile.clone()),
+            frontmost: Some(tile.app.clone()),
+            observation: Some(two_app_obs(
+                (&tile, "com.example.Editor", Some(frame(50))),
+                (&aux, STICKIES, Some(on_secondary)),
+                Some(&tile),
+            )),
+            ..FakeBackend::default()
+        };
+        let mut rt = runtime_with_config(backend, config);
+        let cancelled = AtomicBool::new(false);
+        rt.cycle(outputs(), &cancelled).unwrap();
+        let tile_frame = rt.backend.frames[&tile];
+        rt.backend.observation = Some(two_app_obs(
+            (&tile, "com.example.Editor", Some(tile_frame)),
+            (&aux, STICKIES, Some(on_secondary)),
+            Some(&tile),
+        ));
+        rt.cycle(outputs(), &cancelled).unwrap();
+
+        rt.backend.focused = Some(aux.clone());
+        rt.backend.frontmost = Some(aux.app.clone());
+        rt.backend.observation = Some(two_app_obs(
+            (&tile, "com.example.Editor", Some(tile_frame)),
+            (&aux, STICKIES, Some(on_secondary)),
+            Some(&aux),
+        ));
+        let status = rt.cycle(outputs(), &cancelled).unwrap();
+        assert_eq!(rt.focus.history().current, Some(WorkspaceId::ONE));
+        assert!(!status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts);
+
+        // Close aux while its app stays frontmost (focused = None): shown_focus is retained for
+        // the sibling-focus guard, but live_shown_focus clears and shortcuts fall back to Main.
+        rt.backend.frames.remove(&aux);
+        rt.backend.server_frames.remove(&aux);
+        rt.backend.focused = None;
+        rt.backend.frontmost = Some(aux.app.clone());
+        rt.backend.observation = Some(two_app_obs(
+            (&tile, "com.example.Editor", Some(tile_frame)),
+            (&aux, STICKIES, None),
+            None,
+        ));
+        let status = rt.cycle(outputs(), &cancelled).unwrap();
+        assert_eq!(rt.focus.shown_focus(), Some(&(aux.clone(), secondary_ws)));
+        assert_eq!(rt.focus.live_shown_focus(), None);
+        assert!(
+            status.menu[0].bind_number_shortcuts && !status.menu[1].bind_number_shortcuts,
+            "action={action}: closing aux on Secondary must fall back to Main shortcuts"
+        );
+    }
+}
+
+#[test]
+fn per_display_unpin_and_toggle_float_on_secondary_keep_menu_shortcuts_on_secondary() {
+    let secondary_ws = WorkspaceId::for_pool(1, 1).unwrap();
+    for tile_it in [false, true] {
+        let main_tile = window(10);
+        let pin = crate::PhysicalWindowId {
+            app: AppInstanceId {
+                pid: 2,
+                launched_at: 2,
+            },
+            window_id: 11,
+        };
+        let on_secondary = frame(1150);
+        let config =
+            Config::parse("version = 1\n[settings]\nper_display_workspaces = true\n").unwrap();
+        let backend = FakeBackend {
+            frames: HashMap::from([(main_tile.clone(), frame(50)), (pin.clone(), on_secondary)]),
+            focused: Some(pin.clone()),
+            frontmost: Some(pin.app.clone()),
+            observation: Some(two_app_obs(
+                (&main_tile, "com.example.Editor", Some(frame(50))),
+                (&pin, "com.example.Notes", Some(on_secondary)),
+                Some(&pin),
+            )),
+            ..FakeBackend::default()
+        };
+        let mut rt = runtime_with_config(backend, config);
+        let cancelled = AtomicBool::new(false);
+        rt.cycle(outputs(), &cancelled).unwrap();
+        let main_frame = rt.backend.frames[&main_tile];
+
+        rt.toggle_pin(outputs(), &cancelled).unwrap();
+        assert!(rt.workspaces.is_pinned_by_hand(&pin));
+        let pin_frame = rt.backend.frames[&pin];
+
+        rt.backend.focused = Some(main_tile.clone());
+        rt.backend.frontmost = Some(main_tile.app.clone());
+        rt.backend.observation = Some(two_app_obs(
+            (&main_tile, "com.example.Editor", Some(main_frame)),
+            (&pin, "com.example.Notes", Some(pin_frame)),
+            Some(&main_tile),
+        ));
+        let status = rt.cycle(outputs(), &cancelled).unwrap();
+        assert_eq!(rt.focus.history().current, Some(WorkspaceId::ONE));
+        assert!(status.menu[0].bind_number_shortcuts && !status.menu[1].bind_number_shortcuts);
+
+        rt.backend.focused = Some(pin.clone());
+        rt.backend.frontmost = Some(pin.app.clone());
+        rt.backend.observation = Some(two_app_obs(
+            (&main_tile, "com.example.Editor", Some(main_frame)),
+            (&pin, "com.example.Notes", Some(pin_frame)),
+            Some(&pin),
+        ));
+        let status = rt.cycle(outputs(), &cancelled).unwrap();
+        assert_eq!(rt.focus.history().current, Some(WorkspaceId::ONE));
+        assert!(!status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts);
+
+        let status = if tile_it {
+            rt.toggle_float(outputs(), &cancelled).unwrap()
+        } else {
+            rt.toggle_pin(outputs(), &cancelled).unwrap()
+        };
+        assert!(!rt.workspaces.is_pinned(&pin));
+        assert_eq!(rt.focus.history().current, Some(secondary_ws));
+        assert!(
+            !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts,
+            "tile_it={tile_it}: unpinning/tiling focused pin must keep Secondary shortcuts"
+        );
+    }
+}
+
+#[test]
+fn request_focus_and_cycle_focus_on_dragged_pin_record_live_display_workspace() {
+    let secondary_ws = WorkspaceId::for_pool(1, 1).unwrap();
+    let (main_tile, pin, on_main, on_secondary) = (window(10), sticky(11), note(60), note(1150));
+    let config = Config::parse(&format!(
+        "version = 1\n[settings]\nper_display_workspaces = true\n[[rules]]\nbundle_id = '{STICKIES}'\naction = 'pin'\n"
+    ))
+    .unwrap();
+    let backend = FakeBackend {
+        frames: HashMap::from([(main_tile.clone(), frame(50)), (pin.clone(), on_main)]),
+        focused: Some(main_tile.clone()),
+        frontmost: Some(main_tile.app.clone()),
+        observation: Some(two_app_obs(
+            (&main_tile, "com.example.Editor", Some(frame(50))),
+            (&pin, STICKIES, Some(on_main)),
+            Some(&main_tile),
+        )),
+        ..FakeBackend::default()
+    };
+    let mut rt = runtime_with_config(backend, config);
+    let cancelled = AtomicBool::new(false);
+    rt.cycle(outputs(), &cancelled).unwrap();
+    assert!(rt.workspaces.is_pinned(&pin));
+    assert_eq!(
+        rt.workspaces.floating_workspace_of(&pin),
+        Some(WorkspaceId::ONE)
+    );
+
+    // Drag the pinned float onto Secondary while its home stays WorkspaceId::ONE.
+    rt.backend.frames.insert(pin.clone(), on_secondary);
+    rt.backend.server_frames.insert(pin.clone(), on_secondary);
+
+    // Raw request_focus must not blindly record the pin's home workspace on Main.
+    rt.focus.forget_shown_focus();
+    assert!(rt.request_focus(&pin, [Some(main_tile.clone())]));
+    assert_eq!(rt.focus.shown_focus(), None);
+
+    // Cycling focus from main_tile onto the dragged pin records Secondary's visible workspace.
+    rt.backend.focused = Some(main_tile.clone());
+    rt.backend.frontmost = Some(main_tile.app.clone());
+    rt.focus.end_request();
+    let status = rt.cycle_focus(outputs(), &cancelled).unwrap();
+    assert_eq!(rt.focus.shown_focus(), Some(&(pin.clone(), secondary_ws)));
+    assert!(!status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts);
+
+    // Explicit switch_target to the dragged pin on its home workspace also records Secondary.
+    rt.backend.focused = Some(main_tile.clone());
+    rt.backend.frontmost = Some(main_tile.app.clone());
+    rt.focus.end_request();
+    let status = rt
+        .switch_target(
+            WorkspaceId::ONE,
+            Some(crate::window_mru::SwitchWindowTarget::Window(pin.window_id)),
+            outputs(),
+            &cancelled,
+            super::commands::CommandOrigin::Explicit,
+        )
+        .unwrap();
+    assert_eq!(rt.focus.shown_focus(), Some(&(pin, secondary_ws)));
+    assert!(!status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts);
+}
+
+#[test]
+fn shortcut_section_resolves_hidden_home_pin_to_its_visible_display() {
+    let config = Config::parse(
+        "version = 1
+[settings]
+per_display_workspaces = true
+",
+    )
+    .unwrap();
+    let secondary_shown = WorkspaceId::for_pool(1, 1).unwrap();
+    let secondary_hidden_home = WorkspaceId::for_pool(1, 3).unwrap();
+    let pin = sticky(99);
+    let mut backend = FakeBackend::default();
+    backend
+        .frames
+        .insert(pin.clone(), rect(1100, 120, 320, 220));
+    let mut rt = runtime_with_config(backend, config);
+    rt.note_outputs(&outputs());
+    rt.workspaces
+        .own_floating(pin.clone(), secondary_hidden_home);
+    assert!(rt.workspaces.pin(pin.clone()));
+    rt.workspaces.show_on("secondary-id", secondary_shown);
+    // Simulate a pin focused under its hidden home workspace when no live_shown_focus is recorded.
+    rt.focus.forget_shown_focus();
+    rt.record_focused_workspace(secondary_hidden_home);
+    let visible = rt.visible_workspaces(&outputs());
+    let menu = rt.workspace_menu(&visible, &outputs());
+    assert!(
+        !menu[0].bind_number_shortcuts && menu[1].bind_number_shortcuts,
+        "hidden home workspace on Secondary must bind number shortcuts to Secondary, not Main"
+    );
+}

@@ -32,6 +32,12 @@ pub(super) fn value_at(x: f32, width: f32, max: i32) -> i32 {
     (fraction * max as f32).round() as i32
 }
 
+/// Steps `value` by `delta` within `[0, max]` without shrinking a value already
+/// above `max` (set directly in `config.toml`).
+pub(super) fn step_value(value: i32, delta: i32, max: i32) -> i32 {
+    value.saturating_add(delta).clamp(0, max.max(value))
+}
+
 pub(super) fn slider(p: Paint, key: &str, label: &str, value: i32, channel: Channel) -> El {
     let c = &p.k.c;
     let fraction = (value as f32 / channel.max.max(1) as f32).clamp(0.0, 1.0);
@@ -62,6 +68,9 @@ pub(super) fn slider(p: Paint, key: &str, label: &str, value: i32, channel: Chan
         .key(key)
         .role("slider")
         .label(label)
+        .a11y_value(format!("{value} px"))
+        .range_value(f64::from(value), 0.0, f64::from(channel.max.max(value)))
+        .range_step(1.0)
         .size(WIDTH, HEIGHT)
         .on_drag(move |ui: &mut Ui, drag: &mut Drag, tx: &mut Tx| {
             let base = current(ui);
@@ -78,8 +87,11 @@ pub(super) fn slider(p: Paint, key: &str, label: &str, value: i32, channel: Chan
         })
         .on_step(move |ui: &mut Ui, delta, _: &mut Tx| {
             let base = ui.doc.spacing();
-            let value = ((channel.get)(&base) + delta).clamp(0, channel.max);
-            ui.set_spacing((channel.set)(base, value));
+            let current = (channel.get)(&base);
+            let value = step_value(current, delta, channel.max);
+            if value != current {
+                ui.set_spacing((channel.set)(base, value));
+            }
         })
         .focus_ring(2.0, 2.0, c.border_focus)
         .child(track)
@@ -111,5 +123,15 @@ mod tests {
         assert_eq!(value_at(WIDTH / 2.0, WIDTH, 32), 16);
         assert_eq!(value_at(WIDTH - THUMB / 2.0, WIDTH, 32), 32);
         assert_eq!(value_at(WIDTH + 40.0, WIDTH, 32), 32);
+    }
+
+    #[test]
+    fn stepping_right_preserves_a_config_gap_above_slider_max() {
+        assert_eq!(step_value(40, 1, 32), 40);
+        assert_eq!(step_value(40, 5, 32), 40);
+        assert_eq!(step_value(40, -1, 32), 39);
+        assert_eq!(step_value(32, 1, 32), 32);
+        assert_eq!(step_value(31, 1, 32), 32);
+        assert_eq!(step_value(0, -1, 32), 0);
     }
 }

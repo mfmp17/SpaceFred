@@ -1,57 +1,62 @@
 # Compatibility
 
-Spaceman is macOS-only. The app plist declares macOS 14.0 as its minimum, but the declared minimum,
-newer macOS releases, and supported CPU architectures have not yet been validated on clean machines.
-Treat compatibility as experimental rather than guaranteed.
+Spaceman is macOS-only and declares macOS 14.0 as its minimum deployment target (`arm64` release
+builds; see [Development](development.md) and [Releasing](releasing.md) for source builds). Clean-machine
+validation across macOS releases remains experimental; see [Known Limitations](limitations.md).
 
-AppKit calls must exist on macOS 14. The menu bar's workspace rows build their app icons from the
-attachment attribute directly rather than with `+attributedStringWithAttachment:attributes:`, which
-is macOS 15+ and stopped the agent on macOS 14.5 the first time an occupied workspace was listed
-(#779).
+## Input, Permissions, and Login Item
 
-The source build requires:
+- **Keyboard layouts:** Numbered workspace shortcuts use the physical ANSI number row (`1`–`9`, `0`
+  for 10); character shortcuts follow the active macOS input source. On layouts that type
+  `@ [ ] { } | \ ~` only through `Option` (such as German QWERTZ), brand-new installs seed
+  `[shortcuts] modifier = "ctrl+alt"` and plain-Option built-ins skip conflicting chords; see
+  [Configuration › Shortcuts](configuration.md#shortcuts).
+- **Launch at Login:** Uses macOS Service Management (`SMAppService`), which requires a signed app
+  bundle and may ask for approval in System Settings › General › Login Items & Extensions.
+- **Accessibility:** Granted in System Settings › Privacy & Security (`Accessibility` through macOS
+  26, `Device Control and Data Access` on macOS 27.0–27.2, and `System & App Protection Override` on
+  macOS 27.3+, where apps are added via the notification prompt or `+` rather than drag-and-drop).
 
-- Xcode command-line tools with `codesign` and `security`;
-- Rust 1.100.0 from `rust-toolchain.toml`;
-- a `Developer ID Application` signing identity, or an `Apple Development` identity for a local
-  build. Releases still require Developer ID (`scripts/validate-release.sh`).
+## Window Eligibility and Classification
 
-The documented numbered-workspace shortcuts assume an ANSI number row. Other keyboard layouts may
-not produce every required physical shortcut.
+Spaceman observes on-screen normal-level (`kCGWindowLayer = 0`) Accessibility elements with role
+`AXWindow` and subrole `AXStandardWindow`, `AXDialog`, `AXSystemDialog`, `AXFloatingWindow`, or
+`AXSystemFloatingWindow` that are not minimized, not in macOS native fullscreen, centered on an
+attached display, and expose a settable position (dialog and floating subroles are observed only
+when they expose an enabled close button, a regular-app fullscreen button, or
+modal/Open-Save/Cancel/default dialog controls, so transient buttonless completion popups,
+screen-share pills, and search bars such as Emacs child frames and Xcode's Open Quickly remain
+ignored):
 
-`Launch at Login` uses macOS Service Management's `SMAppService` and therefore requires a properly
-signed application bundle. macOS may require explicit approval under **System Settings > General >
-Login Items & Extensions**.
+- **Tiled by default:** Standard windows (`AXStandardWindow`, excluding Chromium popups below) with
+  a settable size and either a fullscreen button, an enabled zoom button (covering SwiftUI/scene
+  apps such as FaceTime, Phone, News, Podcasts, Games, Shortcuts, and Finder's Get Info), or
+  borderless regular-app windows without close/fullscreen buttons (such as Ghostty with
+  `window-decoration = false`), unless listed in `FLOATING_BUNDLES`. Fixed-aspect-ratio windows
+  (such as FaceTime) fill one axis of their tile.
+- **Floated on their workspace:** Dialog and floating subroles (`AXDialog`, `AXSystemDialog`,
+  `AXFloatingWindow`, `AXSystemFloatingWindow`, such as Little Ardia, Arc's Little Arc, Settings
+  windows, and inspectors), modal windows, AppKit Open/Save panels (`open-panel` / `save-panel`),
+  windows with `AXCancelButton` or buttonless `AXDefaultButton`, Chromium popup and extension
+  pop-out windows (which expose a native title-bar label via `AXTitleUIElement`, unlike tabbed
+  browser, PWA, or `devtools://` windows), standard windows with a close button and neither a
+  fullscreen button nor an enabled zoom button (settings panes, splash screens), accessory-app
+  windows without an enabled fullscreen button, movable non-resizable windows, built-in utility
+  floats, and `float`-rule matches. They keep their native size and park or restore with their
+  workspace (including initial splashes/panels under a bundle `route` rule; see
+  [Configuration](configuration.md#current-schema)). A `tile` rule tiles any of them, placing a
+  window that refuses or resets resize at its tile's origin at its own size.
+- **Ignored (global):** Non-zero window layers (`kCGWindowLayer != 0`, such as Picture-in-Picture or
+  popped-out Slack Huddles — though off-screen modal dialogs on layers 3 and 8, such as JetBrains
+  exit prompts and AppKit modal panels, are rescued onto screen when their app's workspace restores
+  or receives focus), `AXUnknown` popups (anchored browser toolbar popups, Find-in-Page bars,
+  tooltips), sheets (`AXSheet`), popovers (`AXPopover`), buttonless accessory-app windows,
+  `ignore`-rule matches, and apps with incomplete Accessibility support.
 
-Accessibility grants live in **System Settings > Privacy & Security**. The list is named
-`Accessibility` through macOS 26, `Device Control and Data Access` on macOS 27.0 through 27.2, and
-`System & App Protection Override` on macOS 27.3 and later. macOS 27.3 no longer accepts a dragged
-app tile in that list, so the setup guide asks for a click on the Privacy & Security notification or
-the list's `+` button instead.
+Bare executables launched outside an `.app` bundle have no Launch Services launch date, so Spaceman
+distinguishes process incarnations by kernel start time instead.
 
-Spaceman observes normal-level (`kCGWindowLayer = 0`) Accessibility elements with role `AXWindow`
-and subrole `AXStandardWindow` that are on screen, not minimized, not in native fullscreen, centered
-on an attached display, and expose a settable position. Standard windows with a fullscreen button
-(or borderless regular-app windows without close/fullscreen buttons, such as Ghostty with
-`window-decoration = false`) and a settable size can tile. A regular application's fullscreen button
-may be disabled (as while a window shows a sheet), and a window without one tiles when its zoom
-button is enabled: SwiftUI and scene-based windows such as FaceTime, Phone, News, Podcasts, Games,
-Shortcuts, System Settings and Finder's Get Info expose no fullscreen button. Windows that keep
-their own aspect ratio (FaceTime) fill their tile along one side and leave the rest of it empty.
-Modal windows, AppKit Open/Save file panels (`AXIdentifier` `open-panel` / `save-panel`),
-windows exposing a cancel button (`AXCancelButton`), buttonless windows exposing a default button
-(`AXDefaultButton`), standard windows with a close button but neither a fullscreen button nor an
-enabled zoom button (such as settings windows and splash screens),
-accessory-application windows whose fullscreen button is disabled or absent, movable non-resizable
-windows, and windows matched by a `float` rule retain their frame but park and reveal with their
-logical workspace. Under a bundle-level `route` rule, an application's first window floats on the
-routed workspace even when it is one of these (a splash, or an Open/Save panel shown before any other
-window), and is parked there if that workspace is hidden (see
-[Configuration](configuration.md#current-schema)). A `tile` rule tiles any of them, though a window that cannot resize keeps its own
-size inside its tile. Always-on-top overlays at non-zero window layers (`kCGWindowLayer != 0`, such
-as popped-out Slack Huddles and Picture-in-Picture windows), buttonless accessory-application
-windows, utility panels, dialogs with other subroles, and applications with incomplete or unusual
-Accessibility implementations remain global and are ignored so Spaceman never fights their bounds.
+## Self-Moving Windows and Parking
 
 Some applications reposition their own windows. If a parked window reappears on screen while its
 application is frontmost and that application already has a window on the workspace where it
@@ -79,35 +84,30 @@ revealed so normal workspace adoption can recover an app that relaunched with st
 Other windows an application keeps off screen itself are left alone rather than parked, and never
 recorded as recovery frames.
 
-Apps run as a bare executable rather than opened as an `.app` (for example a development build
-started from a terminal) have no LaunchServices launch date; Spaceman tells their process
-incarnations apart by kernel process start time instead and manages their windows like any other.
+If an app leaves an on-screen window out of its Accessibility window list for more than ~2 seconds,
+Spaceman releases its tile (or forgets its float). When that same window comes back while another
+window of its app still holds a tile, it floats where the app put it, on the workspace showing it,
+instead of splitting that tile again. Once Spaceman has observed it again for ~2 seconds without
+another omission, it tiles on that workspace. A window you floated by hand floats again in place,
+still pinned if you pinned it. Your own choices still win: a `float` or `tile` rule, a route for
+every window, `float_new_windows`, and Toggle Float, Pin or a move on the waiting window apply at
+once.
 
-Native tabs in any app (Finder, Safari, Terminal and others) keep their tile when the evidence is
-unambiguous: one window of the app leaves, one arrives in its place with focus and the tile's frame,
-and the tile keeps its slot, order and place. Ghostty native tabs are the primary
-stable-logical-window target: only for Ghostty does ambiguous evidence hold the slot for a bounded
-settle; for other apps it is treated as one window closing and another opening. Replacement is
-conservative: when the evidence is ambiguous, Spaceman never guesses which window replaced which.
+## Native Tabs and Multiple Displays
 
-Unresolved Ghostty slots still count toward application workspace affinity, and pending replacement
-candidates are reserved against adoption by another workspace while reconciliation settles.
+Native tabs in Safari, Finder, Terminal, Chrome, and other apps preserve their tile slot, order, and
+split weight when replacement evidence is unambiguous (one window leaves and one arrives focused at
+that frame). Ghostty native tabs additionally hold ambiguous transitions for a bounded settle window
+(preserving workspace affinity and reserving candidate windows) instead of guessing.
 
-Multiple displays are supported dynamically. `secondary` means the first non-main display reported by
-macOS. Exact duplicate display names are ambiguous; prefer UUIDs. Missing assigned displays fall back
-to main until they reconnect.
+Displays are tracked dynamically (`secondary` is the first non-main display; prefer UUIDs over
+duplicate display names, and missing displays fall back to `main` until reconnected). Parking checks
+every attached display's bounds (allowing at most a 1-pixel corner slice on screen and ignoring
+empty gaps between staggered monitors) and re-parks hidden windows before focus-follow runs whenever
+display topology changes. Unplugged recovery displays fall back to `main`. Mission Control still
+lists parked windows; see [Known Limitations](limitations.md) to group thumbnails by app.
 
-Parking checks the full window rectangle against all attached displays and chooses an exposed edge,
-including when the window's assigned display has neighbors on both sides. A window counts as on
-screen when more than a one-pixel-wide column of it shows on a display, so one wider than its tile that
-overflows the display edge is still parked. When a display is added or removed, every hidden window
-is re-parked against the new arrangement before focus follow or reappearance handling runs (a failed
-write is retried each cycle), and a recovery frame whose display is gone is restored onto the main
-display. Empty gaps between
-staggered displays are not treated as a window reappearing on screen. Native clamping and application
-behavior still require live qualification on a particular display arrangement. Mission Control
-still shows parked windows; with **Group windows by application** off it can shrink every thumbnail
-to fit them (see [Known Limitations](limitations.md)).
-
-Spaceman uses the private `_AXUIElementGetWindow` symbol. It requires no SIP change, but an OS update
-could remove or alter that symbol. Mac App Store distribution is not supported.
+Spaceman dynamically resolves private `_AXUIElementGetWindow` and SkyLight focus/hotkey symbols (with
+automatic public Accessibility/AppKit focus fallback); none require disabling SIP, and Mac App Store
+distribution is not supported. See
+[Security and Privacy › Native Interfaces](security-and-privacy.md#native-interfaces).

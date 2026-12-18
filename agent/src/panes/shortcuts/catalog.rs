@@ -72,24 +72,13 @@ impl Action {
     }
 }
 
-const fn action(
-    id: &'static str,
-    title: &'static str,
-    command: &'static str,
-    default: Option<(bool, Key)>,
-) -> Action {
+const fn action(id: &'static str, title: &'static str, command: &'static str) -> Action {
     Action {
         id,
         title,
         command,
-        default,
+        default: spaceman::shortcuts::built_in_action_default(command),
     }
-}
-
-const TAB: Key = Key::Code(0x30);
-const SPACE: Key = Key::Code(0x31);
-const fn letter(shift: bool, character: char) -> Option<(bool, Key)> {
-    Some((shift, Key::Character(character)))
 }
 
 fn is_numbered_switch(command: &str, key: Key) -> bool {
@@ -97,8 +86,8 @@ fn is_numbered_switch(command: &str, key: Key) -> bool {
 }
 
 const fn switch_space(number: u8) -> Action {
-    action(
-        match number {
+    Action {
+        id: match number {
             1 => "switch-space-1",
             2 => "switch-space-2",
             3 => "switch-space-3",
@@ -110,7 +99,7 @@ const fn switch_space(number: u8) -> Action {
             9 => "switch-space-9",
             _ => "switch-space-10",
         },
-        match number {
+        title: match number {
             1 => "Switch to space 1",
             2 => "Switch to space 2",
             3 => "Switch to space 3",
@@ -122,7 +111,7 @@ const fn switch_space(number: u8) -> Action {
             9 => "Switch to space 9",
             _ => "Switch to space 10",
         },
-        match number {
+        command: match number {
             1 => "switch 1",
             2 => "switch 2",
             3 => "switch 3",
@@ -134,8 +123,8 @@ const fn switch_space(number: u8) -> Action {
             9 => "switch 9",
             _ => "switch 10",
         },
-        Some((false, Key::Number(number))),
-    )
+        default: Some((false, Key::Number(number))),
+    }
 }
 
 pub const SWITCH_SPACES: [Action; 10] = [
@@ -152,107 +141,57 @@ pub const SWITCH_SPACES: [Action; 10] = [
 ];
 
 pub const WORKSPACE_ACTIONS: &[Action] = &[
-    action(
-        "back-and-forth",
-        "Previous workspace",
-        "back-and-forth",
-        Some((false, TAB)),
-    ),
+    action("back-and-forth", "Previous workspace", "back-and-forth"),
     action(
         "move-workspace",
         "Move workspace to next display",
         "move-workspace next",
-        Some((true, TAB)),
     ),
 ];
 
-/// The Workspace Steps Lab's shortcuts, listed while `[labs] workspace_steps` is on. None has
-/// a built-in chord.
+/// Workspace step shortcuts; none has a built-in chord.
 pub const WORKSPACE_STEP_ACTIONS: &[Action] = &[
     action(
         "switch-next",
         "Step to next workspace on display",
         "switch next",
-        None,
     ),
     action(
         "switch-prev",
         "Step to previous workspace on display",
         "switch prev",
-        None,
     ),
     action(
         "move-next",
         "Move window to next workspace on display",
         "move next",
-        None,
     ),
     action(
         "move-prev",
         "Move window to previous workspace on display",
         "move prev",
-        None,
     ),
 ];
 
 pub const LAYOUT_ACTIONS: &[Action] = &[
-    action(
-        "focus-next",
-        "Next window",
-        "focus next",
-        letter(false, '`'),
-    ),
-    action(
-        "focus-prev",
-        "Previous window",
-        "focus prev",
-        letter(true, '`'),
-    ),
-    action("focus-left", "Focus left", "focus left", letter(false, 'h')),
-    action("focus-down", "Focus down", "focus down", letter(false, 'j')),
-    action("focus-up", "Focus up", "focus up", letter(false, 'k')),
-    action(
-        "focus-right",
-        "Focus right",
-        "focus right",
-        letter(false, 'l'),
-    ),
-    action(
-        "move-left",
-        "Move left",
-        "move-direction left",
-        letter(true, 'h'),
-    ),
-    action(
-        "move-down",
-        "Move down",
-        "move-direction down",
-        letter(true, 'j'),
-    ),
-    action("move-up", "Move up", "move-direction up", letter(true, 'k')),
-    action(
-        "move-right",
-        "Move right",
-        "move-direction right",
-        letter(true, 'l'),
-    ),
-    action("layout", "Flip split", "layout", letter(false, '/')),
-    action("shrink", "Shrink tile", "resize shrink", letter(false, '-')),
-    action("grow", "Grow tile", "resize grow", letter(false, '=')),
-    action(
-        "float",
-        "Toggle floating window",
-        "float",
-        Some((true, SPACE)),
-    ),
-    action(
-        "fullscreen",
-        "Fullscreen layout",
-        "fullscreen",
-        letter(true, 'f'),
-    ),
-    action("balance", "Balance layout", "balance", None),
-    action("retile", "Retile", "retile", None),
+    action("focus-next", "Next window", "focus next"),
+    action("focus-prev", "Previous window", "focus prev"),
+    action("focus-recent", "Last used window", "focus recent"),
+    action("focus-left", "Focus left", "focus left"),
+    action("focus-down", "Focus down", "focus down"),
+    action("focus-up", "Focus up", "focus up"),
+    action("focus-right", "Focus right", "focus right"),
+    action("move-left", "Move left", "move-direction left"),
+    action("move-down", "Move down", "move-direction down"),
+    action("move-up", "Move up", "move-direction up"),
+    action("move-right", "Move right", "move-direction right"),
+    action("layout", "Flip split", "layout"),
+    action("shrink", "Shrink tile", "resize shrink"),
+    action("grow", "Grow tile", "resize grow"),
+    action("float", "Toggle floating window", "float"),
+    action("fullscreen", "Fullscreen layout", "fullscreen"),
+    action("balance", "Balance layout", "balance"),
+    action("retile", "Retile", "retile"),
 ];
 
 pub fn all() -> impl Iterator<Item = &'static Action> {
@@ -513,6 +452,22 @@ mod tests {
         assert_eq!(
             find("switch-prev").unwrap().title,
             "Step to previous workspace on display"
+        );
+    }
+
+    #[test]
+    fn the_last_used_window_action_starts_unbound() {
+        let action = find("focus-recent").unwrap();
+        assert_eq!(action.title, "Last used window");
+        assert_eq!(action.default, None);
+        assert!(action.chords(&Shortcuts::default(), &[]).is_empty());
+        // Every other action keeps a distinct title, so Settings rows stay unambiguous.
+        assert_eq!(all().filter(|other| other.title == action.title).count(), 1);
+        let bound = parse("\"ctrl+alt+r\" = \"focus recent\"");
+        assert_eq!(action.chords(&bound, &[]), [chord("ctrl+alt+r")]);
+        assert_eq!(
+            occupant(&bound, &[], chord("ctrl+alt+r")),
+            Some(Occupant::Action(action))
         );
     }
 

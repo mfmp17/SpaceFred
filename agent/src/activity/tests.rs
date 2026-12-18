@@ -117,3 +117,85 @@ fn workspace_switch_diffs_stay_out_of_recent_activity() {
     assert_eq!(report.rows.len(), 1);
     assert_eq!(report.rows[0].title, "Agent stopped cleanly");
 }
+
+#[test]
+fn activity_pane_tails_appends_waits_for_partial_lines_and_reloads_on_rotation() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("spaceman-activity-tail-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let live = dir.join("journal.jsonl");
+    let rotated = dir.join("journal.1.jsonl");
+    let stop_line = |t| format!("{{\"t\":{t},\"kind\":\"stop\"}}\n");
+    let marked_line = |t| format!("{{\"t\":{t},\"kind\":\"marked_wrong\"}}\n");
+
+    std::fs::write(&live, stop_line(10_000)).unwrap();
+    let mut pane = super::ActivityPane::default();
+    assert!(pane.poll_paths(&live, &rotated, 20_000));
+    assert_eq!(pane.report.total_events, 1);
+    // Unchanged file is a no-op.
+    assert!(!pane.poll_paths(&live, &rotated, 20_000));
+
+    // Append a partial line without trailing newline: ignored until completed.
+    let second = marked_line(15_000);
+    let split = second.len() / 2;
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&live)
+            .unwrap();
+        f.write_all(&second.as_bytes()[..split]).unwrap();
+    }
+    assert!(pane.poll_paths(&live, &rotated, 20_000));
+    assert_eq!(pane.report.total_events, 1);
+    assert_eq!(pane.report.skipped_lines, 0);
+
+    // Finish the line: incremental tail picks it up cleanly.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&live)
+            .unwrap();
+        f.write_all(&second.as_bytes()[split..]).unwrap();
+    }
+    assert!(pane.poll_paths(&live, &rotated, 20_000));
+    assert_eq!(pane.report.total_events, 2);
+    assert_eq!(pane.report.skipped_lines, 0);
+
+    // Rotate live -> rotated and start a smaller live file: triggers full reload.
+    std::fs::rename(&live, &rotated).unwrap();
+    std::fs::write(&live, stop_line(18_000)).unwrap();
+    assert!(pane.poll_paths(&live, &rotated, 20_000));
+    assert_eq!(pane.report.total_events, 3);
+
+    // Atomically replace live via rename with a larger file (len >= live_offset)
+    // whose first line has a different byte length than the prior live_offset (34 != 26),
+    // while leaving rotated untouched: (dev, ino) mismatch must force a full reload
+    // from byte 0 (without (dev, ino), seeking to byte 26 slices mid-JSON and skips a line).
+    let replacement = dir.join("journal.jsonl.new");
+    let replaced_body = format!(
+        "{}{}{}{}",
+        marked_line(18_500),
+        marked_line(19_000),
+        marked_line(19_500),
+        marked_line(19_800),
+    );
+    assert!(replaced_body.len() as u64 >= std::fs::metadata(&live).unwrap().len());
+    std::fs::write(&replacement, replaced_body).unwrap();
+    std::fs::rename(&replacement, &live).unwrap();
+    assert!(pane.poll_paths(&live, &rotated, 20_000));
+    // 2 events in rotated (1 Stop + 1 MarkedWrong) + 4 MarkedWrong in replaced live = 6 total,
+    // 0 skipped, and the stale 18_000 Stop row is gone (only 1 Stop remains from rotated).
+    assert_eq!(pane.report.total_events, 6);
+    assert_eq!(pane.report.skipped_lines, 0);
+    assert_eq!(
+        pane.report
+            .rows
+            .iter()
+            .filter(|row| row.title == "Agent stopped cleanly")
+            .count(),
+        1
+    );
+
+    drop(std::fs::remove_dir_all(&dir));
+}

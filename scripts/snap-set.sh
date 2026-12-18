@@ -15,6 +15,7 @@ mkdir -p "$out"
 cargo build --locked -q -p spaceman-agent
 target="$(cargo metadata --locked --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
 bin="$target/debug/spaceman-agent"
+failed=0
 for scene in "$@"; do
   for size in $sizes; do
     for theme in $themes; do
@@ -22,9 +23,13 @@ for scene in "$@"; do
       [ "$theme" = dark ] || name="$name-$theme"
       extra=()
       if [ -n "${TREE:-}" ] && [ "$theme" = dark ]; then extra+=(--tree "$out/$name.json"); fi
-      "$bin" --size "$size" --scene "$scene" --theme "$theme" --snap "$out/$name.png" \
-        "${extra[@]+"${extra[@]}"}" >/dev/null 2>&1 || echo "failed: $scene at $size ($theme)" >&2
+      if ! "$bin" --size "$size" --scene "$scene" --theme "$theme" --snap "$out/$name.png" \
+        "${extra[@]+"${extra[@]}"}" >/dev/null 2>&1; then
+        echo "failed: $scene at $size ($theme)" >&2
+        failed=1
+      fi
     done
   done
 done
 ls "$out"
+exit "$failed"

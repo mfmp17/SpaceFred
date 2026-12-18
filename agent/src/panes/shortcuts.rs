@@ -4,7 +4,8 @@
 //! those ten has its own recorder. Each change is saved to `config.toml` and registered live.
 
 mod catalog;
-mod recorder;
+pub(crate) mod recorder;
+mod swipe;
 #[cfg(test)]
 mod tests;
 mod workspaces;
@@ -13,7 +14,7 @@ use rune::{El, Shadow, col, row, text};
 use rune_kit::SegmentedControl;
 use spaceman::{
     WorkspaceId,
-    config::LabFeature,
+    app::UiSecureInput,
     shortcuts::{self, Chord, Modifiers, Shortcuts},
 };
 
@@ -62,28 +63,31 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
         &named,
         catalog::WORKSPACE_ACTIONS,
     ));
-    if shortcuts.workspace_steps {
-        workspace_rows.extend(action_rows(
-            ui,
+    workspace_rows.extend(action_rows(
+        ui,
+        p,
+        &shortcuts,
+        &named,
+        catalog::WORKSPACE_STEP_ACTIONS,
+    ));
+    workspace_rows.extend(swipe::rows(ui, p));
+    let live_shortcuts = running_shortcuts(ui).unwrap_or(&shortcuts);
+    let modifier_section = match secure_input_badge(ui, p, live_shortcuts) {
+        Some(badge) => controls::section_with(
             p,
-            &shortcuts,
-            &named,
-            catalog::WORKSPACE_STEP_ACTIONS,
-        ));
-    }
-    workspace_rows.push(swipe_row(ui, p));
+            "modifier",
+            "Modifier",
+            badge,
+            modifier_rows(ui, p, &shortcuts),
+        ),
+        None => controls::section(p, "modifier", "Modifier", modifier_rows(ui, p, &shortcuts)),
+    };
     scroll_body(
         "shortcuts-body",
         controls::page(
             "sections",
             vec![
-                controls::section_with(
-                    p,
-                    "modifier",
-                    "Modifier",
-                    secure_input_badge(p, &shortcuts),
-                    modifier_rows(ui, p, &shortcuts),
-                ),
+                modifier_section,
                 controls::section(
                     p,
                     "switching",
@@ -94,7 +98,7 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
                 controls::section(
                     p,
                     "windows-layout",
-                    "Windows & layout",
+                    "Tiling & windows",
                     action_rows(ui, p, &shortcuts, &named, catalog::LAYOUT_ACTIONS),
                 ),
             ],
@@ -102,11 +106,7 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
     )
 }
 
-/// WindowServer's `0x00B40000` Secure Input rule, shown beside the base-modifier picker.
-const SECURE_INPUT_NOTE: &str =
-    "⌥ pauses in password fields (macOS Secure Input); ⌃⌥, ⌘⌥, and ⌃⌥⌘ stay active";
-
-/// What the Modifier header's Secure Input badge shows for `shortcuts`.
+/// Live Secure Input status shown on the Modifier header only while Secure Input is held.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SecureInputBadge {
     active: bool,
@@ -114,56 +114,53 @@ struct SecureInputBadge {
 }
 
 impl SecureInputBadge {
-    fn of(shortcuts: &Shortcuts) -> Self {
-        if shortcuts.defaults {
-            if shortcuts.modifier.works_during_secure_input() {
-                Self {
-                    active: true,
-                    label: "Active during Secure Input".to_owned(),
-                }
-            } else {
-                Self {
-                    active: false,
-                    label: "Pauses during Secure Input".to_owned(),
-                }
+    fn of(holder: Option<&UiSecureInput>, shortcuts: &Shortcuts) -> Option<Self> {
+        let holder = holder?;
+        let pauses = (shortcuts.defaults && !shortcuts.modifier.works_during_secure_input())
+            || shortcuts.bindings_paused_by_secure_input() > 0;
+        let label = match (pauses, holder) {
+            (true, UiSecureInput::App(app)) => format!("Paused by {app} (Secure Input)"),
+            (true, UiSecureInput::Reported(app)) => {
+                format!("Paused by Secure Input (reported: {app})")
             }
-        } else {
-            match shortcuts.bindings_paused_by_secure_input() {
-                0 => Self {
-                    active: true,
-                    label: "Active during Secure Input".to_owned(),
-                },
-                1 => Self {
-                    active: false,
-                    label: "1 shortcut pauses during Secure Input".to_owned(),
-                },
-                count => Self {
-                    active: false,
-                    label: format!("{count} shortcuts pause during Secure Input"),
-                },
+            (true, UiSecureInput::Unknown) => "Paused by Secure Input".to_owned(),
+            (false, UiSecureInput::App(app)) => format!("Active during Secure Input ({app})"),
+            (false, UiSecureInput::Reported(app)) => {
+                format!("Active during Secure Input (reported: {app})")
             }
-        }
+            (false, UiSecureInput::Unknown) => "Active during Secure Input".to_owned(),
+        };
+        Some(Self {
+            active: !pauses,
+            label,
+        })
     }
 }
 
-fn secure_input_badge(p: Paint, shortcuts: &Shortcuts) -> El {
-    let badge = SecureInputBadge::of(shortcuts);
+fn secure_input_badge(ui: &Ui, p: Paint, shortcuts: &Shortcuts) -> Option<El> {
+    let holder = ui
+        .agent
+        .as_ref()
+        .and_then(|agent| agent.secure_input.as_ref());
+    let badge = SecureInputBadge::of(holder, shortcuts)?;
     let dot = if badge.active {
         p.success()
     } else {
         p.warning()
     };
-    row()
-        .key("secure-input-badge")
-        .gap(6.0)
-        .center_y()
-        .child(controls::status_dot(dot))
-        .child(
-            text(badge.label)
-                .key("label")
-                .font(p.meta())
-                .color(p.muted()),
-        )
+    Some(
+        row()
+            .key("secure-input-badge")
+            .gap(6.0)
+            .center_y()
+            .child(controls::status_dot(dot))
+            .child(
+                text(badge.label)
+                    .key("label")
+                    .font(p.meta())
+                    .color(p.muted()),
+            ),
+    )
 }
 
 /// The base modifier every built-in shortcut holds, and a way back to the built-ins.
@@ -203,48 +200,13 @@ fn modifier_rows(ui: &Ui, p: Paint, shortcuts: &Shortcuts) -> Vec<El> {
             Some(note) => format!("{base_note} · {note}"),
             None => base_note.into(),
         };
-        let copy = col()
-            .key("copy")
-            .grow(1.0)
-            .shrink()
-            .gap(2.0)
-            .child(
-                text("Base modifier")
-                    .key("label")
-                    .font(p.row_title())
-                    .color(p.text()),
-            )
-            .child(
-                text(description)
-                    .key("description")
-                    .font(p.description())
-                    .color(p.muted())
-                    .wrap(),
-            );
-        let main = row()
-            .key("main")
-            .gap(24.0)
-            .justify_between()
-            .center_y()
-            .child(copy)
-            .child(picker);
-        let note = text(SECURE_INPUT_NOTE)
-            .key("secure-input-note")
-            .font(p.description())
-            .color(p.muted())
-            .wrap();
-        rows.push(
-            controls::row_frame("base-modifier", true)
-                .label("Base modifier")
-                .child(
-                    col()
-                        .key("content")
-                        .grow(1.0)
-                        .gap(8.0)
-                        .child(main)
-                        .child(note),
-                ),
-        );
+        rows.push(controls::setting_row(
+            p,
+            "base-modifier",
+            "Base modifier",
+            Some((description, p.muted())),
+            picker,
+        ));
     } else {
         let description = match modifier_note {
             Some(note) => format!("defaults = false in config.toml · {note}"),
@@ -258,20 +220,6 @@ fn modifier_rows(ui: &Ui, p: Paint, shortcuts: &Shortcuts) -> Vec<El> {
             row().key("none"),
         ));
     }
-    let keep_visible = shortcuts.option_click_keep_visible;
-    let keep_visible_description = if keep_visible {
-        "Clicking another app with ⌥ focuses it without hiding the current app"
-    } else {
-        "Clicking another app with ⌥ hides the current app"
-    };
-    rows.push(controls::toggle_row(
-        p,
-        "option-click-keep-visible",
-        "Keep app visible on Option-click",
-        Some((keep_visible_description.into(), p.muted())),
-        keep_visible,
-        move |ui| set_option_click_keep_visible(ui, !keep_visible),
-    ));
     if ui.doc.has_custom_shortcuts() {
         rows.push(controls::setting_row(
             p,
@@ -448,17 +396,11 @@ fn range_running_note(
 /// Saves the base modifier every built-in shortcut holds.
 pub(crate) fn set_modifier(ui: &mut Ui, modifier: Modifiers) {
     recorder::cancel(ui);
-    ui.shortcut_capture = Capture::Idle;
     recorder::edit_shortcuts(ui, |doc| doc.set_shortcut_modifier(modifier));
-}
-
-fn set_option_click_keep_visible(ui: &mut Ui, enabled: bool) {
-    recorder::edit_shortcuts(ui, |doc| doc.set_option_click_keep_visible(enabled));
 }
 
 fn reset(ui: &mut Ui) {
     recorder::cancel(ui);
-    ui.shortcut_capture = Capture::Idle;
     recorder::edit_shortcuts(ui, crate::rules::Doc::reset_shortcuts);
 }
 
@@ -598,72 +540,6 @@ fn workspace_row_caps(keys: &workspaces::RowKeys) -> String {
     }
 }
 
-fn fixed_row(p: Paint, key: &str, title: &str, caps: Vec<String>) -> El {
-    controls::setting_row(
-        p,
-        &format!("{key}-row"),
-        title,
-        None,
-        tray(p, "tray", &caps),
-    )
-}
-
-/// What the workspace swipe's row shows.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SwipeRow {
-    /// The fixed keycap tray, as always while `[labs] swipe_switch` is off.
-    Fixed,
-    /// With the Lab on, a switch for `settings.trackpad_swipe`.
-    Switch { on: bool },
-}
-
-impl SwipeRow {
-    fn of(doc: &crate::rules::Doc) -> Self {
-        if doc.lab(LabFeature::SwipeSwitch) {
-            Self::Switch {
-                on: doc.trackpad_swipe(),
-            }
-        } else {
-            Self::Fixed
-        }
-    }
-}
-
-/// The workspace swipe's row: a fixed keycap tray, or with `[labs] swipe_switch` on, a
-/// switch for `settings.trackpad_swipe` (off leaves the gesture to macOS alone). It names
-/// four fingers while `[labs] four_finger_swipe` is on.
-fn swipe_row(ui: &Ui, p: Paint) -> El {
-    let fingers = if ui.doc.lab(LabFeature::FourFingerSwipe) {
-        4
-    } else {
-        3
-    };
-    let on = match SwipeRow::of(&ui.doc) {
-        SwipeRow::Fixed => {
-            return fixed_row(
-                p,
-                "swipe",
-                "Switch adjacent workspace",
-                vec![format!("{fingers}-finger swipe")],
-            );
-        }
-        SwipeRow::Switch { on } => on,
-    };
-    let description = if on {
-        format!("{fingers}-finger swipe left or right")
-    } else {
-        format!("Off: {fingers}-finger swipes are left to macOS")
-    };
-    controls::toggle_row(
-        p,
-        "swipe-row",
-        "Swipe to switch workspace",
-        Some((description, p.muted())),
-        on,
-        move |ui| ui.edit(|doc| doc.set_trackpad_swipe(!on)),
-    )
-}
-
 fn action_rows(
     ui: &Ui,
     p: Paint,
@@ -734,7 +610,13 @@ fn shortcut_button(
         .focusable(true)
         .focus_ring(2.0, 0.0, c.border_focus)
         .on_press(move |ui: &mut Ui| recorder::begin(ui, id))
-        .on_physical_input(|ui: &mut Ui, event, _| recorder::on_input(ui, event))
+        .on_physical_input(|ui: &mut Ui, event, tx| {
+            let handled = recorder::on_input(ui, event);
+            if matches!(ui.shortcut_capture, Capture::Saved { .. }) {
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+            handled
+        })
         .child(col().key("content").child(content));
     if listening {
         // A soft glow says the keyboard belongs to this shortcut now.
@@ -928,5 +810,47 @@ mod running_note_tests {
                 row.key
             );
         }
+    }
+
+    #[test]
+    fn saved_capture_expires_on_live_windows_and_stays_in_fixtures() {
+        let mut live = crate::playground::blank_fixture();
+        live.fixture = false;
+        live.shortcut_capture = Capture::Saved {
+            action: "focus-left",
+        };
+        let mut tx = rune::Tx::default();
+        assert!(!recorder::poll(&mut live, 10.0, &mut tx));
+        assert_eq!(live.shortcut_saved_at, Some(10.0));
+        assert_eq!(
+            live.shortcut_capture,
+            Capture::Saved {
+                action: "focus-left"
+            }
+        );
+        assert!(!recorder::poll(
+            &mut live,
+            10.0 + recorder::SAVED_HOLD_SECS - 0.1,
+            &mut tx
+        ));
+        assert!(recorder::poll(
+            &mut live,
+            10.0 + recorder::SAVED_HOLD_SECS,
+            &mut tx
+        ));
+        assert_eq!(live.shortcut_capture, Capture::Idle);
+        assert_eq!(live.shortcut_saved_at, None);
+
+        let mut fixture = crate::playground::blank_fixture();
+        fixture.shortcut_capture = Capture::Saved {
+            action: "focus-left",
+        };
+        assert!(!recorder::poll(&mut fixture, 100.0, &mut tx));
+        assert_eq!(
+            fixture.shortcut_capture,
+            Capture::Saved {
+                action: "focus-left"
+            }
+        );
     }
 }

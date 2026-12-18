@@ -1,10 +1,11 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
+    config::DispositionPatch,
     journal::{CORRECTION_WINDOW, PlacementSource},
     window_memory::{
-        MAX_DOCUMENT_LEN, MAX_TITLE_LEN, RememberedWindow, WindowCandidate, WindowMemory,
-        same_placement_list, same_window_list,
+        MAX_BUNDLE_ID_LEN, MAX_DOCUMENT_LEN, MAX_TITLE_LEN, RememberedWindow, WindowCandidate,
+        WindowMemory, same_placement_list,
     },
 };
 
@@ -22,11 +23,12 @@ pub(super) const RELAUNCH_WINDOW: Duration = Duration::from_secs(30);
 pub(super) const MEMORY_SETTLE: Duration = Duration::from_secs(10);
 
 /// The placement fields a recalled window needs once it has claimed an entry.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct RecalledPlacement {
     pub(super) workspace: WorkspaceId,
     pub(super) frame: crate::Rect,
     pub(super) floating: bool,
+    pub(super) tile: Option<crate::window_memory::RememberedTile>,
 }
 
 /// Last observed local `AXDocument` and title for a live window, retained while
@@ -105,11 +107,10 @@ impl MemoryState {
             });
     }
 
-    pub(super) fn recalled(&self, window: &crate::PhysicalWindowId) -> Option<RecalledPlacement> {
+    pub(super) fn recalled(&self, window: &crate::PhysicalWindowId) -> Option<&RecalledPlacement> {
         self.recalls
             .get(&window.app)
             .and_then(|recall| recall.claimed.get(window))
-            .copied()
     }
 }
 
@@ -156,11 +157,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         app: &crate::ObservedApplication,
         windows: &[crate::ObservedWindow],
+        visible: &[ResolvedWorkspace],
     ) {
         self.memory
             .bundles
             .insert(app.id.clone(), app.bundle_id.clone());
-        if windows.is_empty() {
+        if windows.is_empty() || self.pending_launch_workspace(&app.bundle_id).is_some() {
             return;
         }
         if self.memory.considered.insert(app.id.clone()) {
@@ -170,40 +172,88 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let Some(recall) = self.memory.recalls.get_mut(&app.id) else {
             return;
         };
-        let candidates: Vec<_> = windows
-            .iter()
-            .filter(|window| {
-                !recall.claimed.contains_key(&window.id)
-                    && self.workspaces.workspace_of_any(&window.id).is_none()
-                    && self
-                        .workspaces
-                        .replacement_workspaces(&window.id)
-                        .next()
-                        .is_none()
-                    && {
-                        let patch = self.config.patch(&app.bundle_id, window);
-                        !patch.is_ignored() && patch.home.is_none()
-                    }
-            })
-            .map(|window| WindowCandidate {
+        let mut app_has_window =
+            self.workspaces.app_owns_windows(&app.id) || !recall.claimed.is_empty();
+        let mut app_has_tiled = self.workspaces.app_holds_route(&app.id)
+            || recall.claimed.values().any(|claimed| !claimed.floating);
+        let mut required_workspace = HashMap::new();
+        let mut fixed_size_floats = HashSet::new();
+        let mut candidates = Vec::new();
+        for window in windows {
+            if recall.claimed.contains_key(&window.id)
+                || self.workspaces.workspace_of_any(&window.id).is_some()
+                || self
+                    .workspaces
+                    .replacement_workspaces(&window.id)
+                    .next()
+                    .is_some()
+            {
+                continue;
+            }
+            let on_managed_display = visible.iter().any(|resolved| {
+                self.scope.manages_selector(&resolved.selector)
+                    && resolved.screen.contains_center(window.frame)
+            });
+            if !on_managed_display {
+                continue;
+            }
+            let rules = self.config.patch(&app.bundle_id, window);
+            let patch = rules.over(DispositionPatch::traits(window.resizable, false));
+            if patch.is_ignored() {
+                continue;
+            }
+            let fixed_size_float = !rules.floats() && patch.floats();
+            if fixed_size_float {
+                fixed_size_floats.insert(window.id.clone());
+            }
+            let floats = patch.floats();
+            let routes_all = self.config.routes_every_window(&app.bundle_id, window);
+            let routed = if floats {
+                !app_has_window || routes_all
+            } else {
+                !app_has_tiled || routes_all
+            };
+            if let Some(target) = patch.home.filter(|_| routed) {
+                required_workspace.insert(window.id.clone(), target);
+            }
+            app_has_window = true;
+            if !floats {
+                app_has_tiled = true;
+            }
+            candidates.push(WindowCandidate {
                 id: window.id.clone(),
                 frame: window.frame,
                 document: window.document.as_deref(),
                 title: window.title.as_deref(),
-            })
-            .collect();
+            });
+        }
         if candidates.is_empty() {
             return;
         }
-        let assignments = crate::window_memory::assign(&recall.remaining, &candidates);
+        let assignments =
+            crate::window_memory::assign_with(&recall.remaining, &candidates, |cand, entry| {
+                (!fixed_size_floats.contains(&cand.id) || entry.floating)
+                    && required_workspace
+                        .get(&cand.id)
+                        .is_none_or(|&target| entry.workspace == target)
+            });
+        let mut claimed_windows = HashSet::new();
         let mut claimed_indices = Vec::new();
         let mut events = Vec::new();
         for (window, index) in assignments {
             let entry = &recall.remaining[index];
+            let workspace = Self::workspace_for_known_frame(
+                self.config.per_display_workspaces(),
+                &self.workspaces,
+                self.displays.known_outputs(),
+                entry.workspace,
+                entry.frame,
+            );
             let placement = RecalledPlacement {
-                workspace: entry.workspace,
+                workspace,
                 frame: entry.frame,
                 floating: entry.floating,
+                tile: entry.tile.clone(),
             };
             log_event!(
                 "recall: {:?} ({}) -> workspace {}{}",
@@ -222,8 +272,29 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 workspace: placement.workspace,
                 floating: placement.floating,
             });
+            claimed_windows.insert(window.clone());
             recall.claimed.insert(window, placement);
             claimed_indices.push(index);
+        }
+        // Each window routed by a rule to a different workspace than memory held
+        // displaces one remembered placement, so the rule override does not leave
+        // the recall open to expire as an anomaly. A fixed-size splash never
+        // displaces a tiled placement.
+        for cand in &candidates {
+            if claimed_windows.contains(&cand.id) {
+                continue;
+            }
+            let Some(&routed) = required_workspace.get(&cand.id) else {
+                continue;
+            };
+            let is_fixed_splash = fixed_size_floats.contains(&cand.id);
+            if let Some(displaced) = (0..recall.remaining.len()).find(|idx| {
+                !claimed_indices.contains(idx)
+                    && recall.remaining[*idx].workspace != routed
+                    && (!is_fixed_splash || recall.remaining[*idx].floating)
+            }) {
+                claimed_indices.push(displaced);
+            }
         }
         claimed_indices.sort_unstable();
         for index in claimed_indices.into_iter().rev() {
@@ -373,7 +444,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let returning = self.memory.memory.returns(&app.bundle_id);
         let restoring = self.restores_arrangement(&app.bundle_id, presented);
         if !(startup || returning || restoring || self.relaunched(app))
-            || self.config.has_bundle_route(&app.bundle_id)
+            || self.pending_launch_workspace(&app.bundle_id).is_some()
         {
             return;
         }
@@ -474,11 +545,46 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .collect();
         let mut live_windows: HashSet<crate::PhysicalWindowId> =
             self.parked.keys().cloned().collect();
-        let mut current: BTreeMap<String, Vec<(u32, RememberedWindow)>> = BTreeMap::new();
+        struct ObservedPlacement {
+            window_id: u32,
+            workspace: WorkspaceId,
+            frame: crate::Rect,
+            floating: bool,
+            tile: Option<crate::window_memory::RememberedTile>,
+            document: Option<Arc<str>>,
+            title: Option<Arc<str>>,
+        }
+        let mut current: BTreeMap<String, Vec<ObservedPlacement>> = BTreeMap::new();
+        let mut tile_placements: HashMap<
+            crate::PhysicalWindowId,
+            crate::window_memory::RememberedTile,
+        > = HashMap::new();
+        for workspace in WorkspaceId::all_slots() {
+            let engine = self.workspaces.engine(workspace);
+            let slots = &engine.model().workspace.slots;
+            if slots.len() < 2 {
+                continue;
+            }
+            let slot_bundles: HashMap<crate::SlotId, &str> = slots
+                .iter()
+                .filter_map(|slot| {
+                    let bundle = self.bundle_id(&slot.identity_window().app)?;
+                    is_rememberable_bundle_id(bundle).then_some((slot.id, bundle))
+                })
+                .collect();
+            for slot in slots {
+                let Some(window) = slot.bound_window() else {
+                    continue;
+                };
+                if let Some(tile) = engine.layout().remember_tile(slot.id, &slot_bundles) {
+                    tile_placements.insert(window.clone(), tile);
+                }
+            }
+        }
         let identities = &self.memory.identities;
         let bundles = &self.memory.bundles;
         let parked = &self.parked;
-        let mut add = |window: &crate::PhysicalWindowId, workspace, floating| {
+        let mut add = |window: &crate::PhysicalWindowId, workspace: WorkspaceId, floating: bool| {
             live_windows.insert(window.clone());
             let Some(bundle_id) = bundles.get(&window.app).filter(|bundle_id| {
                 is_rememberable_bundle_id(bundle_id) && !recalling.contains(*bundle_id)
@@ -492,22 +598,25 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             else {
                 return;
             };
+            let tile = (!floating)
+                .then(|| tile_placements.remove(window))
+                .flatten();
             let identity = identities.get(window);
-            current.entry(bundle_id.clone()).or_default().push((
-                window.window_id,
-                RememberedWindow {
-                    workspace,
+            current
+                .entry(bundle_id.clone())
+                .or_default()
+                .push(ObservedPlacement {
+                    window_id: window.window_id,
+                    workspace: workspace.canonical(),
                     frame,
                     floating,
-                    document: identity
-                        .and_then(|entry| entry.document.as_deref().map(str::to_owned)),
-                    title: identity.and_then(|entry| {
-                        normalize_arc(entry.title.as_ref(), MAX_TITLE_LEN).map(|t| t.to_string())
-                    }),
-                },
-            ));
+                    tile,
+                    document: identity.and_then(|entry| entry.document.clone()),
+                    title: identity
+                        .and_then(|entry| normalize_arc(entry.title.as_ref(), MAX_TITLE_LEN)),
+                });
         };
-        for workspace in WorkspaceId::all() {
+        for workspace in WorkspaceId::all_slots() {
             for window in self.workspaces.engine(workspace).bound_windows() {
                 add(&window, workspace, false);
             }
@@ -523,22 +632,54 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             .pending
             .retain(|bundle_id, _| current.contains_key(bundle_id));
         let mut recorded = Vec::new();
-        for (bundle_id, mut windows) in current {
-            windows.sort_by_key(|(window_id, _)| *window_id);
-            let windows: Vec<_> = windows
-                .into_iter()
-                .map(|(_, placement)| placement)
-                .take(crate::window_memory::MAX_WINDOWS_PER_APP)
-                .collect();
+        for (bundle_id, mut entries) in current {
+            entries.sort_by_key(|entry| entry.window_id);
+            entries.truncate(crate::window_memory::MAX_WINDOWS_PER_APP);
+            let keep_identity = entries.len() > 1;
+            // Fast path: skip owned String allocations when settled memory
+            // already matches every placement and identity.
             if self
                 .memory
                 .memory
                 .get(&bundle_id)
-                .is_some_and(|remembered| same_window_list(&remembered.windows, &windows))
+                .is_some_and(|remembered| {
+                    remembered.windows.len() == entries.len()
+                        && remembered
+                            .windows
+                            .iter()
+                            .zip(&entries)
+                            .all(|(saved, entry)| {
+                                saved.matches_borrowed(
+                                    entry.workspace,
+                                    entry.frame,
+                                    entry.floating,
+                                    entry.tile.as_ref(),
+                                    keep_identity.then_some(entry.document.as_deref()).flatten(),
+                                    keep_identity.then_some(entry.title.as_deref()).flatten(),
+                                )
+                            })
+                })
             {
                 self.memory.pending.remove(&bundle_id);
                 continue;
             }
+            let windows: Vec<_> = entries
+                .into_iter()
+                .map(|entry| RememberedWindow {
+                    workspace: entry.workspace,
+                    frame: entry.frame,
+                    floating: entry.floating,
+                    tile: entry.tile,
+                    document: keep_identity
+                        .then_some(entry.document)
+                        .flatten()
+                        .map(|d| d.to_string()),
+                    title: keep_identity
+                        .then_some(entry.title)
+                        .flatten()
+                        .map(|t| t.to_string()),
+                })
+                .collect();
             match self.memory.pending.get_mut(&bundle_id) {
                 // Order-insensitive: a newer native tab taking an older
                 // window's slot reorders the creation-ordered list without
@@ -623,5 +764,5 @@ fn normalize_arc(raw: Option<&Arc<str>>, max_chars: usize) -> Option<Arc<str>> {
 /// Pooling them under one placement-memory key would make unrelated programs recall
 /// each other's workspaces as relaunches.
 fn is_rememberable_bundle_id(bundle_id: &str) -> bool {
-    !bundle_id.is_empty() && bundle_id != "unknown"
+    !bundle_id.is_empty() && bundle_id.len() <= MAX_BUNDLE_ID_LEN && bundle_id != "unknown"
 }

@@ -6,12 +6,13 @@ use std::{collections::HashSet, sync::OnceLock};
 
 use objc2::{rc::autoreleasepool, runtime::AnyObject};
 use objc2_application_services::{AXError, AXUIElement};
-use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, Type};
+use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, ConcreteType, Type};
 use objc2_foundation::{NSDictionary, NSMutableDictionary, NSString};
 
 use crate::PhysicalWindowId;
 
-use super::ax::{application_element, attribute, cf_array_items};
+use super::ax::{application_element, attribute, cf_array_items, set_ax_timeout};
+use super::observe::is_transient_ax_error;
 
 /// What pressing "Move Tab to New Window" did.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,6 +42,20 @@ const MENU_COMMANDS: &str =
 /// Apple, app, File and Edit menus are never read.
 const TRAILING_MENUS: usize = 4;
 
+/// Whether the key window of `window`'s application currently holds more than
+/// one native tab (`moveTabToNewWindow:` exists and is enabled). Read-only:
+/// never presses the item.
+#[must_use]
+pub fn window_has_multiple_tabs(window: &PhysicalWindowId) -> bool {
+    autoreleasepool(|_| {
+        let application = application_element(window.app.pid);
+        let Ok(Some(item)) = move_tab_item(&application) else {
+            return false;
+        };
+        attribute::<CFBoolean>(&item, "AXEnabled").is_ok_and(|enabled| enabled.value())
+    })
+}
+
 /// Presses the "Move Tab to New Window" item of `window`'s application,
 /// which acts on its key window: the focused `window`.
 pub fn detach_tab(window: &PhysicalWindowId) -> TabDetachResult {
@@ -68,23 +83,28 @@ pub fn detach_tab(window: &PhysicalWindowId) -> TabDetachResult {
 /// the first whose title is a known translation of the command.
 fn move_tab_item(application: &AXUIElement) -> Result<Option<CFRetained<AXUIElement>>, AXError> {
     let bar = attribute::<AXUIElement>(application, "AXMenuBar")?;
+    set_ax_timeout(&bar);
     let bar_items = attribute::<CFArray>(&bar, "AXChildren")?;
     let bar_items = cf_array_items::<AXUIElement>(&bar_items).collect::<Vec<_>>();
     let mut by_title = None;
     for bar_item in bar_items.iter().rev().take(TRAILING_MENUS) {
-        let Ok(menus) = attribute::<CFArray>(bar_item, "AXChildren") else {
+        set_ax_timeout(bar_item);
+        let Some(menus) = optional_attribute::<CFArray>(bar_item, "AXChildren")? else {
             continue;
         };
         for menu in cf_array_items::<AXUIElement>(&menus) {
-            let Ok(items) = attribute::<CFArray>(menu, "AXChildren") else {
+            set_ax_timeout(menu);
+            let Some(items) = optional_attribute::<CFArray>(menu, "AXChildren")? else {
                 continue;
             };
             for item in cf_array_items::<AXUIElement>(&items) {
-                let identifier = string_attribute(item, "AXIdentifier");
-                let title = by_title
-                    .is_none()
-                    .then(|| string_attribute(item, "AXTitle"))
-                    .flatten();
+                set_ax_timeout(item);
+                let identifier = string_attribute(item, "AXIdentifier")?;
+                let title = if by_title.is_none() {
+                    string_attribute(item, "AXTitle")?
+                } else {
+                    None
+                };
                 match classify_item(identifier.as_deref(), title.as_deref(), localized_titles()) {
                     ItemMatch::Selector => return Ok(Some(item.retain())),
                     ItemMatch::Title if by_title.is_none() => by_title = Some(item.retain()),
@@ -125,10 +145,23 @@ pub(super) fn classify_item(
     }
 }
 
-fn string_attribute(element: &AXUIElement, name: &'static str) -> Option<String> {
-    attribute::<CFString>(element, name)
-        .ok()
-        .map(|value| value.to_string())
+fn ignore_non_transient<T>(result: Result<T, AXError>) -> Result<Option<T>, AXError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if is_transient_ax_error(error) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+fn optional_attribute<T: ConcreteType>(
+    element: &AXUIElement,
+    name: &'static str,
+) -> Result<Option<CFRetained<T>>, AXError> {
+    ignore_non_transient(attribute::<T>(element, name))
+}
+
+fn string_attribute(element: &AXUIElement, name: &'static str) -> Result<Option<String>, AXError> {
+    Ok(optional_attribute::<CFString>(element, name)?.map(|value| value.to_string()))
 }
 
 /// Every translation AppKit ships of "Move Tab to New Window", read once.
@@ -212,5 +245,21 @@ mod tests {
         let titles = localized_titles();
         assert!(titles.contains("Move Tab to New Window"), "{titles:?}");
         assert!(titles.len() > 10, "{titles:?}");
+    }
+
+    #[test]
+    fn transient_ax_errors_propagate_while_missing_attributes_are_skipped() {
+        assert_eq!(ignore_non_transient(Ok("Move")), Ok(Some("Move")));
+        for error in [AXError::CannotComplete, AXError::APIDisabled] {
+            assert_eq!(ignore_non_transient::<()>(Err(error)), Err(error));
+        }
+        for error in [
+            AXError::NoValue,
+            AXError::AttributeUnsupported,
+            AXError::Failure,
+            AXError::InvalidUIElement,
+        ] {
+            assert_eq!(ignore_non_transient::<()>(Err(error)), Ok(None));
+        }
     }
 }

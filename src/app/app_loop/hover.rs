@@ -64,7 +64,8 @@ impl HoverTracker {
         if matches!(
             super::super::commands::CommandOrigin::of(action),
             super::super::commands::CommandOrigin::Explicit
-        ) {
+        ) || super::scrub::changes_workspace(action)
+        {
             self.interrupt();
         }
     }
@@ -72,7 +73,11 @@ impl HoverTracker {
 
 impl MainThreadAgent {
     /// Queues a hover focus when the pointer comes to rest over another window.
-    pub(super) fn tick_hover(&mut self, mouse_down: bool) {
+    pub(super) fn tick_hover(
+        &mut self,
+        mouse_down: bool,
+        tick_outputs: &mut Option<macos::DisplayOutputs>,
+    ) {
         if !self.focus_follows_mouse {
             return;
         }
@@ -83,7 +88,19 @@ impl MainThreadAgent {
         let Some(point) = self.hover.observe(macos::mouse_position(), Instant::now()) else {
             return;
         };
-        if let Some(window_id) = macos::hover_window_at(point) {
+        if tick_outputs.is_none() {
+            *tick_outputs = macos::outputs().ok();
+        }
+        let Some(outputs) = tick_outputs.as_ref() else {
+            return;
+        };
+        if !outputs
+            .frames()
+            .any(|frame| frame.contains(point.0, point.1))
+        {
+            return;
+        }
+        if let Some(window_id) = macos::hover_window_at(point, &outputs.screens()) {
             self.queue_worker_input(QueuedInput::Action(WorkerAction::FocusHovered {
                 window_id,
                 point,
@@ -146,11 +163,15 @@ mod tests {
         // A fresh move hovers as usual.
         assert_eq!(hover.observe(Some((1780, 575)), at(725)), None);
         assert_eq!(hover.observe(Some((1780, 575)), at(875)), Some((1780, 575)));
+        // Passive workspace switches also cancel a pending hover rest.
+        assert_eq!(hover.observe(Some((1785, 575)), at(900)), None);
+        hover.note_action(&WorkerAction::SelectWorkspace(WorkspaceId::new(2).unwrap()));
+        assert_eq!(hover.observe(Some((1785, 575)), at(1200)), None);
         // Actions that choose no focus leave a pending rest alone.
-        assert_eq!(hover.observe(Some((1790, 575)), at(900)), None);
+        assert_eq!(hover.observe(Some((1790, 575)), at(1225)), None);
         hover.note_action(&WorkerAction::Balance);
         assert_eq!(
-            hover.observe(Some((1790, 575)), at(1050)),
+            hover.observe(Some((1790, 575)), at(1375)),
             Some((1790, 575))
         );
     }

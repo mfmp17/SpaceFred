@@ -1,144 +1,142 @@
 //! Labs pane: experimental features, each behind its own `[labs]` switch and off by default,
-//! grouped by the part of Spaceman they change. With every switch off Spaceman behaves as if
-//! Labs did not exist.
+//! grouped by task with zero collisions against top-level pane names. With every switch off
+//! Spaceman behaves as if Labs did not exist.
 
 use rune::El;
-use spaceman::config::LabFeature;
+use spaceman::{app::UiAction, config::LabFeature, shortcuts::Modifiers};
 
 use crate::{Ui, controls, controls::Paint, view::scroll_body};
 
-/// A Lab's row: its switch, its name, and what it does.
-type Lab = (LabFeature, &'static str, &'static str);
+/// A Lab's row: its switch, its name, and a dynamic outcome description parameterized by the
+/// user's current base modifier so chords stay accurate when the modifier changes.
+type Lab = (LabFeature, &'static str, fn(Modifiers) -> String);
+
+fn focus_border_copy(_: Modifiers) -> String {
+    "Highlights the focused window with a subtle ring".to_owned()
+}
+
+fn dim_inactive_copy(_: Modifiers) -> String {
+    "Dims displays you aren't typing on".to_owned()
+}
+
+fn focus_follows_mouse_copy(_: Modifiers) -> String {
+    "Focuses the tile under the pointer without clicking".to_owned()
+}
+
+fn window_overlay_copy(modifier: Modifiers) -> String {
+    let chord = chord_with_shift(modifier);
+    format!("Hold {chord} over a window to move, float, pin, or swap it")
+}
+
+fn scratchpad_copy(_: Modifiers) -> String {
+    // Scratchpad's Lab chords are fixed at Option+\ and Option+Shift+\ regardless of
+    // `[shortcuts] modifier` (`push_scratchpad` in `src/hotkeys.rs`).
+    "Stash a window with ⌥⇧\\ and toggle it with ⌥\\".to_owned()
+}
+
+fn command_tab_copy(_: Modifiers) -> String {
+    "Cycles windows across every workspace, most recent first".to_owned()
+}
+
+fn swipe_scrub_copy(_: Modifiers) -> String {
+    "Glides across workspaces in the HUD while swiping; switches on lift".to_owned()
+}
+
+fn activity_copy(_: Modifiers) -> String {
+    "Adds the Activity pane to the sidebar for logs and diagnostics".to_owned()
+}
+
+fn chord_with_shift(modifier: Modifiers) -> String {
+    Modifiers {
+        shift: true,
+        ..modifier
+    }
+    .keycaps()
+    .concat()
+}
 
 /// The pane's groups, in order: a key, a title, and their Labs.
 const GROUPS: [(&str, &str, &[Lab]); 4] = [
     (
-        "windows",
-        "Windows",
+        "focus",
+        "Focus",
         &[
+            (LabFeature::FocusBorder, "Focus border", focus_border_copy),
             (
-                LabFeature::Scratchpad,
-                "Scratchpad",
-                "Hide a window with ⌥⇧\\ and bring it back with ⌥\\",
-            ),
-            (
-                LabFeature::PortraitEdgeRows,
-                "Portrait edge rows",
-                "Drop a window on a portrait display's top or bottom edge for a row",
-            ),
-            (
-                LabFeature::RecentFocus,
-                "Recent focus",
-                "⌥H/J/K/L goes to the bordering tile you used last",
-            ),
-            (
-                LabFeature::FloatFollowsDisplay,
-                "Dragged floats follow their display",
-                "A floating window dropped on another display joins its workspace",
-            ),
-            (
-                LabFeature::SingleWindowHeight,
-                "Single-window height",
-                "Caps a lone window's height too, set in Layout › Wide displays",
-            ),
-            (
-                LabFeature::RouteAllWindows,
-                "Route every window",
-                "Route rules with windows = \"all\" take every new window, not only the first",
+                LabFeature::DimInactiveDisplays,
+                "Dim inactive displays",
+                dim_inactive_copy,
             ),
             (
                 LabFeature::FocusFollowsMouse,
                 "Focus follows mouse",
-                "The tile the pointer rests on takes focus, without a click",
+                focus_follows_mouse_copy,
             ),
+        ],
+    ),
+    (
+        "window-tools",
+        "Window tools",
+        &[
             (
                 LabFeature::WindowOverlay,
                 "Window overlay",
-                "Hold ⌥⇧ to move, float, pin or swap the window under the pointer",
+                window_overlay_copy,
             ),
+            (LabFeature::Scratchpad, "Scratchpad", scratchpad_copy),
         ],
     ),
     (
-        "workspaces",
-        "Workspaces",
+        "switching",
+        "Switching",
         &[
+            (LabFeature::CommandTab, "⌘Tab switcher", command_tab_copy),
             (
-                LabFeature::SwipeSwitch,
-                "Swipe switch",
-                "Adds a switch in Shortcuts to turn the 3-finger swipe off",
-            ),
-            (
-                LabFeature::EmptyWorkspaceFocus,
-                "Focus empty workspaces on other displays",
-                "Commands act on an empty workspace you show on another display",
-            ),
-            (
-                LabFeature::WorkspaceSteps,
-                "Workspace steps",
-                "Shortcuts to step to the next or previous workspace on a display",
-            ),
-            (
-                LabFeature::FourFingerSwipe,
-                "Four-finger swipe",
-                "Swipe with 4 fingers to switch workspaces, leaving 3 to macOS",
-            ),
-            (
-                LabFeature::CommandTab,
-                "⌘Tab switcher",
-                "⌘Tab goes to windows on every workspace, most recent first",
+                LabFeature::SwipeScrub,
+                "Interactive swipe picker",
+                swipe_scrub_copy,
             ),
         ],
     ),
     (
-        "menu-bar",
-        "Menu bar & HUD",
-        &[
-            (
-                LabFeature::PhysicalDisplays,
-                "Physical display order",
-                "Workspaces left to right as your displays sit, portrait ones drawn tall",
-            ),
-            (
-                LabFeature::MenuBarIconStyle,
-                "Menu bar icon style",
-                "Adds a choice in General for a compact or hidden menu bar icon",
-            ),
-        ],
-    ),
-    (
-        "settings",
-        "Settings",
-        &[(
-            LabFeature::Activity,
-            "Activity",
-            "Adds the Activity pane: arrangement log and diagnostics",
-        )],
+        "diagnostics",
+        "Diagnostics",
+        &[(LabFeature::Activity, "Activity", activity_copy)],
     ),
 ];
 
-/// The `spaceman://labs/<slug>` that highlights `feature`'s row, such as `physical-displays`.
+/// The `spaceman://labs/<slug>` that highlights `feature`'s row, such as `window-overlay`.
 pub fn slug(feature: LabFeature) -> String {
     feature.key().replace('_', "-")
 }
 
 pub fn pane(ui: &Ui, p: Paint) -> El {
     let focus = ui.highlight_lab.as_deref();
+    let modifier = ui.doc.shortcuts().modifier;
     let sections = GROUPS
         .iter()
         .map(|(key, title, labs)| {
             let rows = labs
                 .iter()
-                .map(|&(feature, name, description)| {
+                .map(|&(feature, name, describe)| {
                     let slug = slug(feature);
                     let row = controls::toggle_row(
                         p,
                         &slug,
                         name,
-                        Some((description.to_owned(), p.muted())),
+                        Some((describe(modifier), p.muted())),
                         ui.doc.lab(feature),
                         move |ui| {
                             let on = !ui.doc.lab(feature);
                             ui.edit(|doc| doc.set_lab(feature, on));
+                            if ui.error.is_none()
+                                && matches!(
+                                    feature,
+                                    LabFeature::FocusBorder | LabFeature::DimInactiveDisplays
+                                )
+                            {
+                                ui.send_action(UiAction::SetFocusLab(feature, on));
+                            }
                         },
                     );
                     controls::highlight(p, row, focus == Some(slug.as_str()))
@@ -155,7 +153,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_lab_has_one_row() {
+    fn every_lab_has_one_row_and_dynamic_modifiers() {
         for feature in LabFeature::ALL {
             let rows = GROUPS
                 .iter()
@@ -164,11 +162,33 @@ mod tests {
                 .count();
             assert_eq!(rows, 1, "{}", feature.key());
         }
-        assert_eq!(slug(LabFeature::PhysicalDisplays), "physical-displays");
-        assert_eq!(slug(LabFeature::RecentFocus), "recent-focus");
+        assert_eq!(slug(LabFeature::FocusBorder), "focus-border");
         assert_eq!(
-            slug(LabFeature::EmptyWorkspaceFocus),
-            "empty-workspace-focus"
+            slug(LabFeature::DimInactiveDisplays),
+            "dim-inactive-displays"
         );
+        assert_eq!(slug(LabFeature::FocusFollowsMouse), "focus-follows-mouse");
+        assert_eq!(slug(LabFeature::WindowOverlay), "window-overlay");
+        assert_eq!(slug(LabFeature::CommandTab), "command-tab");
+
+        // Dynamic modifier copy follows Control-Option instead of hard-coding Option.
+        let ctrl_opt = Modifiers {
+            control: true,
+            option: true,
+            shift: false,
+            command: false,
+        };
+        assert!(window_overlay_copy(ctrl_opt).contains("⌃⌥⇧"));
+        // Scratchpad chords stay fixed at Option+\ / Option+Shift+\ under any base modifier.
+        assert!(scratchpad_copy(ctrl_opt).contains("⌥⇧\\"));
+        assert!(scratchpad_copy(ctrl_opt).contains("⌥\\"));
+
+        // No group title reuses a top-level Settings pane name.
+        for (_, title, _) in GROUPS {
+            assert!(
+                !crate::Pane::ALL.iter().any(|pane| pane.title() == title),
+                "Labs group {title:?} must not reuse a pane name"
+            );
+        }
     }
 }

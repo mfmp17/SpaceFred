@@ -102,6 +102,7 @@ impl WindowMru {
     }
 
     /// Where a quick `⌘Tab` goes: the most recent window other than `current`.
+    #[cfg(test)]
     #[must_use]
     pub fn previous_target(&self, current: Option<&WindowIdentity>) -> Option<&MruEntry> {
         self.entries
@@ -138,11 +139,13 @@ impl WindowMru {
         changed
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()

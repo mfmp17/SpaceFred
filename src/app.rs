@@ -18,7 +18,7 @@ use crate::{
     deep_link::OpenTarget,
     hotkeys::{HotkeyPlan, HotkeyWake, Hotkeys},
     live, login_item, macos, permission_guide, status_item,
-    swipe::{Fingers, Swipe},
+    swipe::{Fingers, ScrubEvent, Swipe, SwipeThreshold},
     termination, url_handler,
 };
 
@@ -26,18 +26,17 @@ use crate::{
 /// launches). Never include window titles or other user content.
 ///
 /// Unlike `eprintln!`, a failed write (such as a full disk) is ignored rather
-/// than panicking the calling thread, and each line is written in one call.
+/// than panicking the calling thread, each line is written in one call, and a
+/// redirected log stays capped while the agent runs (`crate::agent_log`).
 macro_rules! log_event {
     ($($arg:tt)*) => {{
         let now = $crate::config::now();
-        let line = format!(
+        $crate::agent_log::write_line(&format!(
             "[{}.{:03}] {}\n",
             now.as_secs(),
             now.subsec_millis(),
             format_args!($($arg)*)
-        );
-        // Writing to stderr itself has no fallback sink when the pipe or disk is full.
-        drop(std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes()));
+        ));
     }};
 }
 
@@ -50,6 +49,7 @@ mod cycle;
 mod detach_tab;
 mod displays;
 mod focus;
+mod frame_state;
 mod hud_event;
 mod input;
 mod journal;
@@ -69,15 +69,17 @@ mod window_overlay;
 mod worker;
 
 pub use app_loop::{MainThreadAgent, TickOutcome};
+pub use arrange::undo_partial_restore_message;
 pub use bridge::{
     HUD_MAX_DISPLAYS, HUD_MAX_FLOATING, HUD_MAX_TILES, HUD_PORTRAIT_PREVIEW_RECT, HUD_PREVIEW_RECT,
-    UiAction, UiAgentSnapshot, UiBridge, UiHudDisplay, UiHudEvent, UiHudKind, UiHudLayout,
-    UiHudTile, UiHudToast, UiHudWorkspace, UiLaunchAtLogin, UiNews, UiUpdateStatus,
+    UiAction, UiAgentSnapshot, UiBridge, UiDragOutline, UiFocusBorder, UiFocusCues, UiGhostDisplay,
+    UiGhostSlot, UiHudDisplay, UiHudEvent, UiHudKind, UiHudLayout, UiHudScrub, UiHudTile,
+    UiHudToast, UiHudWorkspace, UiLaunchAtLogin, UiNews, UiSecureInput, UiUpdateStatus,
     UiWindowOverlayNews, hud_preview_rect,
 };
 pub use switcher::{
-    UiSwitcherDisplay, UiSwitcherFloat, UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherState,
-    UiSwitcherTile, UiSwitcherWindow, UiSwitcherWorkspace,
+    UiSwitcherApp, UiSwitcherDisplay, UiSwitcherDrop, UiSwitcherFloat, UiSwitcherSelection,
+    UiSwitcherSnapshot, UiSwitcherState, UiSwitcherTile, UiSwitcherWindow, UiSwitcherWorkspace,
 };
 pub use window_overlay::{
     UiWindowOverlay, UiWindowOverlayDisplay, UiWindowOverlayWindow, UiWindowOverlayWorkspace,
@@ -88,6 +90,7 @@ pub struct HostCallbacks {
     pub open_settings: Box<dyn FnMut() -> Result<(), String>>,
     pub open_target: Box<dyn FnMut(OpenTarget) -> Result<(), String>>,
     pub open_setup: Box<dyn FnMut() -> Result<(), String>>,
+    pub open_arrange: Box<dyn FnMut() -> Result<(), String>>,
     pub save_hud: Box<dyn FnMut(bool) -> Result<(), String>>,
     /// Signals the main run loop's fast-path `CFRunLoopSource` when a global hotkey fires.
     pub wake_main_loop: Arc<dyn Fn() + Send + Sync>,
@@ -95,7 +98,10 @@ pub struct HostCallbacks {
 
 use app_loop::AppLoopInit;
 use backend::*;
-use input::{GestureTracker, InputQueue, QueuedInput, held_by_space_change};
+use input::{
+    GestureTracker, InputQueue, QueuedInput, held_by_space_change, is_focused_command,
+    switch_target,
+};
 use journal::JournalState;
 use memory::MemoryState;
 use parking::{ParkRecord, ParkTable};
@@ -105,6 +111,8 @@ use worker::spawn_worker;
 pub const TICK_INTERVAL: Duration = Duration::from_millis(25);
 /// Prefix on `UiAgentSnapshot::last_error` when installing a staged update fails.
 pub const UPDATE_FAILED_PREFIX: &str = "Update failed: ";
+/// Prefix on `UiAgentSnapshot::last_error` when an update was swapped in but relaunching failed.
+pub const UPDATE_REOPEN_PREFIX: &str = "Update installed: ";
 
 /// The menu and `ctl status` text for a cycle that left `failed` window operations failed.
 pub fn window_operations_failed_status(failed: usize) -> String {
@@ -145,6 +153,12 @@ const SPACE_TRANSITION_SETTLE: Duration = Duration::from_millis(700);
 /// second after the fingers lift, and the arriving desktop's windows are on
 /// screen the whole time, so this outlasts that delay (#572).
 const SPACE_GESTURE_SETTLE: Duration = Duration::from_millis(1500);
+/// Recheck cadence while Mission Control, App Exposé, or Show Desktop stays open.
+const MISSION_CONTROL_RECHECK: Duration = Duration::from_millis(250);
+/// How long after Mission Control, App Exposé, or Show Desktop leaves the
+/// screen background cycles hold layout while WindowServer finishes zooming
+/// thumbnails and edge-pushed windows back to their real frames.
+const MISSION_CONTROL_SETTLE: Duration = Duration::from_millis(350);
 
 // AX creation and app activation can both precede the first on-screen frame.
 const WINDOW_OPENING_SETTLE: Duration = Duration::from_millis(500);
@@ -242,9 +256,13 @@ impl ManagementScope {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Action {
     Worker(WorkerAction),
+    /// Actions originating from the Settings window, HUD, overlays, or shared menu/CLI actions.
+    Ui(UiAction),
+    /// Interactive finger-tracked workspace scrub event (`[labs] swipe_scrub`, #831).
+    SwipeScrub(ScrubEvent, (i32, i32)),
     /// Carbon delivered the hotkey with this ID.
     Hotkey(u32),
     /// What the passive key tap heard: an Option chord, Option going down (heard even under
@@ -256,36 +274,13 @@ pub(crate) enum Action {
     },
     /// What the `⌘Tab` switcher's scoped key tap heard while the switcher showed.
     SwitcherTap(crate::macos::switcher_tap::SwitcherTapEvent),
-    /// Pointer hovered a tile, floating chip or workspace card in the open Desk Switcher.
-    SwitcherHover(UiSwitcherSelection),
-    /// Pointer clicked a tile, floating chip or workspace card in the open Desk Switcher.
-    SwitcherCommit(UiSwitcherSelection),
-    ToggleAutomatic,
-    /// The first-run setup tour finished, so its hold on tiling ends.
-    FinishSetup,
-    /// The first-run setup tour ended without starting tiling: its hold ends, paused.
-    SkipSetup,
-    /// The setup tour wants the open windows, title-free, to suggest an arrangement.
-    PlanSetup,
-    /// Start tiling with the open windows arranged as the setup tour's plan says.
-    Arrange(crate::onboarding_plan::Arrangement),
-    /// Pause tiling and put every window back where it was before the arrangement.
-    UndoArrangement,
-    OpenSettings,
+    /// Explicit headless resume (`spaceman ctl resume`), clearing any post-skip pause marker.
+    ResumeAutomatic,
     OpenTarget(OpenTarget),
     OpenSetup,
-    OpenAccessibility,
     ToggleHud,
-    SetHud(bool),
-    SetPauseOnBuiltinDisplay(bool),
-    CheckForUpdates,
-    InstallUpdate,
-    ConfirmUpdateSwitch,
-    DownloadUpdate,
     Terminate,
-    ToggleLaunchAtLogin,
     Restart,
-    Quit,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -298,6 +293,10 @@ pub(crate) enum WorkerAction {
     SwitchTarget {
         workspace: WorkspaceId,
         target: Option<crate::window_mru::SwitchWindowTarget>,
+        /// `ctl switch-target`: with per-display workspaces a number names the focused
+        /// display's workspace (as `ctl switch`'s does), or the display whose workspace of that
+        /// number holds `target`. The Desk Switcher names its exact workspace.
+        from_control: bool,
     },
     /// The `⌘Tab` switcher's `M`: move `target` from `workspace` to `to` and focus it there.
     SwitcherBring {
@@ -305,6 +304,9 @@ pub(crate) enum WorkerAction {
         target: crate::window_mru::SwitchWindowTarget,
         to: WorkspaceId,
     },
+    /// The open `⌘Tab` switcher's drop or `F`: put `target` from `workspace` on `to`,
+    /// floating (`Some(true)`), tiled (`Some(false)`) or as it is, without switching.
+    SwitcherPlace(UiSwitcherDrop),
     /// Pointer-initiated workspace selection from the status menu or Workspace HUD:
     /// switches and focuses without triggering mouse-follows-focus warping.
     SelectWorkspace(WorkspaceId),
@@ -333,6 +335,8 @@ pub(crate) enum WorkerAction {
     CycleFocus,
     /// Option-Shift-backtick: the same ring as `CycleFocus`, walked backward.
     CycleFocusPrevious,
+    /// `focus recent`: the most recently focused window on the focused workspace.
+    FocusRecent,
     Focus(Direction),
     Reorder(Direction),
     ToggleLayout,
@@ -373,14 +377,23 @@ impl WorkerAction {
             Self::SwitchTarget {
                 workspace,
                 target: Some(target),
+                ..
             } => format!("switch to {target} on workspace {workspace} queued"),
             Self::SwitchTarget {
                 workspace,
                 target: None,
+                ..
             } => format!("switch to workspace {workspace} queued"),
             Self::SwitcherBring { target, to, .. } => {
                 format!("bring {target} to workspace {to} queued")
             }
+            Self::SwitcherPlace(UiSwitcherDrop {
+                target, to, float, ..
+            }) => match float {
+                Some(true) => format!("float {target} on workspace {to} queued"),
+                Some(false) => format!("tile {target} on workspace {to} queued"),
+                None => format!("move {target} to workspace {to} queued"),
+            },
             Self::WorkspaceBackAndForth => "workspace back-and-forth queued".into(),
             Self::MoveWorkspaceToDisplay(_) => "move workspace to display queued".into(),
             Self::Swipe(..) => "swipe queued".into(),
@@ -404,6 +417,7 @@ impl WorkerAction {
             } => format!("move tab and switch to workspace {target} queued"),
             Self::CycleFocus => "focus cycle queued".into(),
             Self::CycleFocusPrevious => "reverse focus cycle queued".into(),
+            Self::FocusRecent => "focus recent queued".into(),
             Self::Focus(_) => "focus queued".into(),
             Self::Reorder(_) => "directional move queued".into(),
             Self::ToggleLayout => "layout toggle queued".into(),
@@ -431,6 +445,8 @@ enum WorkerCommand {
     UndoArrangement(Option<macos::DisplayOutputs>),
     /// Read the open windows, title-free, for the setup tour's plan.
     Inventory(macos::DisplayOutputs),
+    /// On-demand `spaceman ctl debug` snapshot.
+    Debug(Option<macos::DisplayOutputs>),
     Stop,
 }
 
@@ -447,6 +463,7 @@ impl WorkerCommand {
             Self::RestoreAll(_) => "restore all",
             Self::UndoArrangement(_) => "undo arrangement",
             Self::Inventory(_) => "inventory",
+            Self::Debug(_) => "debug",
             Self::Stop => "stop",
         }
     }
@@ -503,21 +520,79 @@ impl ExitIntent {
     }
 }
 
+/// Failure returned by a worker cycle or command: either a routine cancellation
+/// triggered by pause or superseding input, or a genuine operational failure.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::app) enum WorkerError {
+    Cancelled,
+    Message(String),
+}
+
+#[cfg(test)]
+impl WorkerError {
+    pub(in crate::app) const fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+
+    pub(in crate::app) fn as_message(&self) -> Option<&str> {
+        match self {
+            Self::Cancelled => None,
+            Self::Message(message) => Some(message.as_str()),
+        }
+    }
+}
+
+impl std::fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("workspace operation cancelled"),
+            Self::Message(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for WorkerError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for WorkerError {
+    fn from(message: &str) -> Self {
+        Self::Message(message.to_owned())
+    }
+}
+
+#[cfg(test)]
+impl WorkerError {
+    pub(in crate::app) fn contains(&self, needle: &str) -> bool {
+        self.as_message()
+            .is_some_and(|message| message.contains(needle))
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<&str> for WorkerError {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_message() == Some(*other)
+    }
+}
+
 enum WorkerResult {
     Status {
-        result: Result<CycleStatus, String>,
-        debug: Box<RuntimeDebug>,
-        /// The Desk Switcher's view after the command, failed ones included.
-        switcher: Box<UiSwitcherSnapshot>,
+        result: Result<CycleStatus, WorkerError>,
+        /// The Desk Switcher's view after the command, present only while
+        /// `[labs] command_tab` or `[labs] swipe_scrub` is enabled (and omitted
+        /// during drag previews).
+        switcher: Option<Box<UiSwitcherSnapshot>>,
+        /// Visual focus cues for `[labs] focus_border` and `[labs] dim_inactive_displays`.
+        focus_cues: Box<UiFocusCues>,
     },
     Restored {
         failed: usize,
-        /// The runtime after restoration, so paused `debug` never reports a
-        /// window as parked once its recovery record is gone (#548). `None`
-        /// only before any display has been seen.
-        debug: Option<Box<RuntimeDebug>>,
     },
     Inventory(Box<crate::onboarding_plan::Inventory>),
+    Debug(Option<Box<RuntimeDebug>>),
 }
 
 /// Startup state initialized before the Rune event loop starts: single-agent
@@ -530,14 +605,7 @@ pub struct PreparedAgent {
     cancelled: Arc<AtomicBool>,
     scope: ManagementScope,
     hotkey_workspaces: Vec<WorkspaceId>,
-    shortcuts: crate::shortcuts::Shortcuts,
-    hud: bool,
-    swipe_fingers: Fingers,
-    menu_bar_icon: crate::config::MenuBarIcon,
-    focus_follows_mouse: bool,
-    window_overlay: bool,
-    command_tab: bool,
-    pause_on_builtin_display: bool,
+    settings: app_loop::RuntimeSettingsSnapshot,
     controls: Receiver<ControlRequest>,
     control_server: control::Server,
     bridge: UiBridge,
@@ -551,17 +619,19 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
         crate::updater::build_version()
     );
     let scope = ManagementScope::from_environment()?;
+    let (control_requests, controls) = channel();
+    let control_server = control::listen(control_requests)?;
+    match crate::config::seed_first_run_config() {
+        Ok(true) => log_event!(
+            "shortcuts: defaulted base modifier to ctrl+alt on first run (keyboard layout types ASCII punctuation with Option)"
+        ),
+        Ok(false) => {}
+        Err(error) => log_event!("shortcuts: could not write first-run config: {error}"),
+    }
     let parked = load_parked()?;
     let (config, workspace_state) =
         recover_startup_metadata(Config::load(), load_workspace_state());
-    let hud = config.hud();
-    let swipe_fingers = config.swipe_fingers();
-    let menu_bar_icon = config.menu_bar_icon();
-    let focus_follows_mouse = config.labs().focus_follows_mouse;
-    let window_overlay = config.labs().window_overlay;
-    let command_tab = config.labs().command_tab;
-    let pause_on_builtin_display = config.pause_on_builtin_display();
-    let shortcuts = config.shortcuts().clone();
+    let settings = app_loop::RuntimeSettingsSnapshot::from_config(&config);
     let mut configured_workspaces = Workspaces::default();
     config.configure_workspaces(&mut configured_workspaces);
     let mut hotkey_workspaces = WorkspaceId::numbered()
@@ -580,8 +650,6 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     let (commands, worker_commands) = channel();
     let (worker_results, results) = channel();
     let (actions_sender, actions) = channel();
-    let (control_requests, controls) = channel();
-    let control_server = control::listen(control_requests)?;
     // Only the one agent holding the lock: a ⌘Tab an earlier agent left off comes back on,
     // whatever the Lab says.
     macos::symbolic_hotkeys::install_panic_hook();
@@ -591,10 +659,16 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
     let signal_actions = actions_sender.clone();
     ctrlc::set_handler(move || {
         // Receiver disconnection means the main loop has already exited.
-        drop(signal_actions.send(Action::Quit));
+        drop(signal_actions.send(Action::Ui(UiAction::Quit)));
     })
     .map_err(|error| format!("failed to install app signal handler: {error}"))?;
     let cancelled = Arc::new(AtomicBool::new(false));
+    let bridge = UiBridge::new(actions_sender.clone());
+    let initial_outputs = if workspace_state.is_none() && !parked.is_empty() {
+        macos::outputs().ok()
+    } else {
+        None
+    };
     spawn_worker(
         worker_commands,
         worker_results,
@@ -603,8 +677,9 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
         parked,
         config,
         workspace_state,
+        initial_outputs,
+        bridge.clone(),
     );
-    let bridge = UiBridge::new(actions_sender.clone());
     Ok((
         PreparedAgent {
             actions,
@@ -614,14 +689,7 @@ pub fn prepare() -> Result<(PreparedAgent, UiBridge), String> {
             cancelled,
             scope,
             hotkey_workspaces,
-            shortcuts,
-            hud,
-            swipe_fingers,
-            menu_bar_icon,
-            focus_follows_mouse,
-            window_overlay,
-            command_tab,
-            pause_on_builtin_display,
+            settings,
             controls,
             control_server,
             bridge: bridge.clone(),
@@ -654,8 +722,8 @@ impl PreparedAgent {
             termination::allow_next();
             return Err(format!("failed to install Spaceman status item: {error}"));
         }
-        status_item::set_hud(self.hud);
-        status_item::set_visible(self.menu_bar_icon != crate::config::MenuBarIcon::Off);
+        status_item::set_hud(self.settings.hud);
+        status_item::set_visible(self.settings.menu_bar_icon != crate::config::MenuBarIcon::Off);
         let launch_status = login_item::status();
         match &launch_status {
             Ok(status) => status_item::set_launch_at_login(*status),
@@ -685,15 +753,10 @@ impl PreparedAgent {
                 scope: self.scope,
                 events,
                 hotkey_workspaces: self.hotkey_workspaces,
-                shortcuts: self.shortcuts,
-                hud: self.hud,
-                swipe_fingers: self.swipe_fingers,
-                focus_follows_mouse: self.focus_follows_mouse,
-                window_overlay: self.window_overlay,
-                command_tab: self.command_tab,
-                pause_on_builtin_display: self.pause_on_builtin_display,
+                settings: self.settings,
                 trusted,
                 setup_tour_open,
+                paused_after_skip: crate::config::paused_after_skip(),
                 controls: self.controls,
                 control_server: self.control_server,
                 bridge: self.bridge,
@@ -701,6 +764,7 @@ impl PreparedAgent {
                     open_settings: Box::new(|| Ok(())),
                     open_target: Box::new(|_| Ok(())),
                     open_setup: Box::new(|| Ok(())),
+                    open_arrange: Box::new(|| Ok(())),
                     save_hud: Box::new(|_| Ok(())),
                     wake_main_loop: hotkey_wake,
                 },
@@ -708,7 +772,7 @@ impl PreparedAgent {
             launch_status,
         );
         if !trusted {
-            status_item::set_status("Paused · Accessibility required");
+            status_item::set_status(&permission_guide::paused_status());
             if let Err(error) = (callbacks.open_settings)() {
                 status_item::set_status(&format!("Could not open Settings: {error}"));
             }
@@ -723,7 +787,7 @@ pub fn allow_immediate_termination() {
 }
 
 pub fn finish_appkit_termination() {
-    termination::reply(true);
+    termination::finish();
 }
 
 #[cfg(test)]

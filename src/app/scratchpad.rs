@@ -20,7 +20,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         command: ScratchpadCommand,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         if !self.config.labs().scratchpad {
             return Err(LAB_OFF.into());
         }
@@ -35,7 +35,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let window = self
             .current_focus()
             .ok_or("Focused window is unavailable")?;
@@ -125,7 +125,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         workspace: WorkspaceId,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         // A summon still landing becomes an ordinary restore.
         self.parked.cancel_summon(&window);
         log_event!("scratchpad: released {window:?} on workspace {workspace}");
@@ -143,7 +143,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let scratchpad = self.workspaces.scratchpad();
         if scratchpad.is_empty() {
             return Err("Scratchpad is empty".into());
@@ -182,7 +182,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         target: &ResolvedWorkspace,
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let size = self
             .workspaces
             .scratchpad()
@@ -199,7 +199,19 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.persist_removals_or_rollback(recovery.map(|recovery| (window, recovery)));
                 return self.toggle_scratchpad(outputs, cancelled);
             }
-            _ => return Err("Scratchpad window could not be shown".into()),
+            outcome => {
+                if outcome == macos::ApplyOutcome::Unavailable {
+                    self.rescue_blocking_modals(
+                        std::slice::from_ref(&window),
+                        None,
+                        &[],
+                        None,
+                        target.output,
+                        outputs,
+                    );
+                }
+                return Err("Scratchpad window could not be shown".into());
+            }
         }
         let placement = crate::Placement {
             slot: crate::SlotId(0),
@@ -207,12 +219,24 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             frame,
         };
         let settings = self.layout_settings(target.output);
-        let failed = failed_results(&self.backend.apply_managed(
+        let mut failed = failed_results(&self.backend.apply_managed(
             &[placement],
             &settings,
             cancelled,
         ));
         self.workspaces.show_scratchpad(&window, target.workspace);
+        self.prune_parked_app_dialogs(Some(outputs));
+        if self.focus.guarded_window() == Some(&window) {
+            self.focus.clear_guard();
+        }
+        if !self.backend.confirms_set_aside(&window) {
+            self.note_restored_app(window.app.clone(), target.output);
+            let mut rescue_apps = HashMap::new();
+            rescue_apps.insert(window.app.clone(), target.output);
+            self.clear_departure_guard_for_returning_apps(&rescue_apps);
+            let mut rescued = HashSet::new();
+            failed += self.rescue_offscreen_app_windows(&rescue_apps, outputs, &mut rescued);
+        }
         // Like any restore, the recovery frame is retired only once the window server
         // confirms the window arrived at its centered summon frame; until then its owner's
         // cycles confirm or retry the centered destination rather than the former tile frame.
@@ -310,7 +334,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         windows: &[crate::PhysicalWindowId],
         target: &ResolvedWorkspace,
         outputs: &macos::DisplayOutputs,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let mut failed = 0;
         for window in windows {
             let size = self
@@ -319,7 +343,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .ok()
                 .map(|frame| (frame.width, frame.height));
             match self.park_scratchpad_window(window, target.output, outputs) {
-                macos::ApplyOutcome::Applied => self.workspaces.hide_scratchpad(window, size),
+                macos::ApplyOutcome::Applied => {
+                    self.workspaces.hide_scratchpad(window, size);
+                    self.clear_recently_restored_if_hidden(&window.app, outputs);
+                }
                 macos::ApplyOutcome::Gone => {}
                 _ => failed += 1,
             }
@@ -338,14 +365,20 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         outputs: &macos::DisplayOutputs,
     ) -> macos::ApplyOutcome {
         let displays: Vec<_> = outputs.frames().collect();
-        let already_hidden = self.parked.contains_key(window)
-            && self.parked.summon_destination(window).is_none()
+        let already_parked_not_summoned =
+            self.parked.contains_key(window) && self.parked.summon_destination(window).is_none();
+        let already_hidden = already_parked_not_summoned
             && self
                 .backend
                 .window_server_frame(window)
                 .is_some_and(|frame| !crate::geometry::shows_on(frame, &displays));
         if !already_hidden {
-            match self.park_window(window, output, outputs) {
+            let outcome = if already_parked_not_summoned {
+                self.park_window_without_dialog_capture(window, output, outputs)
+            } else {
+                self.park_window(window, output, outputs)
+            };
+            match outcome {
                 macos::ApplyOutcome::Applied if self.parked.contains_key(window) => {}
                 macos::ApplyOutcome::Gone => {
                     self.leave_scratchpad(window);
@@ -378,6 +411,14 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         workspace: WorkspaceId,
         hidden: &[crate::PhysicalWindowId],
     ) {
+        let reported = self.backend.focused_window();
+        let frontmost = self.backend.frontmost_application();
+        let reported_is_visible_here = reported.as_ref().is_some_and(|w| {
+            !hidden.contains(w)
+                && (self.workspaces.workspace_of_any(w) == Some(workspace)
+                    || self.stays_on_screen(w))
+                && self.is_visible_unhidden_window(w)
+        });
         let target = self.workspaces.preferred_focus(workspace).or_else(|| {
             self.workspaces
                 .engine(workspace)
@@ -385,12 +426,28 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .into_iter()
                 .next()
         });
+        let fallback_window = hidden.first().cloned();
+        let fallback_app = hidden.first().map(|w| w.app.clone());
         if let Some(target) = target {
             if !self.focus_scratchpad_target(&target, hidden) {
                 log_event!("scratchpad: could not focus {target:?} on workspace {workspace}");
+                self.focus.end_request();
+            }
+            if reported.as_ref() == Some(&target) || reported_is_visible_here {
+                self.clear_suppressed_focus();
+            } else {
+                self.guard_departure(
+                    reported.filter(|w| w != &target).or(fallback_window),
+                    frontmost.or(fallback_app),
+                );
             }
         } else {
             self.focus.end_request();
+            if reported_is_visible_here {
+                self.clear_suppressed_focus();
+            } else {
+                self.guard_departure(reported.or(fallback_window), frontmost.or(fallback_app));
+            }
         }
     }
 
@@ -411,17 +468,42 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     /// hidden until summoned again), let go of hidden windows that closed or came back on screen
     /// by other means, and bring everything back when the Lab is turned off. A window that
     /// closed, tiled, or moved while shown already left the scratchpad with its residency.
-    pub(super) fn sync_scratchpad(&mut self, outputs: &macos::DisplayOutputs) {
+    /// Reconciles scratchpad visibility with the active workspaces, returning
+    /// `true` if any window was restored or parked.
+    pub(super) fn sync_scratchpad(&mut self, outputs: &macos::DisplayOutputs) -> bool {
         let scratchpad = self.workspaces.scratchpad();
         if scratchpad.is_empty() {
-            return;
+            return false;
         }
         if !self.config.labs().scratchpad {
             let hidden = scratchpad.hidden();
+            let restored_any = !hidden.is_empty();
+            let displays: Vec<_> = outputs.frames().collect();
+            let mut candidate_displays = HashMap::new();
+            for window in &hidden {
+                let display = self
+                    .recovery_target(window)
+                    .and_then(|target| crate::geometry::display_for_frame(target, &displays, 1))
+                    .unwrap_or_else(|| outputs.main().frame);
+                candidate_displays.insert(window.clone(), display);
+            }
             self.clear_scratchpad();
             log_event!("scratchpad: Lab off; restoring {} window(s)", hidden.len());
-            self.restore_windows(hidden);
-            return;
+            let (_, eligible) = self.restore_windows_reporting(&hidden, true);
+            let mut rescue_apps = HashMap::new();
+            for window in &eligible {
+                if let Some(&display) = candidate_displays.get(window) {
+                    rescue_apps.entry(window.app.clone()).or_insert(display);
+                    self.note_restored_app(window.app.clone(), display);
+                }
+            }
+            if !rescue_apps.is_empty() {
+                self.prune_parked_app_dialogs(Some(outputs));
+                self.clear_departure_guard_for_returning_apps(&rescue_apps);
+                let mut rescued = HashSet::new();
+                let _ = self.rescue_offscreen_app_windows(&rescue_apps, outputs, &mut rescued);
+            }
+            return restored_any;
         }
         let visible: HashSet<_> = self
             .visible_workspaces(outputs)
@@ -450,6 +532,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                         == macos::ApplyOutcome::Applied
                     {
                         self.workspaces.hide_scratchpad(window, size);
+                        self.clear_recently_restored_if_hidden(&window.app, outputs);
                         hid = true;
                     }
                 }
@@ -477,5 +560,6 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if hid && let Err(error) = self.persist_workspace_state_if_changed() {
             log_event!("scratchpad: could not persist workspace state: {error}");
         }
+        hid
     }
 }

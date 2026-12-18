@@ -1,6 +1,6 @@
 use spaceman::{
     AppInstanceId, ObservedWindow, PhysicalWindowId, Rect, WorkspaceId,
-    config::{Config, WindowDisposition},
+    config::{Config, DispositionPatch, WindowDisposition},
 };
 
 use super::super::{Doc, Place};
@@ -32,10 +32,10 @@ fn window(title: &str) -> ObservedWindow {
     }
 }
 
-fn disposition(doc: &Doc, title: &str) -> WindowDisposition {
+fn patch(doc: &Doc, title: &str) -> DispositionPatch {
     Config::parse(&doc.source())
         .unwrap()
-        .disposition(SAFARI, &window(title))
+        .patch(SAFARI, &window(title))
 }
 
 #[test]
@@ -70,16 +70,16 @@ fn a_title_contains_rule_writes_valid_toml_ahead_of_the_every_window_rule() {
     assert_eq!(Doc::parse(&source).source(), source);
     // Matching is in memory, on a part of the title, whatever its case.
     assert_eq!(
-        disposition(&doc, "Work — Pull request 42"),
-        WindowDisposition::Route(ws(1))
+        patch(&doc, "Work — Pull request 42"),
+        DispositionPatch::from(WindowDisposition::Route(ws(1)))
     );
     assert_eq!(
-        disposition(&doc, "Fix layout - claude"),
-        WindowDisposition::Route(ws(2))
+        patch(&doc, "Fix layout - claude"),
+        DispositionPatch::from(WindowDisposition::Route(ws(2)))
     );
     assert_eq!(
-        disposition(&doc, "Start Page"),
-        WindowDisposition::Route(ws(3))
+        patch(&doc, "Start Page"),
+        DispositionPatch::from(WindowDisposition::Route(ws(3)))
     );
 }
 
@@ -154,8 +154,14 @@ fn moving_the_every_window_rule_keeps_comments_and_other_tables() {
             "monitor = \"main\"\n",
         )
     );
-    assert_eq!(disposition(&doc, "Claude"), WindowDisposition::Route(ws(2)));
-    assert_eq!(disposition(&doc, "News"), WindowDisposition::Route(ws(1)));
+    assert_eq!(
+        patch(&doc, "Claude"),
+        DispositionPatch::from(WindowDisposition::Route(ws(2)))
+    );
+    assert_eq!(
+        patch(&doc, "News"),
+        DispositionPatch::from(WindowDisposition::Route(ws(1)))
+    );
     assert!(!Config::parse(&doc.source()).unwrap().hud());
 }
 
@@ -190,8 +196,8 @@ fn setting_and_clearing_a_filter_edits_the_rule_in_place() {
         )
     );
     assert_eq!(
-        disposition(&doc, "Picture in Picture"),
-        WindowDisposition::Floating
+        patch(&doc, "Picture in Picture"),
+        DispositionPatch::from(WindowDisposition::Floating)
     );
 
     // A rule the file no longer has is a conflict, not a guess.
@@ -223,10 +229,13 @@ fn inline_rules_take_filters_and_keep_their_order_rule() {
     let source = doc.source();
     assert!(source.starts_with("version = 1\nrules = [\n"), "{source}");
     assert_eq!(
-        disposition(&doc, "Work — inbox"),
-        WindowDisposition::Route(ws(2))
+        patch(&doc, "Work — inbox"),
+        DispositionPatch::from(WindowDisposition::Route(ws(2)))
     );
-    assert_eq!(disposition(&doc, "News"), WindowDisposition::Route(ws(1)));
+    assert_eq!(
+        patch(&doc, "News"),
+        DispositionPatch::from(WindowDisposition::Route(ws(1)))
+    );
 
     let filtered = rules[1].clone();
     doc.set_title_contains_matching(&filtered, Some("Docs"))
@@ -258,4 +267,36 @@ fn windows_key_stays_while_a_rule_routes_and_goes_when_it_stops() {
     let source = doc.source();
     assert!(!source.contains("windows"), "{source}");
     assert!(Config::parse(&source).is_ok(), "{source}");
+}
+
+#[test]
+fn mixed_case_bundle_id_reuses_orders_and_edits_rules_in_place() {
+    let mut doc = Doc::parse(
+        "version = 1\n[[rules]]\nbundle_id = \"com.apple.Safari\"\naction = \"route\"\nworkspace = 3\n",
+    );
+    assert_eq!(
+        doc.app_place("com.apple.safari"),
+        Some(Place::Workspace(ws(3)))
+    );
+    assert!(doc.rule_matching("COM.APPLE.SAFARI", None, None).is_some());
+
+    // Adding a filtered rule with different casing settles ahead of the existing app-wide rule.
+    doc.add_rule("com.apple.safari", Some("Work"), Place::Workspace(ws(1)));
+    let rules = doc.rules();
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0].title_contains.as_deref(), Some("Work"));
+    assert!(rules[1].app_wide());
+
+    // Re-adding or updating with different casing updates in place rather than duplicating.
+    doc.add_rule("COM.APPLE.SAFARI", Some("work"), Place::Workspace(ws(2)));
+    assert_eq!(doc.rules().len(), 2);
+    assert_eq!(doc.rules()[0].place, Place::Workspace(ws(2)));
+
+    doc.set_app_place("COM.APPLE.SAFARI", Some(Place::Float));
+    assert_eq!(doc.rules().len(), 2);
+    assert_eq!(doc.app_place("com.apple.Safari"), Some(Place::Float));
+
+    doc.set_app_place("com.apple.safari", None);
+    assert_eq!(doc.rules().len(), 1);
+    assert_eq!(doc.rules()[0].title_contains.as_deref(), Some("Work"));
 }

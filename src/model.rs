@@ -38,6 +38,14 @@ pub struct Slot {
 
 impl Slot {
     #[must_use]
+    pub(crate) const fn bound(id: SlotId, window: PhysicalWindowId) -> Self {
+        Self {
+            id,
+            binding: BindingState::Bound(window),
+        }
+    }
+
+    #[must_use]
     pub fn bound_window(&self) -> Option<&PhysicalWindowId> {
         match &self.binding {
             BindingState::Bound(window) => Some(window),

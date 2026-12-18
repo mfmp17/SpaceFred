@@ -2,7 +2,15 @@
 //! set off by blank lines, such as section headings or commented-out rules. Comments placed
 //! directly above a removed rule with no blank line stay attached to that rule and go with it.
 
-use toml_edit::{Decor, Item, RawString, Table, Value};
+use spaceman::config::toml_comments::{
+    collect_detached_table_comments, detached_comments, join_comment_prefix, join_comment_trailing,
+    next_table_after, next_value_key_after, prepend_decor_comment, splice_comment_after,
+    trim_trailing_blank_lines,
+};
+pub(super) use spaceman::config::toml_comments::{
+    explicit_table_position, merge_detached_comments, prepend_key_comment, remove_table_key,
+};
+use toml_edit::{Item, RawString, Value};
 
 use super::Doc;
 
@@ -129,10 +137,7 @@ impl Doc {
                         && let Some(mut key) = self.doc.key_mut(&next_key)
                     {
                         prepend_decor_comment(key.leaf_decor_mut(), &comment);
-                    } else if let Some(first_pos) = min_table_position(self.doc.as_table(), None)
-                        && let Some(target) =
-                            find_table_at_position_mut(self.doc.as_table_mut(), first_pos)
-                    {
+                    } else if let Some(target) = next_table_after(self.doc.as_table_mut(), None) {
                         prepend_decor_comment(target.decor_mut(), &comment);
                     } else {
                         let trailing = self.doc.trailing().as_str().unwrap_or_default().to_owned();
@@ -153,15 +158,7 @@ impl Doc {
         let next_root_key = next_value_key_after(self.doc.as_table(), key);
         match self.doc.get(key) {
             Some(Item::Table(table)) => {
-                if table.is_dotted() {
-                    inline_comment = self
-                        .doc
-                        .key(key)
-                        .and_then(|k| k.leaf_decor().prefix())
-                        .and_then(RawString::as_str)
-                        .and_then(detached_comments);
-                }
-                collect_detached_table_comments(table, &mut comments);
+                collect_detached_table_comments(table, None, &mut comments);
             }
             Some(Item::Value(_)) => {
                 inline_comment = self
@@ -187,6 +184,7 @@ impl Doc {
         let Some(mut item) = self.doc.as_table_mut().get_mut(first) else {
             return;
         };
+        let mut enclosing_header = item.as_table().and_then(explicit_table_position);
         for name in rest {
             let Some(next) = item
                 .as_table_like_mut()
@@ -194,11 +192,14 @@ impl Doc {
             else {
                 return;
             };
+            if let Some(pos) = next.as_table().and_then(explicit_table_position) {
+                enclosing_header = Some(pos);
+            }
             item = next;
         }
         let removed = match item.as_table_mut() {
             Some(table) => {
-                let pos = table.position();
+                let pos = explicit_table_position(table).or(enclosing_header);
                 remove_table_key(table, key_name).map(|comment| (pos, comment))
             }
             None => {
@@ -223,17 +224,34 @@ impl Doc {
         self.splice_removed_table_comments(vec![(table_position, comment)], None, None);
     }
 
-    /// Removes nested table `child` from top-level table `parent`, preserving any detached
-    /// comment heading set off by a blank line above the removed subtable header.
+    /// Removes nested table `child` (explicit, dotted, or inline) from top-level table `parent`,
+    /// preserving any detached comment set off by a blank line above the removed subtable or key.
     pub(super) fn remove_subtable(&mut self, parent: &str, child: &str) {
         let mut comments = Vec::new();
-        if let Some(table) = self.doc.get(parent).and_then(Item::as_table)
-            && let Some(Item::Table(sub)) = table.get(child)
-        {
-            collect_detached_table_comments(sub, &mut comments);
-        }
-        if let Some(table) = self.doc.get_mut(parent).and_then(Item::as_table_like_mut) {
-            table.remove(child);
+        match self.doc.get_mut(parent) {
+            Some(Item::Table(table)) => {
+                let parent_header = explicit_table_position(table);
+                match table.get(child) {
+                    Some(Item::Table(sub)) => {
+                        collect_detached_table_comments(sub, parent_header, &mut comments);
+                        table.remove(child);
+                    }
+                    Some(Item::Value(_)) => {
+                        if let Some(comment) = remove_table_key(table, child) {
+                            comments.push((parent_header, comment));
+                        }
+                    }
+                    _ => {
+                        table.remove(child);
+                    }
+                }
+            }
+            Some(item) => {
+                if let Some(table) = item.as_table_like_mut() {
+                    table.remove(child);
+                }
+            }
+            None => {}
         }
         self.splice_removed_table_comments(comments, None, None);
     }
@@ -249,9 +267,7 @@ impl Doc {
                 && let Some(mut key) = self.doc.key_mut(&next_key)
             {
                 prepend_decor_comment(key.leaf_decor_mut(), &comment);
-            } else if let Some(first_pos) = min_table_position(self.doc.as_table(), None)
-                && let Some(target) = find_table_at_position_mut(self.doc.as_table_mut(), first_pos)
-            {
+            } else if let Some(target) = next_table_after(self.doc.as_table_mut(), None) {
                 prepend_decor_comment(target.decor_mut(), &comment);
             } else {
                 let trailing = self.doc.trailing().as_str().unwrap_or_default().to_owned();
@@ -263,17 +279,7 @@ impl Doc {
         // Splice in reverse order so multiple detached headings prepended onto the
         // same following table keep their original top-to-bottom order.
         for (pos, comment) in comments.into_iter().rev() {
-            if let Some(pos) = pos
-                && let Some(target_pos) = min_table_position(self.doc.as_table(), Some(pos))
-                && let Some(target) =
-                    find_table_at_position_mut(self.doc.as_table_mut(), target_pos)
-            {
-                prepend_decor_comment(target.decor_mut(), &comment);
-            } else {
-                let trailing = self.doc.trailing().as_str().unwrap_or_default().to_owned();
-                self.doc
-                    .set_trailing(join_comment_trailing(&comment, &trailing));
-            }
+            splice_comment_after(&mut self.doc, pos, &comment);
         }
     }
 
@@ -285,8 +291,7 @@ impl Doc {
         comment: &str,
     ) {
         if let Some(pos) = removed_position
-            && let Some(target_pos) = min_table_position(self.doc.as_table(), Some(pos))
-            && let Some(target) = find_table_at_position_mut(self.doc.as_table_mut(), target_pos)
+            && let Some(target) = next_table_after(self.doc.as_table_mut(), Some(pos))
         {
             prepend_decor_comment(target.decor_mut(), comment);
             return;
@@ -301,213 +306,4 @@ impl Doc {
         self.doc
             .set_trailing(join_comment_trailing(comment, &trailing));
     }
-}
-
-/// Removes `key_name` from `table`, preserving any detached comment set off by a blank line
-/// above that key. If a following value key exists in `table`, the comment is prepended onto
-/// it immediately; otherwise it is returned so the caller can attach it to a newly inserted key
-/// or splice it after `table`.
-pub(super) fn remove_table_key(table: &mut Table, key_name: &str) -> Option<String> {
-    let detached = table
-        .key(key_name)
-        .and_then(|key| key.leaf_decor().prefix())
-        .and_then(RawString::as_str)
-        .and_then(detached_comments);
-    let next_key = detached
-        .as_ref()
-        .and_then(|_| next_value_key_after(table, key_name));
-    table.remove(key_name);
-    let comment = detached?;
-    if let Some(next_key) = next_key
-        && let Some(mut key) = table.key_mut(&next_key)
-    {
-        prepend_decor_comment(key.leaf_decor_mut(), &comment);
-        None
-    } else {
-        Some(comment)
-    }
-}
-
-pub(super) fn merge_detached_comments(
-    first: Option<String>,
-    second: Option<String>,
-) -> Option<String> {
-    match (first, second) {
-        (Some(a), Some(b)) => Some(join_comment_prefix(&a, &b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-pub(super) fn prepend_key_comment(table: &mut Table, key_name: &str, comment: &str) {
-    if let Some(mut key) = table.key_mut(key_name) {
-        prepend_decor_comment(key.leaf_decor_mut(), comment);
-    }
-}
-
-fn collect_detached_table_comments(table: &Table, out: &mut Vec<(Option<isize>, String)>) {
-    if !table.is_implicit()
-        && let Some(comment) = table
-            .decor()
-            .prefix()
-            .and_then(RawString::as_str)
-            .and_then(detached_comments)
-    {
-        out.push((table.position(), comment));
-    }
-    for (key, item) in table.iter() {
-        match item {
-            Item::Table(sub) => collect_detached_table_comments(sub, out),
-            Item::ArrayOfTables(array) => {
-                for sub in array.iter() {
-                    collect_detached_table_comments(sub, out);
-                }
-            }
-            Item::Value(_) => {
-                if let Some(comment) = table
-                    .key(key)
-                    .and_then(|k| k.leaf_decor().prefix())
-                    .and_then(RawString::as_str)
-                    .and_then(detached_comments)
-                {
-                    out.push((table.position(), comment));
-                }
-            }
-            Item::None => {}
-        }
-    }
-}
-
-/// Returns comments in `prefix` separated from the following item by at least one blank line.
-/// Comments directly above the removed item (no blank line) are treated as attached to it.
-fn detached_comments(prefix: &str) -> Option<String> {
-    if !prefix.contains('#') {
-        return None;
-    }
-    let mut last_blank_end = None;
-    let mut offset = 0;
-    for line in prefix.split_inclusive('\n') {
-        let content = line.strip_suffix('\n').unwrap_or(line);
-        let content = content.strip_suffix('\r').unwrap_or(content);
-        if content.trim().is_empty() {
-            last_blank_end = Some(offset + line.len());
-        }
-        offset += line.len();
-    }
-    let kept = trim_trailing_blank_lines(&prefix[..last_blank_end?]);
-    (kept.contains('#') && !kept.is_empty()).then(|| kept.to_owned())
-}
-
-fn trim_trailing_blank_lines(s: &str) -> &str {
-    let mut end = s.len();
-    for line in s.split_inclusive('\n').rev() {
-        let content = line.strip_suffix('\n').unwrap_or(line);
-        let content = content.strip_suffix('\r').unwrap_or(content);
-        if content.trim().is_empty() {
-            end -= line.len();
-        } else {
-            break;
-        }
-    }
-    &s[..end]
-}
-
-fn prepend_decor_comment(decor: &mut Decor, comment: &str) {
-    let existing = decor
-        .prefix()
-        .and_then(RawString::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    decor.set_prefix(join_comment_prefix(comment, &existing));
-}
-
-fn join_comment_prefix(comment: &str, existing: &str) -> String {
-    if existing.is_empty() {
-        format!("{comment}\n")
-    } else if existing.starts_with('\n') || existing.starts_with("\r\n") {
-        format!("{comment}{existing}")
-    } else {
-        format!("{comment}\n{existing}")
-    }
-}
-
-fn join_comment_trailing(comment: &str, existing: &str) -> String {
-    if existing.is_empty() {
-        comment.to_owned()
-    } else if existing.starts_with('\n') || existing.starts_with("\r\n") {
-        format!("{comment}{existing}")
-    } else {
-        format!("{comment}\n{existing}")
-    }
-}
-
-fn min_table_position(table: &Table, min_exclusive: Option<isize>) -> Option<isize> {
-    let mut best: Option<isize> = None;
-    let mut consider = |candidate: Option<isize>| {
-        if let Some(pos) = candidate
-            && min_exclusive.is_none_or(|after| pos > after)
-            && best.is_none_or(|current| pos < current)
-        {
-            best = Some(pos);
-        }
-    };
-    for (_, item) in table.iter() {
-        match item {
-            Item::Table(sub) => {
-                if !sub.is_implicit() {
-                    consider(sub.position());
-                }
-                consider(min_table_position(sub, min_exclusive));
-            }
-            Item::ArrayOfTables(array) => {
-                for sub in array.iter() {
-                    consider(sub.position());
-                    consider(min_table_position(sub, min_exclusive));
-                }
-            }
-            _ => {}
-        }
-    }
-    best
-}
-
-fn find_table_at_position_mut(table: &mut Table, target: isize) -> Option<&mut Table> {
-    for (_, item) in table.iter_mut() {
-        match item {
-            Item::Table(sub) => {
-                if !sub.is_implicit() && sub.position() == Some(target) {
-                    return Some(sub);
-                }
-                if let Some(found) = find_table_at_position_mut(sub, target) {
-                    return Some(found);
-                }
-            }
-            Item::ArrayOfTables(array) => {
-                for sub in array.iter_mut() {
-                    if sub.position() == Some(target) {
-                        return Some(sub);
-                    }
-                    if let Some(found) = find_table_at_position_mut(sub, target) {
-                        return Some(found);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn next_value_key_after(table: &Table, key_name: &str) -> Option<String> {
-    let mut saw_key = false;
-    for (key, item) in table.iter() {
-        if saw_key && item.is_value() {
-            return Some(key.to_owned());
-        }
-        if key == key_name {
-            saw_key = true;
-        }
-    }
-    None
 }

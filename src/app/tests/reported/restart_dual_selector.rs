@@ -37,10 +37,6 @@ fn trio() -> macos::DisplayOutputs {
     .unwrap()
 }
 
-fn ws(n: u8) -> WorkspaceId {
-    WorkspaceId::new(n).unwrap()
-}
-
 fn config(six: &str) -> Config {
     let mut text = "version = 1\n".to_owned();
     for (n, monitor) in [(4, "secondary"), (5, "secondary"), (6, six), (9, "right")] {

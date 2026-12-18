@@ -3,23 +3,10 @@
 
 use super::super::*;
 
-fn ws(n: u8) -> WorkspaceId {
-    WorkspaceId::new(n).unwrap()
-}
-
 fn win(n: u32) -> crate::PhysicalWindowId {
     let mut window = window(n);
     window.app.pid = n as i32;
     window
-}
-
-fn rect(x: i32, y: i32, width: i32, height: i32) -> crate::Rect {
-    crate::Rect {
-        x,
-        y,
-        width,
-        height,
-    }
 }
 
 fn trio(frames: [crate::Rect; 3]) -> macos::DisplayOutputs {

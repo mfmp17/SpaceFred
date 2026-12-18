@@ -1,9 +1,11 @@
+mod edits;
+pub(crate) mod ghost;
+mod space_snapshot;
+pub(crate) use space_snapshot::EngineSpaceSnapshot;
+
 use crate::{
     Model, NativeObservation, PhysicalWindowId, Placement, Reconciliation, ReconciliationEvidence,
-    Settings, Slot,
-    config::LayoutMode,
-    layout_tree::{LayoutTree, Minimums},
-    reconcile,
+    Settings, Slot, config::LayoutMode, layout_tree::LayoutTree, reconcile,
 };
 
 /// Each window's known minimum `(width, height)`, learned from size refusals.
@@ -28,11 +30,16 @@ pub struct Engine {
     // Only the requested layout above is persisted. The fit is shared by
     // placement, navigation and HUD previews until its inputs change.
     fit: Option<DisplayFit>,
+    /// Pure in-memory reservation tree while `PendingLaunch` tiles are booting.
+    ghost_stage: Option<ghost::GhostStage>,
     insertion_focus: Option<crate::SlotId>,
     /// Slots in the order they last had focus, most recent first, kept only in
     /// memory. A native tab keeps its slot, so it keeps its place here.
     focus_order: Vec<crate::SlotId>,
     evidence: ReconciliationEvidence,
+    recalled_tiles:
+        std::collections::HashMap<PhysicalWindowId, crate::window_memory::RememberedTile>,
+    known_bundles: std::collections::HashMap<crate::AppInstanceId, String>,
     revision: u64,
     next_cycle: u64,
     pending: Option<CycleTicket>,
@@ -43,6 +50,7 @@ pub struct Engine {
 pub(crate) struct LayoutSnapshot {
     layout: LayoutTree,
     fit: Option<DisplayFit>,
+    ghost_stage: Option<ghost::GhostStage>,
 }
 
 #[derive(Clone, Debug)]
@@ -83,14 +91,58 @@ impl Engine {
         self.pending = None;
 
         let mut result = reconcile(&self.model, observation, &self.evidence, settings);
+        self.evidence.non_tab_windows.clear();
+        let recalled_tiles = std::mem::take(&mut self.recalled_tiles);
+        let mut known_bundles = std::mem::take(&mut self.known_bundles);
+        if !recalled_tiles.is_empty() {
+            for app in &observation.applications {
+                if let crate::AppObservation::Complete { app, .. } = app {
+                    known_bundles.insert(app.id.clone(), app.bundle_id.clone());
+                }
+            }
+        }
+        let slot_recalled: std::collections::HashMap<
+            crate::SlotId,
+            &crate::window_memory::RememberedTile,
+        > = if recalled_tiles.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            result
+                .model
+                .workspace
+                .slots
+                .iter()
+                .filter_map(|slot| {
+                    let window = slot.bound_window()?;
+                    Some((slot.id, recalled_tiles.get(window)?))
+                })
+                .collect()
+        };
+        let slot_bundles: std::collections::HashMap<crate::SlotId, &str> =
+            if slot_recalled.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                result
+                    .model
+                    .workspace
+                    .slots
+                    .iter()
+                    .filter_map(|slot| {
+                        let bundle = known_bundles.get(&slot.identity_window().app)?;
+                        Some((slot.id, bundle.as_str()))
+                    })
+                    .collect()
+            };
         let shown = self.fit.as_ref().and_then(|fit| fit.tree.as_ref());
-        if self.layout.sync_shown(
+        if self.layout.sync_shown_with_recalled(
             self.layout.root_axis(),
             &result.model.workspace.slots,
             self.insertion_focus,
             settings.layout,
             settings.canvas(),
             shown,
+            &slot_recalled,
+            &slot_bundles,
         ) {
             self.fit = None;
             self.insertion_focus = self
@@ -165,6 +217,39 @@ impl Engine {
         )
     }
 
+    /// The bound window of the tile `candidate` sits at mid native-tab handoff
+    /// ([`crate::reconcile::native_tab_handoff_target`]).
+    pub(crate) fn native_tab_handoff_target(
+        &self,
+        settings: &Settings,
+        candidate: &crate::ObservedWindow,
+        windows: &[crate::ObservedWindow],
+    ) -> Option<PhysicalWindowId> {
+        crate::reconcile::native_tab_handoff_target(
+            &self.model,
+            &self.evidence,
+            settings,
+            candidate,
+            windows,
+        )
+    }
+
+    pub(crate) fn set_non_tab_windows(
+        &mut self,
+        windows: std::collections::HashSet<PhysicalWindowId>,
+    ) {
+        self.evidence.non_tab_windows = windows;
+    }
+
+    pub(crate) fn set_recalled_tiles(
+        &mut self,
+        tiles: std::collections::HashMap<PhysicalWindowId, crate::window_memory::RememberedTile>,
+        bundles: std::collections::HashMap<crate::AppInstanceId, String>,
+    ) {
+        self.recalled_tiles = tiles;
+        self.known_bundles = bundles;
+    }
+
     pub(crate) fn record_placement_target(&mut self, slot: crate::SlotId, frame: crate::Rect) {
         self.evidence.previous_placements.insert(slot, frame);
     }
@@ -174,14 +259,23 @@ impl Engine {
         self.evidence.previous_frames.insert(slot, frame);
     }
 
-    pub(crate) fn toggle_axis(&mut self) {
-        self.layout.toggle_root_axis();
-        self.commit_layout();
-    }
-
     #[cfg(test)]
     pub(crate) fn take_slot(&mut self, window: &PhysicalWindowId) -> Option<Slot> {
         self.take_slot_with(window, LayoutMode::Columns, crate::Rect::default())
+    }
+
+    pub(crate) fn take_all_slots(&mut self, mode: LayoutMode, output: crate::Rect) -> Vec<Slot> {
+        if self.model.workspace.slots.is_empty() {
+            return Vec::new();
+        }
+        let slots = std::mem::take(&mut self.model.workspace.slots);
+        self.model.continuity.clear();
+        self.evidence.previous_placements.clear();
+        self.evidence.previous_frames.clear();
+        self.sync_layout(None, mode, output);
+        self.prune_ghost_stage_real_slots(mode, output);
+        self.invalidate_layout();
+        slots
     }
 
     pub(crate) fn take_slot_with(
@@ -198,6 +292,7 @@ impl Engine {
             .position(|slot| slot.bound_window() == Some(window))?;
         let slot = self.model.workspace.slots.remove(index);
         self.sync_layout(None, mode, output);
+        self.prune_ghost_stage_real_slots(mode, output);
         self.evidence.previous_placements.remove(&slot.id);
         self.evidence.previous_frames.remove(&slot.id);
         self.invalidate_layout();
@@ -228,6 +323,7 @@ impl Engine {
             .previous_frames
             .retain(|id, _| slots.iter().any(|slot| slot.id == *id));
         self.sync_layout(None, mode, output);
+        self.prune_ghost_stage_real_slots(mode, output);
         self.invalidate_layout();
         true
     }
@@ -238,10 +334,29 @@ impl Engine {
 
     pub(crate) fn insert_slot_with(
         &mut self,
+        slot: Slot,
+        mode: LayoutMode,
+        output: crate::Rect,
+        anchor: Option<crate::SlotId>,
+    ) {
+        self.insert_recalled_slot_with(
+            slot,
+            mode,
+            output,
+            anchor,
+            None,
+            &std::collections::HashMap::new(),
+        );
+    }
+
+    pub(crate) fn insert_recalled_slot_with(
+        &mut self,
         mut slot: Slot,
         mode: LayoutMode,
         output: crate::Rect,
         anchor: Option<crate::SlotId>,
+        recalled: Option<&crate::window_memory::RememberedTile>,
+        slot_bundles: &std::collections::HashMap<crate::SlotId, &str>,
     ) {
         if self
             .model
@@ -253,37 +368,18 @@ impl Engine {
             slot.id = crate::SlotId(self.model.next_slot_id);
         }
         self.model.next_slot_id = self.model.next_slot_id.max(slot.id.0.saturating_add(1));
+        let slot_id = slot.id;
         // A tile arriving here has not had focus here, whatever its ID ranked before.
-        self.focus_order.retain(|&id| id != slot.id);
+        self.focus_order.retain(|&id| id != slot_id);
         self.model.workspace.slots.push(slot);
-        self.sync_layout(anchor, mode, output);
+        if let Some(tile) = recalled
+            && self.layout.insert_remembered(slot_id, tile, slot_bundles)
+        {
+            self.fit = None;
+        } else {
+            self.sync_layout(anchor, mode, output);
+        }
         self.invalidate_layout();
-    }
-
-    pub(crate) fn swap_windows(
-        &mut self,
-        first: &PhysicalWindowId,
-        second: &PhysicalWindowId,
-    ) -> bool {
-        let Some(second) = self.slot_for_window(second) else {
-            return false;
-        };
-        self.edit_requested(first, |layout, first| layout.swap(first, second))
-    }
-
-    /// Reads a window the user resized to `current` as the split boundaries it moved.
-    pub(crate) fn resize_window(
-        &mut self,
-        window: &PhysicalWindowId,
-        current: crate::Rect,
-        settings: &Settings,
-        minimums: &WindowMinimums,
-    ) -> bool {
-        let canvas = settings.canvas();
-        let current = settings.spacing.untile(current);
-        self.edit_weights(window, settings, minimums, |layout, slot, floors| {
-            layout.resize_within(slot, current, canvas, floors)
-        })
     }
 
     /// The slot a newly adopted window is inserted next to.
@@ -314,7 +410,18 @@ impl Engine {
         self.focus_order.iter().position(|&id| id == slot)
     }
 
-    fn display_layout(&self) -> &LayoutTree {
+    pub(super) fn display_layout(&self) -> &LayoutTree {
+        if let Some(stage) = &self.ghost_stage {
+            return stage
+                .fit
+                .as_ref()
+                .and_then(|fit| fit.tree.as_ref())
+                .unwrap_or(&stage.layout);
+        }
+        self.real_display_layout()
+    }
+
+    fn real_display_layout(&self) -> &LayoutTree {
         self.fit
             .as_ref()
             .and_then(|fit| fit.tree.as_ref())
@@ -364,6 +471,7 @@ impl Engine {
         LayoutSnapshot {
             layout: self.layout.clone(),
             fit: self.fit.clone(),
+            ghost_stage: self.ghost_stage.clone(),
         }
     }
 
@@ -371,11 +479,37 @@ impl Engine {
     pub(crate) fn restore_layout_snapshot(&mut self, snapshot: LayoutSnapshot) {
         self.layout = snapshot.layout;
         self.fit = snapshot.fit;
+        self.ghost_stage = snapshot.ghost_stage;
         self.invalidate();
     }
 
     /// Commit an already-edited layout tree as the workspace's requested layout.
     pub(crate) fn commit_layout_tree(&mut self, layout: LayoutTree) {
+        if let Some((slots, mode, canvas)) = self
+            .ghost_stage
+            .as_ref()
+            .map(|stage| (stage.slots.clone(), stage.mode, stage.canvas))
+        {
+            let mut desired: Vec<crate::SlotId> = self
+                .model
+                .workspace
+                .slots
+                .iter()
+                .map(|slot| slot.id)
+                .collect();
+            desired.extend(slots);
+            let mut next_stage = layout;
+            next_stage.sync_ids(
+                next_stage.root_axis(),
+                &desired,
+                self.insertion_focus,
+                mode,
+                canvas,
+                None,
+            );
+            self.commit_ghost_stage_layout(next_stage);
+            return;
+        }
         self.layout = layout;
         self.commit_layout();
     }
@@ -385,6 +519,9 @@ impl Engine {
         settings: &Settings,
         minimums: &std::collections::HashMap<PhysicalWindowId, (i32, i32)>,
     ) -> bool {
+        if let Some(changed) = self.fit_ghost_minimums(settings, minimums) {
+            return changed;
+        }
         let output = settings.canvas();
         let slots = self.slot_minimums(settings, minimums);
         if slots.is_empty() {
@@ -407,94 +544,6 @@ impl Engine {
         changed
     }
 
-    pub(crate) fn resize_focused_tile(
-        &mut self,
-        window: &PhysicalWindowId,
-        direction: crate::ResizeDirection,
-        amount: i32,
-        settings: &Settings,
-        minimums: &WindowMinimums,
-    ) -> bool {
-        let canvas = settings.canvas();
-        self.edit_weights(window, settings, minimums, |layout, slot, floors| {
-            layout.resize_by_within(slot, direction, amount, canvas, floors)
-        })
-    }
-
-    pub(crate) fn balance_focused_parent(
-        &mut self,
-        window: &PhysicalWindowId,
-        settings: &Settings,
-        minimums: &WindowMinimums,
-    ) -> bool {
-        let canvas = settings.canvas();
-        self.edit_weights(window, settings, minimums, |layout, slot, floors| {
-            layout.balance_within(slot, canvas, floors)
-        })
-    }
-
-    /// Resize the focused window so its frame is `points` along `axis`: the tile's cell is the
-    /// window plus the inner gap.
-    pub(crate) fn resize_focused_tile_to(
-        &mut self,
-        window: &PhysicalWindowId,
-        axis: crate::Axis,
-        points: i32,
-        settings: &Settings,
-        minimums: &WindowMinimums,
-    ) -> bool {
-        let canvas = settings.canvas();
-        let cell = settings.spacing.untile(crate::Rect {
-            x: 0,
-            y: 0,
-            width: points,
-            height: points,
-        });
-        let target = match axis {
-            crate::Axis::Horizontal => cell.width,
-            crate::Axis::Vertical => cell.height,
-        };
-        self.edit_weights(window, settings, minimums, |layout, slot, floors| {
-            layout.resize_to_within(slot, axis, target, canvas, floors)
-        })
-    }
-
-    /// Splits or re-orients the requested layout along `direction` only when
-    /// doing so changes its split structure. A temporary minimum-width fit can
-    /// make an outward directional move look perpendicular while recreating the
-    /// same saved shape; returning `false` lets `reorder_focused` cross displays.
-    pub(crate) fn create_implicit_split(
-        &mut self,
-        window: &PhysicalWindowId,
-        direction: crate::Direction,
-    ) -> bool {
-        let Some(slot) = self.slot_for_window(window) else {
-            return false;
-        };
-        let mut layout = self.layout.clone();
-        if !layout.create_implicit_split(slot, direction) || !layout.regroups(&self.layout) {
-            return false;
-        }
-        self.layout = layout;
-        self.commit_layout();
-        true
-    }
-
-    #[cfg(test)]
-    pub(crate) fn move_window_relative(
-        &mut self,
-        moved: &PhysicalWindowId,
-        target: &PhysicalWindowId,
-        direction: crate::Direction,
-    ) -> bool {
-        let Some(target) = self.slot_for_window(target) else {
-            return false;
-        };
-        self.edit_requested(moved, |layout, moved| {
-            layout.move_relative(moved, target, direction)
-        })
-    }
-
     pub(crate) fn layout(&self) -> &LayoutTree {
         &self.layout
     }
@@ -513,7 +562,7 @@ impl Engine {
     }
 
     pub(crate) fn preview(&self, output: crate::Rect) -> Vec<crate::Rect> {
-        self.display_layout()
+        self.real_display_layout()
             .placements(output)
             .into_iter()
             .map(|(_, frame)| frame)
@@ -565,81 +614,6 @@ impl Engine {
             .iter()
             .find(|slot| slot.bound_window() == Some(window))
             .map(|slot| slot.id)
-    }
-
-    /// Edits the layout on display, a fit included, and saves it. Only for
-    /// size edits through a fit that keeps the requested grouping (see
-    /// `edit_weights`); structural edits go through `edit_requested`.
-    fn edit_shown(
-        &mut self,
-        slot: crate::SlotId,
-        op: impl FnOnce(&mut LayoutTree, crate::SlotId) -> bool,
-    ) -> bool {
-        let mut layout = self.display_layout().clone();
-        if !op(&mut layout, slot) {
-            return false;
-        }
-        self.layout = layout;
-        self.commit_layout();
-        true
-    }
-
-    /// Edits the requested layout, never the temporary fit on display, so a
-    /// structural edit made while a fit stacks tiles does not save the stack.
-    fn edit_requested(
-        &mut self,
-        window: &PhysicalWindowId,
-        op: impl FnOnce(&mut LayoutTree, crate::SlotId) -> bool,
-    ) -> bool {
-        let Some(slot) = self.slot_for_window(window) else {
-            return false;
-        };
-        let mut layout = self.layout.clone();
-        if !op(&mut layout, slot) {
-            return false;
-        }
-        self.layout = layout;
-        self.commit_layout();
-        true
-    }
-
-    /// Edits tile sizes. While the display shows an automatic grouping the
-    /// requested layout lacks, the edit changes only that temporary fit:
-    /// saving it would make the grouping permanent.
-    ///
-    /// Every tile keeps its window's known minimum size and, past the inner
-    /// gap, at least `MIN_TILE_EXTENT` of its own frame (#407, #408, #409).
-    fn edit_weights(
-        &mut self,
-        window: &PhysicalWindowId,
-        settings: &Settings,
-        minimums: &WindowMinimums,
-        op: impl FnOnce(&mut LayoutTree, crate::SlotId, Minimums<'_>) -> bool,
-    ) -> bool {
-        let Some(slot) = self.slot_for_window(window) else {
-            return false;
-        };
-        let known = self.slot_minimums(settings, minimums);
-        let floors = Minimums {
-            known: Some(&known),
-            floor: crate::layout_tree::MIN_TILE_EXTENT + settings.spacing.inner.max(0),
-        };
-        let requested = &self.layout;
-        let Some(tree) = self
-            .fit
-            .as_mut()
-            .and_then(|fit| fit.tree.as_mut())
-            .filter(|tree| tree.regroups(requested))
-        else {
-            return self.edit_shown(slot, |layout, slot| op(layout, slot, floors));
-        };
-        let mut edited = tree.clone();
-        if !op(&mut edited, slot, floors) {
-            return false;
-        }
-        *tree = edited;
-        self.invalidate();
-        true
     }
 
     fn invalidate_layout(&mut self) {

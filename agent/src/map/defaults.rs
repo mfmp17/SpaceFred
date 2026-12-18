@@ -43,14 +43,16 @@ pub(super) fn listed(rules: &[Rule], running: &[String]) -> Vec<DefaultFloat> {
                     && rule
                         .bundle_id
                         .as_deref()
-                        .is_some_and(|id| id.eq_ignore_ascii_case(bundle_id))
+                        .is_some_and(|id| spaceman::config::same_bundle_id(id, bundle_id))
             });
             let tiled = match own.map(|rule| rule.place) {
                 None => false,
                 Some(Place::Tile) => true,
                 Some(_) => return None,
             };
-            let is_running = running.iter().any(|id| id.eq_ignore_ascii_case(bundle_id));
+            let is_running = running
+                .iter()
+                .any(|id| spaceman::config::same_bundle_id(id, bundle_id));
             (tiled || is_running).then_some(DefaultFloat {
                 index,
                 bundle_id,

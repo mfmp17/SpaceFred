@@ -1,17 +1,7 @@
-//! Top and bottom display edge drop bands on portrait displays, behind
-//! `[labs] portrait_edge_rows` (#366).
+//! Top and bottom display edge drop bands on portrait displays (#366).
 use super::*;
 use crate::app::commands::{DISPLAY_EDGE_DROP_BAND, display_row_bands};
 use crate::app::input::PointerBounds;
-
-fn rect(x: i32, y: i32, width: i32, height: i32) -> crate::Rect {
-    crate::Rect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
 
 // A portrait main display with a 25-point menu bar, and a landscape display above it.
 fn displays() -> macos::DisplayOutputs {
@@ -34,10 +24,6 @@ fn displays_with_main(main: crate::Rect) -> macos::DisplayOutputs {
         vec![rect(0, 0, 1440, 2560), rect(-560, -1440, 2560, 1440)],
     )
     .unwrap()
-}
-
-fn labs_on() -> Config {
-    Config::parse("version = 1\n[labs]\nportrait_edge_rows = true\n").unwrap()
 }
 
 // `ids` side by side as columns on workspace 1 of the portrait display.
@@ -166,7 +152,7 @@ fn either_column_dropped_at_the_top_or_bottom_edge_becomes_that_row() {
                 (28, rows(dragged, other)),
                 (2557, rows(other, dragged)),
             ] {
-                let mut rt = columns(&[10, 20], labs_on());
+                let mut rt = columns(&[10, 20], Config::default());
                 assert_eq!(layout(&rt), COLUMNS);
                 drag(&mut rt, dragged, start, &[], (x, y));
                 assert_eq!(layout(&rt), expected, "dragged {dragged} to ({x}, {y})");
@@ -177,13 +163,8 @@ fn either_column_dropped_at_the_top_or_bottom_edge_becomes_that_row() {
 }
 
 #[test]
-fn rows_need_the_lab_and_a_portrait_display() {
-    // Lab off: the top band is just the dragged window's own tile.
-    let mut rt = columns(&[10, 20], Config::default());
-    drag(&mut rt, 10, (360, 1200), &[], (360, 28));
-    assert_eq!(layout(&rt), COLUMNS);
-
-    // Lab on, but a landscape or square tiled area has no row bands.
+fn rows_need_a_portrait_display() {
+    // A landscape or square tiled area has no row bands.
     let landscape = rect(0, 25, 2560, 1415);
     assert!(display_row_bands(landscape, landscape, rect(0, 0, 2560, 1440)).is_none());
     let square = rect(0, 0, 1000, 1000);
@@ -192,14 +173,14 @@ fn rows_need_the_lab_and_a_portrait_display() {
 
 #[test]
 fn a_nudge_that_never_leaves_the_top_band_changes_nothing() {
-    let mut rt = columns(&[10, 20], labs_on());
+    let mut rt = columns(&[10, 20], Config::default());
     drag(&mut rt, 10, (360, 35), &[(380, 40)], (400, 45));
     assert_eq!(layout(&rt), COLUMNS);
 }
 
 #[test]
 fn entering_and_leaving_the_band_before_release_keeps_the_columns() {
-    let mut rt = columns(&[10, 20], labs_on());
+    let mut rt = columns(&[10, 20], Config::default());
     let previews = [(360, 30), (360, 1200)];
     drag(&mut rt, 10, (360, 1200), &previews, (360, 1210));
     assert_eq!(layout(&rt), COLUMNS);
@@ -207,7 +188,7 @@ fn entering_and_leaving_the_band_before_release_keeps_the_columns() {
 
 #[test]
 fn the_side_band_wins_in_a_corner() {
-    let mut rt = columns(&[10, 20], labs_on());
+    let mut rt = columns(&[10, 20], Config::default());
     // 20 dropped in the top-left corner docks into the left column, not the top row.
     drag(&mut rt, 20, (1080, 1200), &[], (10, 30));
     assert_eq!(
@@ -221,7 +202,7 @@ fn the_side_band_wins_in_a_menu_bar_corner() {
     // 20 dropped in the menu bar 20 points from the left edge docks into the left column,
     // like a drop at the same x just below the menu bar (#504).
     for end in [(20, 5), (20, 28)] {
-        let mut rt = columns(&[10, 20], labs_on());
+        let mut rt = columns(&[10, 20], Config::default());
         drag(&mut rt, 20, (1080, 1200), &[], end);
         assert_eq!(
             layout(&rt),
@@ -230,14 +211,14 @@ fn the_side_band_wins_in_a_menu_bar_corner() {
         );
     }
     // And on the right: 10 dropped in the menu bar near the right edge docks on the right.
-    let mut rt = columns(&[10, 20], labs_on());
+    let mut rt = columns(&[10, 20], Config::default());
     drag(&mut rt, 10, (360, 1200), &[], (1420, 5));
     assert_eq!(
         layout(&rt),
         [(20, 0, 25, 720, 2535), (10, 720, 25, 720, 2535)]
     );
     // The middle of the menu bar is still a top row.
-    let mut rt = columns(&[10, 20], labs_on());
+    let mut rt = columns(&[10, 20], Config::default());
     drag(&mut rt, 20, (1080, 1200), &[], (720, 5));
     assert_eq!(layout(&rt), rows(20, 10));
 }
@@ -248,12 +229,12 @@ fn a_side_dock_strip_is_a_band_only_in_its_corners() {
     let outputs = displays_with_main(rect(80, 25, 1360, 2535));
     let columns = [(10, 80, 25, 680, 2535), (20, 760, 25, 680, 2535)];
     // The middle of the Dock strip is no band: the columns stay as they were.
-    let mut rt = columns_on(&[10, 20], labs_on(), &outputs);
+    let mut rt = columns_on(&[10, 20], Config::default(), &outputs);
     assert_eq!(layout_on(&rt, &outputs), columns);
     drag_on(&mut rt, &outputs, 20, (1100, 1200), &[], (40, 1200));
     assert_eq!(layout_on(&rt, &outputs), columns);
     // Its top corner, under the menu bar, docks 20 into the left column.
-    let mut rt = columns_on(&[10, 20], labs_on(), &outputs);
+    let mut rt = columns_on(&[10, 20], Config::default(), &outputs);
     drag_on(&mut rt, &outputs, 20, (1100, 1200), &[], (40, 5));
     assert_eq!(
         layout_on(&rt, &outputs),
@@ -264,14 +245,14 @@ fn a_side_dock_strip_is_a_band_only_in_its_corners() {
 #[test]
 fn an_unarmed_side_band_keeps_its_menu_bar_corner() {
     // Never out of the left band, up into its menu bar corner: neither a column nor a row.
-    let mut rt = columns(&[10, 20], labs_on());
+    let mut rt = columns(&[10, 20], Config::default());
     drag(&mut rt, 10, (20, 1200), &[(20, 600)], (20, 5));
     assert_eq!(layout(&rt), COLUMNS);
 }
 
 #[test]
 fn an_unarmed_side_band_still_keeps_its_corner() {
-    let mut rt = columns(&[10, 20], labs_on());
+    let mut rt = columns(&[10, 20], Config::default());
     // Grabbed inside the left band and moved up into the top-left corner without leaving the
     // left band: the side band is not armed yet, and the corner is not a top row either.
     drag(&mut rt, 10, (20, 1200), &[(20, 600)], (20, 30));
@@ -280,7 +261,7 @@ fn an_unarmed_side_band_still_keeps_its_corner() {
 
 #[test]
 fn crossing_onto_the_display_above_still_moves_the_window_there() {
-    let mut rt = columns(&[10, 20], labs_on());
+    let mut rt = columns(&[10, 20], Config::default());
     drag(&mut rt, 10, (360, 1200), &[(360, 10)], (360, -100));
     assert_eq!(
         rt.workspaces.workspace_of(&window(10)),
@@ -292,7 +273,7 @@ fn crossing_onto_the_display_above_still_moves_the_window_there() {
 #[test]
 fn three_tiles_keep_their_nesting_below_a_top_row() {
     // 10 | 20 | 30 as columns; dock 30 on top, 10 | 20 keep their columns beneath.
-    let mut rt = columns(&[10, 20, 30], labs_on());
+    let mut rt = columns(&[10, 20, 30], Config::default());
     drag(&mut rt, 30, (1200, 1200), &[], (720, 30));
     assert_eq!(
         layout(&rt),
@@ -306,7 +287,7 @@ fn three_tiles_keep_their_nesting_below_a_top_row() {
 
 #[test]
 fn toggling_split_mid_drag_after_starting_in_fullscreen_does_not_drop() {
-    let mut rt = columns(&[10, 20], labs_on());
+    let mut rt = columns(&[10, 20], Config::default());
     let displays = displays();
     let cancelled = AtomicBool::new(false);
     rt.execute(
@@ -354,7 +335,7 @@ fn a_side_band_crossing_its_menu_bar_strip_stays_unarmed() {
     // 20 on top of 10 as rows, then dragged by a point inside the right band.
     let docked_right = [(10, 0, 25, 720, 2535), (20, 720, 25, 720, 2535)];
     let rows_first = || {
-        let mut rt = columns(&[10, 20], labs_on());
+        let mut rt = columns(&[10, 20], Config::default());
         drag(&mut rt, 20, (1080, 1200), &[], (720, 5));
         assert_eq!(layout(&rt), rows(20, 10));
         rt

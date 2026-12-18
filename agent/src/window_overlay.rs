@@ -22,8 +22,8 @@ use std::{
 };
 
 use rune::{
-    Cursor, Cx, DisplayTarget, El, KeyPolicy, OverlayHandle, OverlayInput, OverlayOptions,
-    OverlayPlacement, OverlaySpec, el,
+    Cursor, Cx, El, KeyPolicy, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement,
+    OverlaySpec, Tx, el,
 };
 use spaceman::{
     Direction, PhysicalWindowId, Rect, WorkspaceId,
@@ -36,19 +36,9 @@ pub(crate) use stage::{OverlayPreview, SCENES, stage};
 
 use crate::{
     apps,
-    hud::{self, Icons},
+    hud::Icons,
+    overlay::{self, DISPLAY_CHECK, PanelAction, REVEAL_FADE, WINDOW_OVERLAY_PANEL_NAMES},
 };
-
-/// One panel per display, up to this many displays.
-const PANEL_NAMES: [&str; 4] = [
-    "Spaceman Window Overlay",
-    "Spaceman Window Overlay 2",
-    "Spaceman Window Overlay 3",
-    "Spaceman Window Overlay 4",
-];
-/// A brief fade (>= 33 ms) so AppKit marks the panel visible before Rune's occlusion check;
-/// the card's and the dim's own entrance carries the motion.
-const REVEAL_FADE: Duration = Duration::from_millis(33);
 /// Long enough for the card's exit to play before the panel goes.
 const LEAVE_FADE: Duration = Duration::from_millis(130);
 
@@ -326,6 +316,8 @@ struct Shared {
 /// One panel's state: the display it covers, while shown.
 pub struct OverlayState {
     display: Option<UiWindowOverlayDisplay>,
+    native_display: Option<u32>,
+    handle: Option<OverlayHandle<OverlayState>>,
     icons: Icons,
     names: HashMap<String, String>,
     reduce_motion: bool,
@@ -368,6 +360,45 @@ impl OverlayState {
         }
     }
 
+    /// Hides the panel in response to `Panels::show` dropping its display, returning
+    /// `PanelAction::Hide { instant: true }` when its display already disconnected (avoiding
+    /// fading out a relocated panel on the primary display), `instant: false` for a normal
+    /// fade-out, or `PanelAction::Noop` when already hidden by `overlay_poll`.
+    fn apply_hide(&mut self, connected_ids: &[u32]) -> PanelAction {
+        let was_shown = self.display.is_some();
+        let disconnected = self
+            .native_display
+            .is_some_and(|id| !connected_ids.contains(&id));
+        self.display = None;
+        self.native_display = None;
+        self.hover = Hover::default();
+        self.share_pointer();
+        if was_shown {
+            PanelAction::Hide {
+                instant: disconnected,
+            }
+        } else {
+            PanelAction::Noop
+        }
+    }
+
+    /// Clears panel state when its target display disconnects, releases peer pointer focus
+    /// so surviving displays redraw their focused card, and hides the panel immediately.
+    fn dismiss_disconnected(&mut self) {
+        self.display = None;
+        self.native_display = None;
+        self.hover = Hover::default();
+        if let Ok(mut shared) = self.shared.lock()
+            && let Some((_, shown)) = shared.peers.get_mut(self.index)
+        {
+            *shown = false;
+        }
+        self.share_pointer();
+        if let Some(handle) = &self.handle {
+            handle.hide();
+        }
+    }
+
     /// The pointer is on a window of another panel's display.
     fn pointer_elsewhere(&self) -> bool {
         self.shared
@@ -393,9 +424,13 @@ pub struct WindowOverlayDriver {
     panels: Arc<Mutex<Panels>>,
 }
 
-pub fn install<S: 'static>(app: &mut rune::App<S>, send: &CommandSink) -> WindowOverlayDriver {
+pub fn install<S: 'static>(
+    app: &mut rune::App<S>,
+    send: &CommandSink,
+    shared_apps: apps::SharedCatalog,
+) -> WindowOverlayDriver {
     let shared = Arc::new(Mutex::new(Shared::default()));
-    let panels: Vec<Panel> = PANEL_NAMES
+    let panels: Vec<Panel> = WINDOW_OVERLAY_PANEL_NAMES
         .iter()
         .enumerate()
         .map(|(index, &name)| {
@@ -409,9 +444,14 @@ pub fn install<S: 'static>(app: &mut rune::App<S>, send: &CommandSink) -> Window
                 });
             // A hidden display-sized panel would cost Mission Control its Space thumbnails, so
             // it holds nothing while hidden; the card enters from its own pose.
-            let spec = spec.animate_reveal().release_gpu_when_hidden();
+            let spec = spec
+                .animate_reveal()
+                .release_gpu_when_hidden()
+                .poll(overlay_poll);
             let state = OverlayState {
                 display: None,
+                native_display: None,
+                handle: None,
                 icons: Icons::new(),
                 names: HashMap::new(),
                 reduce_motion: false,
@@ -420,8 +460,13 @@ pub fn install<S: 'static>(app: &mut rune::App<S>, send: &CommandSink) -> Window
                 shared: Arc::clone(&shared),
                 send: Arc::clone(send),
             };
+            let handle = app.overlay(spec, state);
+            let inner = handle.clone();
+            handle.update(move |state, _| {
+                state.handle = Some(inner);
+            });
             Panel {
-                handle: app.overlay(spec, state),
+                handle,
                 display: None,
             }
         })
@@ -435,7 +480,7 @@ pub fn install<S: 'static>(app: &mut rune::App<S>, send: &CommandSink) -> Window
     WindowOverlayDriver {
         panels: Arc::new(Mutex::new(Panels {
             panels,
-            apps: apps::Catalog::default(),
+            apps: apps::Catalog::with_shared(shared_apps),
             shared,
         })),
     }
@@ -466,15 +511,15 @@ fn bundles(display: &UiWindowOverlayDisplay) -> impl Iterator<Item = &String> {
 impl Panels {
     /// Shows `displays`, one panel each, and hides every other panel.
     fn show(&mut self, displays: Vec<UiWindowOverlayDisplay>) {
-        let connected = hud::display_ids();
-        let reduce_motion = hud::reduce_motion();
+        let connected = overlay::display_ids();
+        let reduce_motion = overlay::reduce_motion();
         let rows: Vec<(UiWindowOverlayDisplay, u32)> = displays
             .into_iter()
             .filter_map(|display| {
                 let id = *connected.get(&display.id)?;
                 Some((display, id))
             })
-            .take(PANEL_NAMES.len())
+            .take(WINDOW_OVERLAY_PANEL_NAMES.len())
             .collect();
         let (icons, names) = self
             .apps
@@ -484,11 +529,9 @@ impl Panels {
             .iter()
             .map(|panel| panel.display.clone())
             .collect();
-        let wanted: Vec<&str> = rows
-            .iter()
-            .map(|(display, _)| display.id.as_str())
-            .collect();
-        let assigned = hud::assign_panels(&current, &wanted);
+        let wanted: Vec<String> = rows.iter().map(|(display, _)| display.id.clone()).collect();
+        let assigned = overlay::assign_panels(&current, &wanted);
+        let connected_ids: Vec<u32> = connected.values().copied().collect();
         let pointer = spaceman::macos::mouse_position();
         for ((panel, display), index) in self.panels.iter_mut().zip(assigned).zip(0..) {
             let row = rows
@@ -513,35 +556,54 @@ impl Panels {
             let handle = panel.handle.clone();
             let (icons, names) = (icons.clone(), names.clone());
             match row {
-                Some((row, native)) => panel.handle.update(move |state, _| {
-                    if retarget {
-                        let target = rune::NativeDisplayId::MacOS(native);
-                        handle.set_display(DisplayTarget::Native(target));
+                Some((row, native)) => panel.handle.update(move |state, tx| {
+                    let was_hidden = was.is_none() || state.display.is_none();
+                    if retarget || state.native_display != Some(native) {
+                        handle.set_display(overlay::native(native));
                     }
-                    if was.is_none() {
+                    if was_hidden {
                         handle.fade_in(REVEAL_FADE);
-                    }
-                    if let Some(seed) = seed {
-                        state.hover = seed;
+                        state.hover = seed.unwrap_or_else(|| Hover::seeded(&row.windows, pointer));
                     }
                     state.hover.keep(&row.windows);
                     state.display = Some(row);
+                    state.native_display = Some(native);
                     state.share_pointer();
                     state.icons.extend(icons);
                     state.names.extend(names);
                     state.reduce_motion = reduce_motion;
+                    tx.wake_after(DISPLAY_CHECK);
                 }),
-                None if was.is_some() => panel.handle.update(move |state, _| {
-                    // The card and the dim leave as the panel fades.
-                    state.display = None;
-                    state.hover = Hover::default();
-                    state.share_pointer();
-                    handle.fade_out(LEAVE_FADE);
-                }),
+                None if was.is_some() => {
+                    let connected_ids = connected_ids.clone();
+                    panel.handle.update(move |state, _| {
+                        if let PanelAction::Hide { instant } = state.apply_hide(&connected_ids) {
+                            if instant {
+                                handle.hide();
+                            } else {
+                                handle.fade_out(LEAVE_FADE);
+                            }
+                        }
+                    });
+                }
                 None => {}
             }
         }
     }
+}
+
+fn overlay_poll(state: &mut OverlayState, _clock: f64, tx: &mut Tx) -> bool {
+    if state.display.is_none() {
+        return false;
+    }
+    if let Some(display) = state.native_display
+        && !overlay::display_is_connected(display)
+    {
+        state.dismiss_disconnected();
+        return true;
+    }
+    tx.wake_after(DISPLAY_CHECK);
+    false
 }
 
 fn overlay_view(state: &OverlayState, cx: &mut Cx<OverlayState>) -> El {
@@ -770,5 +832,120 @@ mod tests {
         hover.keep(&left);
         assert_eq!(hover, Hover::on_window(&id(1)));
         assert_eq!(active(&hover, &left, false), Some(0));
+    }
+
+    #[test]
+    fn disconnect_clears_pointing_for_surviving_peers_and_marks_panel_hidden() {
+        let shared = Arc::new(Mutex::new(Shared {
+            pointing: Some(0),
+            peers: Vec::new(),
+        }));
+        let noop: CommandSink = Arc::new(|_| {});
+        let mut panel0 = OverlayState {
+            display: Some(UiWindowOverlayDisplay {
+                id: "ext".to_owned(),
+                screen: Rect {
+                    x: 1440,
+                    y: 0,
+                    width: 1440,
+                    height: 900,
+                },
+                workspace: WorkspaceId::ONE,
+                fullscreen: false,
+                windows: vec![at(10, false, (1440, 0, 700, 900))],
+                workspaces: Vec::new(),
+            }),
+            native_display: Some(42),
+            handle: None,
+            icons: Icons::new(),
+            names: HashMap::new(),
+            reduce_motion: false,
+            hover: Hover::default(),
+            index: 0,
+            shared: Arc::clone(&shared),
+            send: Arc::clone(&noop),
+        };
+        let panel1 = OverlayState {
+            display: Some(UiWindowOverlayDisplay {
+                id: "main".to_owned(),
+                screen: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1440,
+                    height: 900,
+                },
+                workspace: WorkspaceId::TWO,
+                fullscreen: false,
+                windows: vec![at(20, false, (0, 0, 700, 900))],
+                workspaces: Vec::new(),
+            }),
+            native_display: Some(1),
+            handle: None,
+            icons: Icons::new(),
+            names: HashMap::new(),
+            reduce_motion: false,
+            hover: Hover::default(),
+            index: 1,
+            shared: Arc::clone(&shared),
+            send: noop,
+        };
+
+        // While panel 0 holds pointer focus, panel 1 suppresses its fallback card.
+        assert!(panel1.pointer_elsewhere());
+
+        // Panel 0's display disconnects: state clears and surviving panel 1 stops suppressing.
+        panel0.dismiss_disconnected();
+        assert!(panel0.display.is_none());
+        assert_eq!(panel0.native_display, None);
+        assert!(!panel1.pointer_elsewhere());
+    }
+
+    #[test]
+    fn apply_hide_distinguishes_connected_fade_disconnected_instant_hide_and_already_hidden_noop() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let make_panel = |native: Option<u32>, shown: bool| OverlayState {
+            display: shown.then(|| UiWindowOverlayDisplay {
+                id: "ext".to_owned(),
+                screen: Rect {
+                    x: 1440,
+                    y: 0,
+                    width: 1440,
+                    height: 900,
+                },
+                workspace: WorkspaceId::ONE,
+                fullscreen: false,
+                windows: vec![at(10, false, (1440, 0, 700, 900))],
+                workspaces: Vec::new(),
+            }),
+            native_display: native,
+            handle: None,
+            icons: Icons::new(),
+            names: HashMap::new(),
+            reduce_motion: false,
+            hover: Hover::default(),
+            index: 0,
+            shared: Arc::clone(&shared),
+            send: Arc::new(|_| {}),
+        };
+
+        // Display still connected -> normal fade-out.
+        let mut connected_panel = make_panel(Some(42), true);
+        assert_eq!(
+            connected_panel.apply_hide(&[1, 42]),
+            PanelAction::Hide { instant: false }
+        );
+        assert!(connected_panel.display.is_none());
+
+        // Display already disconnected before overlay_poll -> instant hide (no fade on primary).
+        let mut unplugged_panel = make_panel(Some(42), true);
+        assert_eq!(
+            unplugged_panel.apply_hide(&[1]),
+            PanelAction::Hide { instant: true }
+        );
+        assert!(unplugged_panel.display.is_none());
+
+        // Already hidden by overlay_poll -> Noop (no redundant fade_out).
+        let mut already_hidden = make_panel(None, false);
+        assert_eq!(already_hidden.apply_hide(&[1]), PanelAction::Noop);
     }
 }

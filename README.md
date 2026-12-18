@@ -50,30 +50,25 @@ This is Anomaly's official app, not SpaceFred. It is a Developer ID-signed, nota
 Apple silicon Macs. It remains experimental; read [Known limitations](docs/limitations.md) before
 installing it. It updates itself from Anomaly and uses bundle ID `anomaly.spaceman`.
 
-1. Disable every other window manager. For AeroSpace: `aerospace enable off`.
-2. Download, install and open the latest build:
+Download the notarized Apple silicon build from [anoma.ly/spaceman](https://anoma.ly/spaceman), or
+install it from Terminal:
 
-   ```sh
-   curl -fL https://anoma.ly/spaceman/download/macos-arm64 -o /tmp/Spaceman.zip \
-     && ditto -x -k /tmp/Spaceman.zip /Applications && open /Applications/Spaceman.app
-   ```
+```sh
+curl -fL https://anoma.ly/spaceman/download/macos-arm64 -o /tmp/Spaceman.zip \
+  && ditto -x -k /tmp/Spaceman.zip /Applications && open /Applications/Spaceman.app
+```
 
-3. Follow the setup tour: grant Accessibility access, then press `Arrange & start`.
-4. Optionally link the bundled CLI: `mkdir -p "$HOME/.local/bin" && ln -sf "/Applications/Spaceman.app/Contents/MacOS/spaceman" "$HOME/.local/bin/spaceman"`.
+Optionally verify `/tmp/Spaceman.zip` against its
+[SHA-256 checksum](https://anoma.ly/spaceman/download/macos-arm64.sha256) first, and link the
+bundled CLI into `PATH`:
 
-To check the download first, get
-[Spaceman for Apple silicon](https://anoma.ly/spaceman/download/macos-arm64)
-and its [SHA-256 checksum](https://anoma.ly/spaceman/download/macos-arm64.sha256),
-run `shasum -a 256 -c Spaceman.zip.sha256`, then unzip it and move `Spaceman.app`
-to `/Applications`.
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -sf "/Applications/Spaceman.app/Contents/MacOS/spaceman" "$HOME/.local/bin/spaceman"
+```
 
-Spaceman updates itself from Anomaly's release service: when an update is ready, choose
-`Install & restart` in Settings or the menu's install item, or just quit and it installs for the next launch.
-Spaceman restores every window first.
-Builds after 0.3.0 are signed by Anomaly with the bundle ID `anomaly.spaceman`, so macOS asks for
-Accessibility access once more after that update; your config, workspaces and parked-window recovery
-carry over. If a manual replacement is necessary, pause and quit the running version and confirm that every parked
-window has returned before replacing its bundle.
+Release builds update themselves from Anomaly's release service when you choose `Install & restart`
+or quit, restoring every parked window before swapping the app bundle.
 
 ## Install from source 🛠️
 
@@ -93,11 +88,56 @@ Set `SPACEMAN_CODESIGN_IDENTITY` if auto-detection does not choose the desired i
 builds and signs `target/SpaceFred.app`, installs it at `/Applications/SpaceFred.app`, links the CLI to
 `~/.local/bin/spaceman`, and opens the app.
 
-Ensure `~/.local/bin` is on `PATH`. For zsh:
+## Quickstart
 
-```sh
-printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$HOME/.zshrc"
-exec zsh
+On a fresh install without Accessibility access, SpaceFred opens its setup tour so you can grant
+Accessibility permission in System Settings › Privacy & Security, preview or adjust a title-free
+workspace layout for your open windows, and start tiling with `Arrange & start` (choosing `Skip`
+starts tiling right away without moving your open windows across workspaces; closing the tour
+window early keeps SpaceFred paused across launches until you resume). Once
+Accessibility permission and global shortcuts are available, automatic tiling starts at launch.
+
+| Shortcut | Action |
+| --- | --- |
+| `⌃1` … `⌃9`, `⌃0` | Switch to workspace 1 … 10 (repeat on the focused workspace to cycle tiles) |
+| `⌥⇧1` … `⌥⇧9`, `⌥⇧0` | Move the focused window to workspace 1 … 10 |
+| `⌥A` … `⌥Z` / `⌥⇧A` … `⌥⇧Z` | Switch or move the focused window to an enabled named workspace |
+| `⌥Tab` / `⌥⇧Tab` | Focus the previous workspace / move the focused workspace to the next display |
+| `⌥H` `⌥J` `⌥K` `⌥L` | Focus left, down, up, or right (including across displays) |
+| `⌥⇧H` `⌥⇧J` `⌥⇧K` `⌥⇧L` | Move or nest the focused tile in that direction |
+| `` ⌥` `` / `` ⌥⇧` `` | Focus the next or previous window on the workspace (tiles, then floats) |
+| `⌥/` · `⌥-` `⌥=` | Flip the root split axis · shrink or grow the focused tile by 50 pt |
+| `⌥⇧F` · `⌥⇧Space` | Toggle workspace Fullscreen Layout · float or retile the focused window |
+| 3-finger swipe left/right | Step to the next or previous occupied workspace on the display under the pointer |
+
+Every shortcut can be rebound in Settings › Shortcuts (`⌘,`) or `[shortcuts]` in `config.toml`, and
+`Base modifier` moves all built-in shortcuts at once (`⌥`, `⌃⌥`, or `⌃⌥⌘`). While that base is
+Option, Switch to space stays on Control. Trackpad swipes support
+3 or 4 fingers (`Workspace swipe` in Settings › Shortcuts) and follow macOS Natural scrolling; set
+macOS's "Swipe between full-screen applications" to the other finger count or off so both do not
+fire together.
+
+By default, workspaces `1`–`5` live on the main display and `6`–`10` on the secondary display (or
+set `per_display_workspaces = true` for independent `1`–`10` per display). New windows split in
+Dwindle or Columns order, small utilities such as Calculator and Stickies float automatically, and
+a non-activating Workspace HUD capsule shows workspace switches on each display (`Icons` or
+`Layouts`, bottom or top edge).
+
+Spaceman reloads `~/Library/Application Support/Spaceman/config.toml` live when edited in Settings,
+an editor, or the CLI (full annotated template in [config.example.toml](config.example.toml)):
+
+```toml
+version = 1
+
+[[workspaces]]
+workspace = 2
+launch = "com.tinyspeck.slackmacgap"
+
+[[rules]]
+bundle_id = "com.apple.Safari"
+title_contains = "Work"
+action = "route"
+workspace = 3
 ```
 
 Artifact users do not need a Developer ID identity. See [Releasing](docs/releasing.md) for the
@@ -209,14 +249,9 @@ display, including middle displays in three-display arrangements.
 ```sh
 spaceman ctl status
 spaceman ctl switch 2
-spaceman ctl move 7
 spaceman ctl move-tab 2
-spaceman ctl layout
-spaceman ctl float
-spaceman ctl pin
-spaceman ctl balance
-spaceman ctl pause
-spaceman ctl resume
+spaceman doctor 24
+spaceman config-check "$HOME/Library/Application Support/Spaceman/config.toml"
 ```
 
 ## Configure 🧩
@@ -226,43 +261,48 @@ display, and HUD (on/off, style, and screen edge) edits automatically when the f
 [config.example.toml](config.example.toml) in [Configuration](docs/configuration.md).
 
 ```sh
-spaceman config-check "$HOME/Library/Application Support/Spaceman/config.toml"
-spaceman displays
+spaceman ctl pause
+spaceman ctl status   # wait for "mode":"paused" and "busy":false
+spaceman ctl quit
 ```
+
+
+## Privacy & Safety
+
+- Uses standard macOS Accessibility APIs to observe, focus, move, and resize eligible normal-level windows
+  (plus rescuing off-screen modal dialogs on layers 0, 3, and 8 when their workspace restores or receives
+  focus, and pressing the focused app's `Move Tab to New Window` menu item on `move-tab`), plus narrow private
+  window-ID and SkyLight focus/hotkey symbols that work with System Integrity Protection enabled.
+  Mac App Store distribution is not supported, and Screen Recording permission is never requested.
+- Keeps window titles and `AXDocument` paths out of logs, `spaceman doctor`, `spaceman ctl debug`,
+  snapshots, the Workspace HUD, Window Overlay, and the `⌘Tab` switcher. Multi-window apps store
+  them only in local mode-`0600` `window-memory.json` to match windows across restarts.
+- Sends no telemetry or analytics. Source builds make no network requests, and release builds
+  connect only to `https://anoma.ly/release/spaceman` for SHA-256 and Developer ID-verified updates.
+- Records each inactive-workspace window's original frame in `parked-windows.json` before parking it
+  off-screen, and removes that entry only after restoration is confirmed.
+
+See [Security and privacy](docs/security-and-privacy.md) and [SECURITY.md](SECURITY.md) for the
+full data model and vulnerability reporting.
 
 ## Recover or remove 🛟
 
-Use `spaceman ctl pause` or `spaceman ctl quit` and wait for `spaceman ctl status` or process exit to
-confirm that restoration completed **before** removing the app or state. Do not delete
-`parked-windows.json` as an early troubleshooting step: it records where off-screen parked windows
-must return.
-
-After a crash, recorded parked windows missing from otherwise valid workspace state are restored
-before automatic reconciliation resumes. Recovery metadata stays intact until restoration and its
-durable removal succeed.
-
-Follow [Recovery](docs/recovery.md) for stuck or crashed processes and safe uninstall instructions.
+Never delete `parked-windows.json` first when troubleshooting: it records where off-screen windows
+belong. If SpaceFred crashed or exited after its 15-second quit timeout with windows still parked,
+reopen `/Applications/SpaceFred.app` so startup recovery restores them; see
+[Recovery and uninstall](docs/recovery.md).
 
 ## Documentation 📚
 
-- [Configuration](docs/configuration.md)
-- [Controls](docs/controls.md)
-- [Recovery and uninstall](docs/recovery.md)
-- [Security and privacy](docs/security-and-privacy.md)
-- [Compatibility](docs/compatibility.md)
-- [Known limitations](docs/limitations.md)
-- [Development](docs/development.md)
-- [Releasing](docs/releasing.md)
-- [Contributing](CONTRIBUTING.md)
-- [Security policy](SECURITY.md)
-- [Historical implementation plan](PLAN.md) and [historical research](docs/RESEARCH.md)
-
-## Status
-
-Public experimental preview. The arm64 artifact is signed, notarized, stapled, checksummed, and served
-through Anomaly's release service, which the app's own updater checks. Broad release readiness is not proven: minimum-OS runtime validation,
-clean-machine install/upgrade/recovery/uninstall qualification, wider architecture support, and a
-concise product demo remain outstanding.
+- [Configuration](docs/configuration.md): `config.toml` schema, window rules, workspace launch/display settings, gaps, shortcuts, and Labs
+- [Controls](docs/controls.md): keyboard shortcuts, pointer drag/resize, trackpad swipes, Labs UI, menu bar, CLI, and `spaceman://` deep links
+- [Recovery and uninstall](docs/recovery.md): pause, quit, crash recovery, `spaceman doctor`, and safe removal
+- [Security and privacy](docs/security-and-privacy.md): Accessibility scope, local state files, updater verification, and private APIs
+- [Compatibility](docs/compatibility.md): macOS requirements, window eligibility, native tabs, and multi-display behavior
+- [Known limitations](docs/limitations.md): current preview status, macOS Spaces interactions, and configuration scope
+- [Development](docs/development.md): dev loop, `scripts/check`, dry-run probes, and isolated live harnesses
+- [Releasing](docs/releasing.md): CI release workflow, signing and notarization, and legacy Sparkle feed
+- [Design system](docs/design-system.md): Rune Settings tokens, layout rails, and headless scene verification
 
 ## Contributing
 

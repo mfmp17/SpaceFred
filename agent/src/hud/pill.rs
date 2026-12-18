@@ -58,6 +58,8 @@ pub const ROW: Spring = Spring::new(0.12, 0.0);
 /// The fade at an edge the row is cut at, and at an edge it fits inside.
 const CLIPPED_FADE: f32 = 24.0;
 const EDGE_FADE: f32 = 6.0;
+/// Edge rubber-band multiplier (pt per unit of overshoot, capped inside both styles' border inset).
+const SCRUB_EDGE_NUDGE: f32 = 14.0;
 
 /// App icons by bundle ID, looked up before the view runs.
 pub type Icons = HashMap<String, Pixels>;
@@ -82,6 +84,8 @@ pub struct HudView<'a> {
     pub fresh: bool,
     /// Where the marker sits: the visible workspace, or while fresh the one a switch left.
     pub focus: Option<WorkspaceId>,
+    /// Active finger-tracked scrub state; when set and `!still`, the marker tracks fingers 1:1.
+    pub scrub: Option<super::flow::ScrubVisual>,
     /// Reduce Motion: it fades where it rests, with no scale or drop to land in one frame.
     pub still: bool,
     /// Empty workspaces visited during this HUD show, kept in the row until it hides so rapid
@@ -112,6 +116,7 @@ impl HudView<'_> {
                     UiHudWorkspace {
                         workspace,
                         fullscreen: false,
+                        front_tile: None,
                         tiles: Vec::new(),
                         floating: Vec::new(),
                     },
@@ -120,6 +125,43 @@ impl HudView<'_> {
         }
         entries
     }
+}
+
+/// Interpolates the marker's `[x, y, w, h]` continuously at `position` across
+/// `row_workspaces`, softly nudging at the first/last cell when rubber-banded past an edge.
+#[must_use]
+pub fn scrub_marker(
+    row_workspaces: &[UiHudWorkspace],
+    position: f32,
+    mut cell_marker: impl FnMut(WorkspaceId) -> Option<[f32; 4]>,
+) -> Option<[f32; 4]> {
+    let len = row_workspaces.len();
+    if len == 0 {
+        return None;
+    }
+    let max_idx = len - 1;
+    let max_f = max_idx as f32;
+    if position <= 0.0 {
+        let mut marker = cell_marker(row_workspaces[0].workspace)?;
+        marker[0] += position * SCRUB_EDGE_NUDGE;
+        return Some(marker);
+    }
+    if position >= max_f {
+        let mut marker = cell_marker(row_workspaces[max_idx].workspace)?;
+        marker[0] += (position - max_f) * SCRUB_EDGE_NUDGE;
+        return Some(marker);
+    }
+    let lo_idx = (position.floor() as usize).min(max_idx);
+    let hi_idx = (lo_idx + 1).min(max_idx);
+    let t = (position - lo_idx as f32).clamp(0.0, 1.0);
+    let lo = cell_marker(row_workspaces[lo_idx].workspace)?;
+    let hi = cell_marker(row_workspaces[hi_idx].workspace)?;
+    Some([
+        lo[0] + (hi[0] - lo[0]) * t,
+        lo[1] + (hi[1] - lo[1]) * t,
+        lo[2] + (hi[2] - lo[2]) * t,
+        lo[3] + (hi[3] - lo[3]) * t,
+    ])
 }
 
 /// A style's row: cells laid out from `x = 0`, and where the marker goes.
@@ -264,16 +306,25 @@ fn render_slot(
     };
     let drop = enter_offset(position, view.shown, view.still);
     let entries = view.entries();
+    let scrub = (!view.still)
+        .then(|| {
+            view.scrub
+                .map(|s| (view.row.workspaces.as_slice(), s.position))
+        })
+        .flatten();
     let track = match style {
         HudStyle::Layouts => grow::track_with_mode(
             &entries,
             view.focus,
+            scrub,
             view.row.portrait,
             icons,
             p,
             interactive,
         ),
-        HudStyle::Icons => icons::track_with_mode(&entries, view.focus, icons, p, interactive),
+        HudStyle::Icons => {
+            icons::track_with_mode(&entries, view.focus, scrub, icons, p, interactive)
+        }
     };
     row()
         .key("hud-slot")
@@ -316,7 +367,7 @@ fn capsule(view: &HudView, track: Track, max_width: f32, p: Paint, interactive: 
         .motion(ROW)
         .transition(Transition::opacity().springs(SETTLE));
     if let Some([x, y, w, h]) = track.marker {
-        let marker = el()
+        let mut marker = el()
             .key(match view.still {
                 true => format!(
                     "hud-marker-{}",
@@ -330,9 +381,12 @@ fn capsule(view: &HudView, track: Track, max_width: f32, p: Paint, interactive: 
             .radius(track.marker_radius)
             .fill(rgba(0xffffff, 0.10))
             .border(p.hair, rgba(0xffffff, 0.16))
-            .motion(MARKER)
-            .lead(MARKER_LEAD, MARKER_TRAIL)
             .transition(Transition::opacity().springs(SETTLE));
+        marker = if view.scrub.is_some() {
+            marker.frame_motion(rune::Anim::INSTANT)
+        } else {
+            marker.motion(MARKER).lead(MARKER_LEAD, MARKER_TRAIL)
+        };
         content = content.child(marker);
     }
     let viewport = el()

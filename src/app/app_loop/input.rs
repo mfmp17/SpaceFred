@@ -115,13 +115,21 @@ impl MainThreadAgent {
         if event == macos::KeyEvent::CommandUp {
             self.command_released();
         }
+        let secure_before = self.input.secure_input();
         let overlay = self.input.key(Instant::now(), event);
+        if self.input.secure_input() != secure_before {
+            self.ui_dirty = true;
+        }
         self.window_overlay_changed(overlay);
     }
 
     /// Reads Secure Input and the Window overlay's chord.
     pub(super) fn tick_input(&mut self) {
+        let secure_before = self.input.secure_input();
         let overlay = self.input.tick(Instant::now(), self.automatic);
+        if self.input.secure_input() != secure_before {
+            self.ui_dirty = true;
+        }
         self.window_overlay_changed(overlay);
     }
 
@@ -188,7 +196,7 @@ impl MainThreadAgent {
 /// preserving retained diagnostics that re-registration does not resolve
 /// (`Update failed:` and `Shortcuts not applied:`).
 pub(super) fn clear_hotkey_reinstall_error(last_error: &mut Option<String>) {
-    let keep = is_update_failed_error(last_error.as_deref())
+    let keep = is_retained_update_error(last_error.as_deref())
         || is_shortcuts_not_applied_error(last_error.as_deref());
     if !keep {
         *last_error = None;

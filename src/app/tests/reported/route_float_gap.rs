@@ -5,15 +5,6 @@
 
 use super::super::*;
 
-fn rect(x: i32, y: i32, width: i32, height: i32) -> crate::Rect {
-    crate::Rect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
 /// The reporter's layout: a landscape main display between two portraits whose tops sit above it.
 fn staggered() -> macos::DisplayOutputs {
     macos::DisplayOutputs::with_bounds(

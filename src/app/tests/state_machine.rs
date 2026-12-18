@@ -72,6 +72,10 @@ struct World {
 
 impl World {
     fn new(seed: u64) -> (Self, WorkspaceRuntime<FakeBackend>) {
+        Self::with_per_display(seed, false)
+    }
+
+    fn with_per_display(seed: u64, per_display: bool) -> (Self, WorkspaceRuntime<FakeBackend>) {
         let mut world = Self {
             rng: Rng(seed),
             open: Vec::new(),
@@ -79,7 +83,10 @@ impl World {
             next_id: 10,
             outputs: outputs(),
         };
-        let config = Config::parse("version = 1\n[labs]\nscratchpad = true\n").unwrap();
+        let config = Config::parse(&format!(
+            "version = 1\n[settings]\nper_display_workspaces = {per_display}\n[labs]\nscratchpad = true\n"
+        ))
+        .unwrap();
         let mut rt = runtime_with_config(FakeBackend::default(), config);
         for _ in 0..5 {
             world.open_window(&mut rt);
@@ -285,7 +292,7 @@ impl World {
 fn check(rt: &WorkspaceRuntime<FakeBackend>) -> Result<(), String> {
     // One residency per window: a tile on one workspace, or one record.
     let mut tiled = HashMap::new();
-    for workspace in WorkspaceId::all() {
+    for workspace in WorkspaceId::all_slots() {
         let engine = rt.workspaces.engine(workspace);
         for window in engine.bound_windows() {
             if let Some(other) = tiled.insert(window.clone(), workspace) {
@@ -357,7 +364,7 @@ struct Coverage {
 
 impl Coverage {
     fn note(&mut self, rt: &mut WorkspaceRuntime<FakeBackend>, world: &World) {
-        let tiled = WorkspaceId::all()
+        let tiled = WorkspaceId::all_slots()
             .filter(|workspace| !rt.workspaces.engine(*workspace).bound_windows().is_empty())
             .count();
         self.tiled_on_two_workspaces |= tiled >= 2;
@@ -410,4 +417,24 @@ fn thousands_of_random_steps_keep_every_core_invariant() {
         STEPS * SEEDS.len(),
         started.elapsed()
     );
+}
+
+#[test]
+fn thousands_of_random_steps_keep_every_core_invariant_in_per_display_mode() {
+    for seed in SEEDS {
+        let (mut world, mut rt) = World::with_per_display(seed, true);
+        let mut coverage = Coverage::default();
+        for step in 0..STEPS {
+            world.observe(&mut rt);
+            let op = world.step(&mut rt);
+            if let Err(violation) = check(&rt) {
+                panic!("per-display seed {seed:#x}, step {step} ({op}): {violation}");
+            }
+            coverage.note(&mut rt, &world);
+        }
+        assert!(
+            coverage.complete(),
+            "per-display seed {seed:#x} missed a state: {coverage:?}"
+        );
+    }
 }

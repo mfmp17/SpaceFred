@@ -3,11 +3,11 @@
 //! Supported links (case-insensitive `spaceman://` scheme):
 //! - `spaceman://settings` — open Settings on the default pane
 //! - `spaceman://settings/<pane>` — open a Settings pane (`general`, `rules`,
-//!   `workspaces`, `shortcuts`, `labs`, `layout`, `activity`, `whats-new`)
+//!   `workspaces`, `shortcuts`, `labs`, `layout`, `activity`)
 //! - `spaceman://settings/<pane>/<focus>` — open a Settings pane and highlight
 //!   a specific sub-feature or setting row
 //! - `spaceman://labs` / `spaceman://labs/<slug>` — open Settings › Labs and
-//!   highlight `<slug>` (for example `scrolling-strip`, `playground`)
+//!   highlight `<slug>` (for example `swipe-scrub`, `playground`)
 //! - `spaceman://features/<slug>` — map a feature slug to its Settings pane
 //!   and optional highlight target
 //!
@@ -29,10 +29,6 @@ pub const MAX_LINK_LEN: usize = 2048;
 pub const MAX_SEGMENT_LEN: usize = 64;
 
 /// Settings panes addressable by `spaceman://` links.
-///
-/// Includes panes that may not be registered in every build (`Labs`, `Layout`,
-/// `WhatsNew`) so links parse deterministically and fall back cleanly to the
-/// default Settings pane while preserving their requested highlight target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeepLinkPane {
     General,
@@ -42,7 +38,6 @@ pub enum DeepLinkPane {
     Labs,
     Layout,
     Activity,
-    WhatsNew,
 }
 
 impl DeepLinkPane {
@@ -55,24 +50,23 @@ impl DeepLinkPane {
             Self::Labs => "labs",
             Self::Layout => "layout",
             Self::Activity => "activity",
-            Self::WhatsNew => "whats-new",
         }
     }
 
-    /// Parses a normalized lowercase pane slug (including accepted aliases).
+    const ALL: [Self; 7] = [
+        Self::General,
+        Self::Rules,
+        Self::Workspaces,
+        Self::Shortcuts,
+        Self::Labs,
+        Self::Layout,
+        Self::Activity,
+    ];
+
+    /// Parses a normalized lowercase pane slug.
     #[must_use]
     pub fn parse(slug: &str) -> Option<Self> {
-        match slug {
-            "general" => Some(Self::General),
-            "rules" => Some(Self::Rules),
-            "workspaces" => Some(Self::Workspaces),
-            "shortcuts" => Some(Self::Shortcuts),
-            "labs" => Some(Self::Labs),
-            "layout" => Some(Self::Layout),
-            "activity" => Some(Self::Activity),
-            "whats-new" | "what-s-new" => Some(Self::WhatsNew),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|pane| pane.as_str() == slug)
     }
 }
 
@@ -184,12 +178,7 @@ impl DeepLink {
                 pane: Some(DeepLinkPane::Labs),
                 focus,
                 ..
-            } => OpenTarget {
-                pane: Some(DeepLinkPane::Labs),
-                highlight_lab: focus.clone(),
-                highlight_feature: focus.clone(),
-                diagnostic: None,
-            },
+            } => labs_target(focus.as_deref()),
             Self::Settings {
                 pane: Some(pane),
                 focus,
@@ -222,12 +211,7 @@ impl DeepLink {
                 highlight_feature: focus.clone(),
                 diagnostic: None,
             },
-            Self::Labs { slug } => OpenTarget {
-                pane: Some(DeepLinkPane::Labs),
-                highlight_lab: slug.clone(),
-                highlight_feature: slug.clone(),
-                diagnostic: None,
-            },
+            Self::Labs { slug } => labs_target(slug.as_deref()),
             Self::Feature { slug } => resolve_feature(slug),
             Self::UnknownHost { host } => OpenTarget {
                 pane: None,
@@ -241,118 +225,91 @@ impl DeepLink {
     }
 }
 
-fn resolve_feature(slug: &str) -> OpenTarget {
+const FEATURE_ROUTES: &[(&str, DeepLinkPane, Option<&str>)] = &[
+    ("workspaces", DeepLinkPane::Workspaces, None),
+    ("monitors", DeepLinkPane::Workspaces, Some("monitors")),
+    ("displays", DeepLinkPane::Workspaces, Some("displays")),
+    ("rules", DeepLinkPane::Rules, None),
+    ("app-rules", DeepLinkPane::Rules, Some("rules")),
+    ("shortcuts", DeepLinkPane::Shortcuts, None),
+    ("hotkeys", DeepLinkPane::Shortcuts, Some("hotkeys")),
+    ("keybindings", DeepLinkPane::Shortcuts, Some("keybindings")),
+    ("activity", DeepLinkPane::Activity, None),
+    ("journal", DeepLinkPane::Activity, Some("journal")),
+    ("doctor", DeepLinkPane::Activity, Some("doctor")),
+    ("gaps", DeepLinkPane::Layout, Some("gaps")),
+    ("max-width", DeepLinkPane::Layout, Some("max-width")),
+    (
+        "single-window-height",
+        DeepLinkPane::Layout,
+        Some("single-window-height"),
+    ),
+    ("layout", DeepLinkPane::Layout, Some("layout")),
+    ("hud", DeepLinkPane::General, Some("hud")),
+    ("workspace-hud", DeepLinkPane::General, Some("hud")),
+    (
+        "menu-bar-icon",
+        DeepLinkPane::General,
+        Some("menu-bar-icon"),
+    ),
+    (
+        "mouse-follows-focus",
+        DeepLinkPane::General,
+        Some("mouse-follows-focus"),
+    ),
+    ("tiling", DeepLinkPane::General, Some("tiling")),
+    ("automatic-tiling", DeepLinkPane::General, Some("tiling")),
+    (
+        "pause-on-builtin-display",
+        DeepLinkPane::General,
+        Some("pause-on-builtin-display"),
+    ),
+    ("updates", DeepLinkPane::General, Some("updates")),
+    ("update-channel", DeepLinkPane::General, Some("updates")),
+    ("login", DeepLinkPane::General, Some("login")),
+    ("launch-at-login", DeepLinkPane::General, Some("login")),
+    ("setup", DeepLinkPane::General, Some("setup-tour")),
+    ("setup-tour", DeepLinkPane::General, Some("setup-tour")),
+    ("onboarding", DeepLinkPane::General, Some("setup-tour")),
+    ("config", DeepLinkPane::General, Some("config")),
+];
+
+fn normalize_lab_slug(slug: &str) -> String {
     match slug {
-        "scrolling-strip" | "playground" => OpenTarget {
-            pane: Some(DeepLinkPane::Labs),
-            highlight_lab: Some(slug.to_owned()),
-            highlight_feature: Some(slug.to_owned()),
-            diagnostic: None,
-        },
-        "workspaces" => OpenTarget {
-            pane: Some(DeepLinkPane::Workspaces),
+        "scrolling-strip" => "swipe-scrub".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn labs_target(slug: Option<&str>) -> OpenTarget {
+    let resolved = slug.map(normalize_lab_slug);
+    OpenTarget {
+        pane: Some(DeepLinkPane::Labs),
+        highlight_lab: resolved.clone(),
+        highlight_feature: resolved,
+        diagnostic: None,
+    }
+}
+
+fn resolve_feature(slug: &str) -> OpenTarget {
+    if matches!(slug, "scrolling-strip" | "swipe-scrub" | "playground") {
+        return labs_target(Some(slug));
+    }
+    if let Some(&(_, pane, highlight)) = FEATURE_ROUTES.iter().find(|&&(key, _, _)| key == slug) {
+        return OpenTarget {
+            pane: Some(pane),
             highlight_lab: None,
-            highlight_feature: None,
+            highlight_feature: highlight.map(str::to_owned),
             diagnostic: None,
-        },
-        "monitors" | "displays" => OpenTarget {
-            pane: Some(DeepLinkPane::Workspaces),
-            highlight_lab: None,
-            highlight_feature: Some(slug.to_owned()),
-            diagnostic: None,
-        },
-        "rules" => OpenTarget {
-            pane: Some(DeepLinkPane::Rules),
-            highlight_lab: None,
-            highlight_feature: None,
-            diagnostic: None,
-        },
-        "app-rules" => OpenTarget {
-            pane: Some(DeepLinkPane::Rules),
-            highlight_lab: None,
-            highlight_feature: Some("rules".to_owned()),
-            diagnostic: None,
-        },
-        "shortcuts" | "hotkeys" | "keybindings" => OpenTarget {
-            pane: Some(DeepLinkPane::Shortcuts),
-            highlight_lab: None,
-            highlight_feature: (slug != "shortcuts").then(|| slug.to_owned()),
-            diagnostic: None,
-        },
-        "activity" | "journal" | "doctor" => OpenTarget {
-            pane: Some(DeepLinkPane::Activity),
-            highlight_lab: None,
-            highlight_feature: (slug != "activity").then(|| slug.to_owned()),
-            diagnostic: None,
-        },
-        "gaps" | "max-width" | "single-window-height" | "layout" => OpenTarget {
-            pane: Some(DeepLinkPane::Layout),
-            highlight_lab: None,
-            highlight_feature: Some(slug.to_owned()),
-            diagnostic: None,
-        },
-        "hud" | "workspace-hud" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("hud".to_owned()),
-            diagnostic: None,
-        },
-        "menu-bar-icon" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("menu-bar-icon".to_owned()),
-            diagnostic: None,
-        },
-        "mouse-follows-focus" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("mouse-follows-focus".to_owned()),
-            diagnostic: None,
-        },
-        "tiling" | "automatic-tiling" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("tiling".to_owned()),
-            diagnostic: None,
-        },
-        "pause-on-builtin-display" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("pause-on-builtin-display".to_owned()),
-            diagnostic: None,
-        },
-        "updates" | "update-channel" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("updates".to_owned()),
-            diagnostic: None,
-        },
-        "login" | "launch-at-login" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("login".to_owned()),
-            diagnostic: None,
-        },
-        "setup" | "setup-tour" | "onboarding" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("setup-tour".to_owned()),
-            diagnostic: None,
-        },
-        "config" => OpenTarget {
-            pane: Some(DeepLinkPane::General),
-            highlight_lab: None,
-            highlight_feature: Some("config".to_owned()),
-            diagnostic: None,
-        },
-        _ => OpenTarget {
-            pane: None,
-            highlight_lab: None,
-            highlight_feature: Some(slug.to_owned()),
-            diagnostic: Some(format!(
-                "unknown feature '{slug}'; opening default Settings"
-            )),
-        },
+        };
+    }
+    OpenTarget {
+        pane: None,
+        highlight_lab: None,
+        highlight_feature: Some(slug.to_owned()),
+        diagnostic: Some(format!(
+            "unknown feature '{slug}'; opening default Settings"
+        )),
     }
 }
 
@@ -437,7 +394,7 @@ pub fn parse_url(raw: &str) -> Result<DeepLink, DeepLinkError> {
 }
 
 /// Parses either a full `spaceman://...` URL or a CLI shorthand target such as
-/// `settings/workspaces`, `labs/scrolling-strip`, `features/gaps`, `labs`,
+/// `settings/workspaces`, `labs/swipe-scrub`, `features/gaps`, `labs`,
 /// `settings`, or a bare pane name (`workspaces`, `rules`, `general`, ...).
 pub fn parse_input(raw: &str) -> Result<DeepLink, DeepLinkError> {
     let trimmed = raw.trim();
@@ -526,8 +483,6 @@ mod tests {
             ("spaceman://settings/labs", DeepLinkPane::Labs),
             ("spaceman://settings/layout", DeepLinkPane::Layout),
             ("spaceman://settings/activity", DeepLinkPane::Activity),
-            ("spaceman://settings/whats-new", DeepLinkPane::WhatsNew),
-            ("spaceman://settings/what-s-new", DeepLinkPane::WhatsNew),
             ("SpAcEmAn://Settings/Workspaces/", DeepLinkPane::Workspaces),
         ] {
             let parsed = parse_url(url).unwrap();
@@ -564,8 +519,8 @@ mod tests {
             lab_via_settings.resolve(),
             OpenTarget {
                 pane: Some(DeepLinkPane::Labs),
-                highlight_lab: Some("scrolling-strip".into()),
-                highlight_feature: Some("scrolling-strip".into()),
+                highlight_lab: Some("swipe-scrub".into()),
+                highlight_feature: Some("swipe-scrub".into()),
                 diagnostic: None,
             }
         );
@@ -593,8 +548,8 @@ mod tests {
             strip.resolve(),
             OpenTarget {
                 pane: Some(DeepLinkPane::Labs),
-                highlight_lab: Some("scrolling-strip".into()),
-                highlight_feature: Some("scrolling-strip".into()),
+                highlight_lab: Some("swipe-scrub".into()),
+                highlight_feature: Some("swipe-scrub".into()),
                 diagnostic: None,
             }
         );
@@ -606,8 +561,26 @@ mod tests {
             (
                 "spaceman://features/scrolling-strip",
                 Some(DeepLinkPane::Labs),
-                Some("scrolling-strip"),
-                Some("scrolling-strip"),
+                Some("swipe-scrub"),
+                Some("swipe-scrub"),
+            ),
+            (
+                "spaceman://features/swipe-scrub",
+                Some(DeepLinkPane::Labs),
+                Some("swipe-scrub"),
+                Some("swipe-scrub"),
+            ),
+            (
+                "spaceman://labs/swipe-scrub",
+                Some(DeepLinkPane::Labs),
+                Some("swipe-scrub"),
+                Some("swipe-scrub"),
+            ),
+            (
+                "spaceman://settings/labs/swipe-scrub",
+                Some(DeepLinkPane::Labs),
+                Some("swipe-scrub"),
+                Some("swipe-scrub"),
             ),
             (
                 "spaceman://features/workspaces",

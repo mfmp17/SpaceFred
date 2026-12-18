@@ -1,5 +1,54 @@
 use super::*;
 
+/// Tracks `spaceman ctl debug` requests separately from the batch currently
+/// executing on the worker so requests arriving after an intervening input or
+/// pause never receive an earlier in-flight snapshot (#548).
+#[derive(Default)]
+pub(super) struct DebugRequests {
+    pending: Vec<ControlRequest>,
+    in_flight: Vec<ControlRequest>,
+}
+
+impl DebugRequests {
+    pub(super) fn push(&mut self, request: ControlRequest) {
+        self.pending.push(request);
+    }
+
+    pub(super) fn should_dispatch(
+        &self,
+        worker_busy: bool,
+        restoring_or_pending: bool,
+        has_pending_inputs: bool,
+    ) -> bool {
+        !self.pending.is_empty()
+            && self.in_flight.is_empty()
+            && !worker_busy
+            && !restoring_or_pending
+            && !has_pending_inputs
+    }
+
+    pub(super) fn mark_dispatched(&mut self) {
+        debug_assert!(self.in_flight.is_empty());
+        self.in_flight = std::mem::take(&mut self.pending);
+    }
+
+    pub(super) fn respond_in_flight(&mut self, response: Result<String, String>) {
+        for request in self.in_flight.drain(..) {
+            request.respond(response.clone());
+        }
+    }
+
+    pub(super) fn fail_all(&mut self, reason: &str) {
+        for request in self.in_flight.drain(..).chain(self.pending.drain(..)) {
+            request.respond(Err(reason.to_string()));
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.in_flight.is_empty()
+    }
+}
+
 impl MainThreadAgent {
     pub(super) fn drain_controls(&mut self) {
         while let Ok(request) = self.controls.try_recv() {
@@ -28,30 +77,37 @@ impl MainThreadAgent {
                     let ack = format!("opened {}", link.canonical_url());
                     self.queue_action(Action::OpenTarget(link.resolve()), &ack)
                 }
-                ControlCommand::Debug => self
-                    .latest_debug
-                    .as_ref()
-                    .ok_or_else(|| "runtime debug state is not ready".into())
-                    .and_then(|debug| {
-                        serde_json::to_string(debug).map_err(|error| error.to_string())
-                    }),
+                ControlCommand::Debug => {
+                    if self.exit_intent.is_some() {
+                        request.respond(Err("Spaceman agent is stopping".into()));
+                    } else {
+                        self.debug_requests.push(request);
+                    }
+                    continue;
+                }
                 ControlCommand::Queue(ref action) => self.queue_control_input(action.clone()),
                 ControlCommand::Restart if self.worker.is_busy() => {
                     Err("Spaceman is busy; retry restart".into())
                 }
                 ControlCommand::Restart => self.queue_action(Action::Restart, "restart queued"),
                 ControlCommand::Pause if self.automatic => {
-                    self.queue_action(Action::ToggleAutomatic, "pause queued")
+                    self.queue_action(Action::Ui(UiAction::ToggleAutomatic), "pause queued")
                 }
-                ControlCommand::Pause => Ok("already paused".into()),
+                ControlCommand::Pause => retry_paused_restore(
+                    &mut self.worker,
+                    &mut self.next_restore_retry,
+                    self.exit_intent.is_some(),
+                ),
                 ControlCommand::Resume if self.worker.is_restoring_or_pending() => {
                     Err("windows are still being restored".into())
                 }
                 ControlCommand::Resume if self.automatic => Ok("already automatic".into()),
                 ControlCommand::Resume => {
-                    self.queue_action(Action::ToggleAutomatic, "resume queued")
+                    self.queue_action(Action::ResumeAutomatic, "resume queued")
                 }
-                ControlCommand::Quit => self.queue_action(Action::Quit, "quit queued"),
+                ControlCommand::Quit => {
+                    self.queue_action(Action::Ui(UiAction::Quit), "quit queued")
+                }
                 ControlCommand::RestoreCommandTab => self.restore_command_tab(),
             };
             request.respond(response);
@@ -80,5 +136,193 @@ impl MainThreadAgent {
             .send(action)
             .map(|()| ack.into())
             .map_err(|_| "Spaceman agent is stopping".into())
+    }
+
+    pub(super) fn dispatch_pending_debug(&mut self) {
+        if self.debug_requests.is_empty() {
+            return;
+        }
+        if self.exit_intent.is_some() {
+            self.fail_pending_debug("Spaceman agent is stopping");
+            return;
+        }
+        if !self.debug_requests.should_dispatch(
+            self.worker.is_busy(),
+            self.worker.has_pending_initial_restore(),
+            !self.pending_inputs.is_empty(),
+        ) {
+            return;
+        }
+        if self
+            .worker
+            .send(WorkerCommand::Debug(macos::outputs().ok()))
+        {
+            self.debug_requests.mark_dispatched();
+        } else {
+            self.fail_pending_debug("Spaceman worker is unavailable");
+        }
+    }
+
+    pub(super) fn respond_pending_debug(&mut self, debug: Option<&RuntimeDebug>) {
+        let response = debug
+            .ok_or_else(|| "runtime debug state is not ready".to_string())
+            .and_then(|debug| serde_json::to_string(debug).map_err(|error| error.to_string()));
+        self.debug_requests.respond_in_flight(response);
+    }
+
+    pub(super) fn fail_pending_debug(&mut self, reason: &str) {
+        self.debug_requests.fail_all(reason);
+    }
+}
+
+fn retry_paused_restore(
+    worker: &mut WorkerDispatch,
+    next_restore_retry: &mut Option<Instant>,
+    exiting: bool,
+) -> Result<String, String> {
+    if exiting {
+        return Err("Spaceman agent is stopping".into());
+    }
+    *next_restore_retry = None;
+    worker.request_restore(RestoreKind::Restore);
+    if worker.is_restoring_or_pending() {
+        Ok("already paused; restore queued".into())
+    } else {
+        Err("Spaceman worker is unavailable".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    fn debug_request() -> (ControlRequest, mpsc::Receiver<Result<String, String>>) {
+        ControlRequest::for_test(ControlCommand::Debug)
+    }
+
+    #[test]
+    fn post_mutation_debug_request_never_coalesces_into_in_flight_batch() {
+        let mut queue = DebugRequests::default();
+        let (req1, rx1) = debug_request();
+        queue.push(req1);
+        assert!(queue.should_dispatch(false, false, false));
+        queue.mark_dispatched();
+
+        // While req1 is in flight, a second debug arrives after a switch/pause.
+        let (req2, rx2) = debug_request();
+        queue.push(req2);
+        // Must wait until in-flight finishes AND intervening inputs/restores clear.
+        assert!(!queue.should_dispatch(true, false, false));
+        assert!(!queue.should_dispatch(false, false, false));
+
+        // First result answers ONLY req1; req2 remains pending for a fresh dispatch.
+        queue.respond_in_flight(Ok(r#"{"before":true}"#.into()));
+        assert_eq!(rx1.try_recv().unwrap(), Ok(r#"{"before":true}"#.into()));
+        assert!(rx2.try_recv().is_err());
+
+        // Still yields to pending inputs and restores.
+        assert!(!queue.should_dispatch(false, false, true));
+        assert!(!queue.should_dispatch(false, true, false));
+        assert!(queue.should_dispatch(false, false, false));
+
+        queue.mark_dispatched();
+        queue.respond_in_flight(Ok(r#"{"after":true}"#.into()));
+        assert_eq!(rx2.try_recv().unwrap(), Ok(r#"{"after":true}"#.into()));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn fail_all_drains_both_in_flight_and_pending_debug_requests() {
+        let mut queue = DebugRequests::default();
+        let (req1, rx1) = debug_request();
+        let (req2, rx2) = debug_request();
+        queue.push(req1);
+        queue.mark_dispatched();
+        queue.push(req2);
+
+        queue.fail_all("Spaceman agent is stopping");
+        assert_eq!(
+            rx1.try_recv().unwrap(),
+            Err("Spaceman agent is stopping".into())
+        );
+        assert_eq!(
+            rx2.try_recv().unwrap(),
+            Err("Spaceman agent is stopping".into())
+        );
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn debug_dispatches_between_restore_retries_without_losing_retry_state() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = WorkerDispatch::new(tx);
+        // Simulate pause -> RestoreAll -> partial restore leaving RestoreRetryDue.
+        assert!(worker.send_restore());
+        let _ = rx.try_recv().expect("restore sent");
+        worker.defer_restore_retry();
+        assert!(!worker.is_busy());
+        assert!(!worker.has_pending_initial_restore());
+        assert!(worker.is_restoring());
+
+        let mut queue = DebugRequests::default();
+        let (req, resp_rx) = debug_request();
+        queue.push(req);
+        assert!(queue.should_dispatch(
+            worker.is_busy(),
+            worker.has_pending_initial_restore(),
+            false,
+        ));
+        assert!(worker.send(WorkerCommand::Debug(None)));
+        queue.mark_dispatched();
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::Debug(None))));
+
+        worker.finish_command();
+        queue.respond_in_flight(Ok(r#"{"parked":1}"#.into()));
+        assert_eq!(resp_rx.try_recv().unwrap(), Ok(r#"{"parked":1}"#.into()));
+        // RestoreRetryDue stays intact so the next timer tick retries restoration.
+        assert!(worker.is_restoring());
+        assert!(!worker.is_busy());
+    }
+
+    #[test]
+    fn pause_while_already_paused_retries_restoration_and_clears_retry_timer() {
+        let (tx, rx) = mpsc::channel();
+        let mut worker = WorkerDispatch::new(tx);
+        let mut retry = None;
+
+        // Idle while already paused (for example paused startup with parked windows):
+        // triggers a RestoreAll immediately.
+        assert_eq!(
+            retry_paused_restore(&mut worker, &mut retry, false),
+            Ok("already paused; restore queued".into())
+        );
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::RestoreAll(_))));
+        assert!(worker.is_restoring());
+
+        // Deferred retry timer is cleared and retried immediately on another pause.
+        worker.defer_restore_retry();
+        retry = Some(Instant::now() + std::time::Duration::from_secs(5));
+        assert_eq!(
+            retry_paused_restore(&mut worker, &mut retry, false),
+            Ok("already paused; restore queued".into())
+        );
+        assert!(retry.is_none());
+        assert!(matches!(rx.try_recv(), Ok(WorkerCommand::RestoreAll(_))));
+
+        // While stopping, pause reports an error without queueing a new restore.
+        assert_eq!(
+            retry_paused_restore(&mut worker, &mut retry, true),
+            Err("Spaceman agent is stopping".into())
+        );
+
+        // With a disconnected worker, pause reports worker unavailability honestly.
+        drop(rx);
+        worker.finish_restore();
+        assert_eq!(
+            retry_paused_restore(&mut worker, &mut retry, false),
+            Err("Spaceman worker is unavailable".into())
+        );
     }
 }

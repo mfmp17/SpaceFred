@@ -16,10 +16,14 @@ The window follows OpenCode Desktop's layout: a deep-background sidebar and a ra
 content panel. It opens at 920 × 660, resizes down to 860 × 580, and its cards stop growing at 720
 and centre in a wider panel.
 
-Five surfaces draw objects, not settings rows, and keep their own measurements: the Workspace HUD
-(`agent/src/hud/`), the Window overlay's cards (`agent/src/window_overlay/`), the Desk Switcher
-(`agent/src/switcher/`), the setup tour (`agent/src/onboarding/`) and the Layout pane's desk
-miniature (`agent/src/panes/layout/preview.rs`).
+Custom-drawn overlay and preview surfaces draw objects, not settings rows, and keep their own
+measurements: the Workspace HUD (`agent/src/hud/`), the Window overlay's cards
+(`agent/src/window_overlay/`), the Drag drop-slot outline (`agent/src/drag_overlay.rs`), the
+Focus border and display dim (`agent/src/focus_overlay.rs`), the Ghost Slots launch overlay
+(`agent/src/ghost_overlay.rs`), shared overlay primitives
+(`agent/src/overlay.rs`), the Desk Switcher (`agent/src/switcher/`), the setup tour
+(`agent/src/onboarding/`), the Playground shell (`agent/src/playground.rs`), and the Layout
+pane's desk miniature (`agent/src/panes/layout/preview.rs`).
 
 ## Rules
 
@@ -62,7 +66,7 @@ concentric value with a name.
 | `METRICS.content_max` | 720 | Widest a card gets |
 | `WINDOW.size` / `min` | 920 × 660 / 860 × 580 | The window as it opens, and its smallest |
 | `WINDOW.panel_inset` | 8 | Content panel from the window's top, right and bottom |
-| `ModalWidth::{Narrow, Medium, Wide}` | 460 / 560 / 640 | Medium: Workspace HUD |
+| `ModalWidth::{Narrow, Medium}` | 460 / 560 | Medium: Workspace HUD |
 | `MODAL.{top, bottom, gap, margin}` | 20 / 16 / 16 / 24 | A modal's vertical rhythm and its clearance from the panel |
 
 Cards are 600 wide at the smallest window, 660 as it opens and 720 from 980 up
@@ -162,8 +166,9 @@ Shortcut rows show the chord the base modifier produces, never a hard-coded ⌥.
   ("Each workspace's apps"), not what the control is. Two sentences keep their periods.
 - One line per control. No intro paragraphs above cards, no state words beside switches, no hint
   that repeats a label.
-- Say a thing once: the version and the update check live in the sidebar foot; General's Updates
-  card adds a row only when there is something to act on.
+- Say a thing once: the version, the update check and the state's one action live in the
+  sidebar foot; General's Updates card repeats an action only with the explanation it needs
+  (`Download update`, `Review switch`, or a failed install's reason).
 - Exception: the native menu bar menu (`src/status_item.rs`) follows the macOS title-case
   convention ("Launch at Login", "Check for Updates...").
 
@@ -174,9 +179,9 @@ Shortcut rows show the chord the base modifier produces, never a hard-coded ⌥.
 - The `design_tokens` test ([`agent/src/design_tokens.rs`](../agent/src/design_tokens.rs), run by
   `scripts/check` with the other tests) counts, per file under `agent/src`: spacing literals off
   the scale, `.radius(<literal >= 3>)`, `TextStyle::new(` and `.k.ty.` outside `controls`,
-  `.min_h(<literal>)` outside `controls`, `.py(<literal>)` in a file of rows, and the kit's
-  `Dialog`, `Keybind` and `ShortcutRecorder`. It skips tests and the five drawn surfaces above
-  (and `playground.rs`).
+  `.min_h(<literal>)` and `.size(<literal>, <literal>)` outside `controls`, `.py(<literal>)`
+  in a file of rows, and the kit's `Dialog`, `Keybind` and `ShortcutRecorder`. It skips tests
+  and the custom-drawn overlay and preview surfaces listed above.
 - A file may exceed zero only up to its ceiling in
   [`scripts/design-token-exceptions.txt`](../scripts/design-token-exceptions.txt), which is empty
   today. Ceilings only go down: `SPACEMAN_UPDATE_TOKEN_CEILINGS=1 cargo test -p spaceman-agent
@@ -185,7 +190,7 @@ Shortcut rows show the chord the base modifier produces, never a hard-coded ⌥.
 ## Verification
 
 ```sh
-# The named fixture scenes (`SCENES` in agent/src/panes.rs):
+# The named fixture scenes (`SCENE_GROUPS` in agent/src/playground.rs):
 cargo run --locked -p spaceman-agent -- --list-scenes
 # One scene, headless:
 cargo run --locked -p spaceman-agent -- --size 920x660 --scene hud-customize --snap /tmp/hud.png

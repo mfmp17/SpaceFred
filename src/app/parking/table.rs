@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::{PhysicalWindowId, Rect};
+use crate::{AppInstanceId, PhysicalWindowId, Rect};
 
 /// How long a park or restore write may still be applying inside the app. Until then an
 /// on-screen observation of the window is not trusted as a genuine reappearance.
@@ -16,6 +16,9 @@ pub(in crate::app) const PARK_SETTLE_GRACE: Duration = Duration::from_secs(2);
 /// Two confirmed self-un-parks within this window exempt the window from parking: its
 /// application insists on managing it, and fighting back loses.
 const PARKING_EXEMPT_WINDOW: Duration = Duration::from_secs(300);
+/// How long after an app was observed hidden/set-aside its unhiding siblings
+/// re-park cleanly without counting toward a parking exemption (#787).
+const SET_ASIDE_UNHIDE_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::app) struct ParkRecord {
@@ -62,6 +65,8 @@ enum OnScreenPolicy {
 pub(in crate::app) struct ParkTable {
     records: HashMap<PhysicalWindowId, ParkRecord>,
     policies: HashMap<PhysicalWindowId, OnScreenPolicy>,
+    /// Apps recently observed hidden/set-aside so unhiding siblings re-park cleanly (#787).
+    recently_set_aside: HashMap<AppInstanceId, Instant>,
     /// Bumped on every display change; a record parked against an older one awaits re-park.
     topology: u64,
 }
@@ -146,6 +151,13 @@ impl ParkTable {
     #[must_use]
     pub(in crate::app) fn record(&self, window: &PhysicalWindowId) -> Option<&ParkRecord> {
         self.records.get(window)
+    }
+
+    #[must_use]
+    pub(in crate::app) fn is_restoring(&self, window: &PhysicalWindowId) -> bool {
+        self.records
+            .get(window)
+            .is_some_and(|record| matches!(record.phase, ParkPhase::Restoring { .. }))
     }
 
     pub(in crate::app) fn keys(&self) -> impl Iterator<Item = &PhysicalWindowId> {
@@ -436,6 +448,20 @@ impl ParkTable {
         if let Some(OnScreenPolicy::Healed(_)) = self.policies.get(window) {
             self.policies.remove(window);
         }
+    }
+
+    pub(in crate::app) fn note_set_aside_app(&mut self, app: &AppInstanceId, now: Instant) {
+        self.recently_set_aside.insert(app.clone(), now);
+    }
+
+    pub(in crate::app) fn app_recently_set_aside(
+        &mut self,
+        app: &AppInstanceId,
+        now: Instant,
+    ) -> bool {
+        self.recently_set_aside
+            .retain(|_, at| now.saturating_duration_since(*at) < SET_ASIDE_UNHIDE_GRACE);
+        self.recently_set_aside.contains_key(app)
     }
 }
 

@@ -3,15 +3,6 @@
 
 use super::super::*;
 
-fn rect(x: i32, y: i32, width: i32, height: i32) -> crate::Rect {
-    crate::Rect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
 fn trio() -> macos::DisplayOutputs {
     let records = [
         ("center", rect(0, 30, 2560, 1410), true),

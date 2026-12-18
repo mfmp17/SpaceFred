@@ -11,10 +11,6 @@ const BUNDLE: &str = "com.example.Test";
 const TITLE: &str = "Q3 layoffs draft";
 const DOCUMENT: &str = "/Users/someone/Secret/plan.pages";
 
-fn ws(number: u8) -> WorkspaceId {
-    WorkspaceId::new(number).unwrap()
-}
-
 fn slot(window_id: u32) -> SwitchWindowTarget {
     SwitchWindowTarget::Slot(SlotId(u64::from(window_id)))
 }
@@ -64,14 +60,14 @@ fn desks_with(config: Config) -> WorkspaceRuntime<FakeBackend> {
 }
 
 fn desks() -> WorkspaceRuntime<FakeBackend> {
-    desks_with(Config::default())
+    desks_with(Config::parse("version = 1\n[labs]\ncommand_tab = true\n").unwrap())
 }
 
 /// Runs `action` through the worker, as the main loop does, with what it publishes.
 fn run(
     runtime: &mut WorkspaceRuntime<FakeBackend>,
     action: WorkerAction,
-) -> (Result<CycleStatus, String>, UiSwitcherSnapshot) {
+) -> (Result<CycleStatus, WorkerError>, UiSwitcherSnapshot) {
     let Some(WorkerResult::Status {
         result, switcher, ..
     }) = runtime.execute(
@@ -81,7 +77,7 @@ fn run(
     else {
         panic!("an action returns status");
     };
-    (result, *switcher)
+    (result, *switcher.expect("command_tab lab enabled"))
 }
 
 /// Accessibility reports `focused`, and a retile reads it.
@@ -224,8 +220,40 @@ fn a_native_tab_replacement_keeps_its_slots_place() {
 }
 
 #[test]
+fn switcher_snapshot_is_skipped_when_command_tab_lab_is_off_or_mid_drag_preview() {
+    let mut off = desks_with(Config::default());
+    let Some(WorkerResult::Status { switcher, .. }) = off.execute(
+        WorkerCommand::Action(WorkerAction::Retile, outputs()),
+        &AtomicBool::new(false),
+    ) else {
+        panic!("expected status");
+    };
+    assert!(switcher.is_none());
+
+    let mut on = desks();
+    let Some(WorkerResult::Status { switcher, .. }) = on.execute(
+        WorkerCommand::Gesture(FinalGesture::drop(window(10), (500, 100)), true, outputs()),
+        &AtomicBool::new(false),
+    ) else {
+        panic!("expected status");
+    };
+    assert!(switcher.is_none());
+
+    let mut scrub_only =
+        desks_with(Config::parse("version = 1\n[labs]\nswipe_scrub = true\n").unwrap());
+    let Some(WorkerResult::Status { switcher, .. }) = scrub_only.execute(
+        WorkerCommand::Action(WorkerAction::Retile, outputs()),
+        &AtomicBool::new(false),
+    ) else {
+        panic!("expected status");
+    };
+    assert!(switcher.is_some());
+}
+
+#[test]
 fn hidden_scratchpad_and_retired_windows_leave_the_history() {
-    let config = Config::parse("version = 1\n[labs]\nscratchpad = true\n").unwrap();
+    let config =
+        Config::parse("version = 1\n[labs]\ncommand_tab = true\nscratchpad = true\n").unwrap();
     let mut runtime = desks_with(config);
     let note = window(40);
     runtime.backend.frames.insert(note.clone(), frame(700));
@@ -285,6 +313,7 @@ fn switch_target_reveals_the_workspace_and_focuses_the_exact_tile() {
         WorkerAction::SwitchTarget {
             workspace: ws(2),
             target: Some(slot(31)),
+            from_control: false,
         },
     );
     let status = result.unwrap();
@@ -319,6 +348,7 @@ fn switch_target_focuses_a_float_by_its_window() {
         WorkerAction::SwitchTarget {
             workspace: ws(2),
             target: Some(SwitchWindowTarget::Window(35)),
+            from_control: false,
         },
     )
     .0
@@ -340,6 +370,7 @@ fn switch_target_on_a_shown_workspace_only_moves_focus() {
         WorkerAction::SwitchTarget {
             workspace: WorkspaceId::ONE,
             target: Some(slot(20)),
+            from_control: false,
         },
     )
     .0
@@ -364,6 +395,7 @@ fn a_failed_switch_target_rolls_back() {
         WorkerAction::SwitchTarget {
             workspace: ws(2),
             target: Some(slot(31)),
+            from_control: false,
         },
     );
 
@@ -394,10 +426,14 @@ fn switch_target_rejects_a_window_the_workspace_does_not_have() {
         WorkerAction::SwitchTarget {
             workspace: ws(2),
             target: Some(slot(10)),
+            from_control: false,
         },
     );
 
-    assert_eq!(result.err().as_deref(), Some("Workspace 2 has no slot 10"));
+    assert_eq!(
+        result.err().as_ref().and_then(WorkerError::as_message),
+        Some("Workspace 2 has no slot 10")
+    );
     assert_eq!(main_workspace(&runtime), Some(WorkspaceId::ONE));
     assert!(runtime.backend.calls.is_empty());
     assert_eq!(runtime.workspaces.preferred_focus(ws(2)), Some(window(30)));
@@ -447,4 +483,124 @@ fn the_switcher_snapshot_is_title_free() {
     assert_eq!(two.tiles.len(), 2);
     let chips: Vec<_> = two.floating.iter().map(|chip| chip.window_id).collect();
     assert_eq!(chips, vec![35]);
+}
+
+#[test]
+fn an_unmanaged_window_s_focus_leaves_no_active_window_so_a_quick_command_tab_returns() {
+    let mut runtime = desks();
+    report(&mut runtime, 10);
+    let snapshot = report(&mut runtime, 20);
+    assert_eq!(
+        snapshot.active.as_ref().map(|window| window.window),
+        Some(20)
+    );
+    assert_eq!(
+        snapshot.previous_target().map(|window| window.window),
+        Some(10)
+    );
+    assert_eq!(snapshot.focused_visible_workspace, Some(WorkspaceId::ONE));
+
+    // Settings, Spotlight or a dialog takes focus: no workspace owns it.
+    let snapshot = report(&mut runtime, 99);
+    assert_eq!(
+        history(&runtime),
+        vec![20, 10],
+        "unmanaged windows have no history"
+    );
+    assert_eq!(snapshot.active, None);
+    // A quick ⌘Tab goes back to the window focus left, not past it.
+    assert_eq!(
+        snapshot.previous_target().map(|window| window.window),
+        Some(20)
+    );
+    assert_eq!(snapshot.focused_visible_workspace, Some(WorkspaceId::ONE));
+    let tiles: Vec<_> = snapshot.displays[0].workspaces[0]
+        .tiles
+        .iter()
+        .map(|tile| (tile.tile.key, tile.active))
+        .collect();
+    assert_eq!(
+        tiles,
+        vec![(10, false), (20, false)],
+        "no tile draws as focused"
+    );
+
+    // Focus comes back: the window is active again.
+    let snapshot = report(&mut runtime, 20);
+    assert_eq!(
+        snapshot.active.as_ref().map(|window| window.window),
+        Some(20)
+    );
+}
+
+#[test]
+fn a_recent_float_keeps_its_chip_past_the_chip_limit() {
+    let mut runtime = desks();
+    // Workspace 2 already floats 35; ten more puts it past the limit.
+    let extra: Vec<u32> = (50..60).collect();
+    for &id in &extra {
+        runtime.workspaces.own_floating(window(id), ws(2));
+    }
+    // The last of them by window order is the one focused most recently.
+    runtime.note_mru_focus(&window(59));
+    let snapshot = runtime.switcher_snapshot(&outputs(), None);
+    let two = snapshot
+        .displays
+        .iter()
+        .flat_map(|display| &display.workspaces)
+        .find(|card| card.workspace == ws(2))
+        .unwrap();
+    let chips: Vec<_> = two.floating.iter().map(|chip| chip.window_id).collect();
+    assert_eq!(chips.len(), HUD_MAX_FLOATING, "{chips:?}");
+    assert!(chips.contains(&59), "{chips:?}");
+    let mut sorted = chips.clone();
+    sorted.sort_unstable();
+    assert_eq!(chips, sorted, "chips keep their window order");
+    let ranked = two
+        .floating
+        .iter()
+        .find(|chip| chip.window_id == 59)
+        .unwrap();
+    assert_eq!(ranked.rank, Some(0));
+    assert!(!ranked.active, "nothing has focus in this snapshot");
+}
+
+#[test]
+fn fullscreen_unvisited_orders_front_tile_first_while_keeping_layout_tile_order() {
+    let mut runtime = desks();
+    // Workspace 2 holds two unvisited tiled windows (30, 31) in Fullscreen Layout with 31 in front.
+    runtime
+        .workspaces
+        .set_deck(ws(2), crate::workspace::DeckMode::Monocle);
+    runtime.workspaces.remember_focus(ws(2), &window(31));
+
+    let snapshot = runtime.switcher_snapshot(&outputs(), None);
+    let two = snapshot
+        .displays
+        .iter()
+        .flat_map(|display| &display.workspaces)
+        .find(|card| card.workspace == ws(2))
+        .unwrap();
+    assert!(two.fullscreen);
+    assert_eq!(two.tiles.len(), 2);
+    // Tiles keep stable layout order [30, 31] while front_tile names 31's slot.
+    assert_eq!(
+        two.tiles.iter().map(|tile| tile.window).collect::<Vec<_>>(),
+        vec![Some(30), Some(31)]
+    );
+    assert_eq!(two.front_tile, Some(two.tiles[1].tile.key));
+
+    // Unvisited windows on Workspace 2 list the front tile (31) before the buried back tile (30).
+    let ws2_unvisited: Vec<u32> = snapshot
+        .unvisited
+        .iter()
+        .filter(|entry| entry.workspace == ws(2))
+        .map(|entry| entry.window)
+        .collect();
+    assert_eq!(
+        ws2_unvisited.first().copied(),
+        Some(31),
+        "{ws2_unvisited:?}"
+    );
+    assert!(ws2_unvisited.contains(&30), "{ws2_unvisited:?}");
 }

@@ -1,3 +1,5 @@
+#[allow(unsafe_code)]
+pub mod agent_log;
 #[cfg(target_os = "macos")]
 pub mod app;
 pub mod config;
@@ -25,6 +27,7 @@ mod login_item;
 #[allow(unsafe_code)]
 pub mod macos;
 pub mod model;
+#[cfg(feature = "motion")]
 pub mod motion;
 pub mod navigation;
 pub mod observation;

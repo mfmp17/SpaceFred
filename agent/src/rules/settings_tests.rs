@@ -17,13 +17,11 @@ fn saved_after(source: &str, edit: impl FnOnce(&mut Doc)) -> String {
 
 #[test]
 fn turning_a_lab_off_keeps_a_commented_out_lab() {
-    let source = "version = 1\n\n[labs]\nactivity = true\n\n# Off until I try it:\n# focus_follows_mouse = true\n\nrecent_focus = true\nworkspace_steps = true\n";
-    let saved = saved_after(source, |doc| doc.set_lab(LabFeature::RecentFocus, false));
-    assert!(!saved.contains("recent_focus"), "{saved}");
+    let source = "version = 1\n\n[labs]\nactivity = true\n\n# Off until I try it:\n# focus_follows_mouse = true\n\nwindow_overlay = true\ncommand_tab = true\n";
+    let saved = saved_after(source, |doc| doc.set_lab(LabFeature::WindowOverlay, false));
+    assert!(!saved.contains("window_overlay"), "{saved}");
     assert!(
-        saved.contains(
-            "# Off until I try it:\n# focus_follows_mouse = true\n\nworkspace_steps = true"
-        ),
+        saved.contains("# Off until I try it:\n# focus_follows_mouse = true\n\ncommand_tab = true"),
         "{saved}"
     );
 }
@@ -73,8 +71,30 @@ fn a_zero_gap_keeps_a_heading_above_it() {
 #[test]
 fn a_note_directly_above_a_removed_key_goes_with_it() {
     let source =
-        "version = 1\n\n[labs]\nactivity = true\n# Trying this week.\nrecent_focus = true\n";
-    let saved = saved_after(source, |doc| doc.set_lab(LabFeature::RecentFocus, false));
+        "version = 1\n\n[labs]\nactivity = true\n# Trying this week.\nwindow_overlay = true\n";
+    let saved = saved_after(source, |doc| doc.set_lab(LabFeature::WindowOverlay, false));
     assert!(!saved.contains("# Trying this week."), "{saved}");
     assert!(saved.contains("activity = true"), "{saved}");
+}
+
+#[test]
+fn trackpad_swipe_threshold_writes_presets_and_omits_fifteen_default() {
+    use spaceman::swipe::SwipeThreshold;
+
+    let source = "# Trackpad notes.\n\nversion = 1\n";
+    let short = saved_after(source, |doc| {
+        doc.set_trackpad_swipe_threshold(SwipeThreshold::SHORT);
+    });
+    assert!(short.contains("trackpad_swipe_threshold = 6"), "{short}");
+    assert_eq!(
+        Config::parse(&short).unwrap().trackpad_swipe_threshold(),
+        SwipeThreshold::SHORT
+    );
+
+    let reset = saved_after(&short, |doc| {
+        doc.set_trackpad_swipe_threshold(SwipeThreshold::NORMAL);
+    });
+    assert!(!reset.contains("trackpad_swipe_threshold"), "{reset}");
+    assert!(!reset.contains("[settings]"), "{reset}");
+    assert!(reset.contains("# Trackpad notes."), "{reset}");
 }

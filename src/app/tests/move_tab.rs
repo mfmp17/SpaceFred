@@ -37,7 +37,7 @@ fn move_tab(
     rt: &mut WorkspaceRuntime<FakeBackend>,
     target: WorkspaceId,
     follow: bool,
-) -> Result<CycleStatus, String> {
+) -> Result<CycleStatus, WorkerError> {
     match rt.execute(
         WorkerCommand::Action(WorkerAction::MoveTab { target, follow }, outputs()),
         &AtomicBool::new(false),
@@ -710,4 +710,46 @@ fn move_tab_does_not_claim_unowned_window_when_cg_snapshot_fails() {
     assert_eq!(rt.workspaces.workspace_of(&stray), Some(WorkspaceId::ONE));
     assert_eq!(rt.workspaces.workspace_of(&source), Some(WorkspaceId::ONE));
     assert!(rt.workspaces.windows(WorkspaceId::TWO).is_empty());
+}
+
+#[test]
+fn move_tab_hand_back_restores_pinned_shown_focus_on_secondary() {
+    let sec_ws = WorkspaceId::for_pool(1, 1).unwrap();
+    let config = Config::parse("version = 1\n[settings]\nper_display_workspaces = true\n").unwrap();
+    for detached in [false, true] {
+        let (remaining, third) = (window(2), window(3));
+        let (mut rt, source) = tabbed_runtime(Some(FakeTabDetach::Silent), config.clone());
+        let cancelled = AtomicBool::new(false);
+
+        move_tab(&mut rt, sec_ws, true).unwrap();
+        let source_frame = rt.backend.frames[&source];
+        rt.backend
+            .frames
+            .insert(source.clone(), offset_frame(1150, 100));
+        rt.backend.open_window(&remaining, source_frame);
+        rt.cycle(outputs(), &cancelled).unwrap();
+        assert_eq!(rt.backend.focused.as_ref(), Some(&source));
+
+        // Pin the followed window on Secondary while moving history back to Main.
+        rt.toggle_pin(outputs(), &cancelled).unwrap();
+        rt.record_focused_workspace(WorkspaceId::ONE);
+        rt.focus.note_shown_focus(source.clone(), sec_ws);
+        assert!(rt.workspaces.is_pinned(&source));
+
+        rt.backend.tab_detach = detached.then(|| FakeTabDetach::TabGroup {
+            next: third.clone(),
+            moved_to: offset_frame(240, 240),
+        });
+        let status = move_tab(&mut rt, WorkspaceId::THREE, false).unwrap();
+        assert_eq!(rt.backend.focused.as_ref(), Some(&source));
+        assert_eq!(
+            rt.focus.live_shown_focus(),
+            Some(&(source.clone(), sec_ws)),
+            "detached={detached}: handing focus back to pin must restore Secondary shown_focus"
+        );
+        assert!(
+            !status.menu[0].bind_number_shortcuts && status.menu[1].bind_number_shortcuts,
+            "detached={detached}: menu shortcuts must stay on Secondary after hand-back"
+        );
+    }
 }

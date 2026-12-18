@@ -4,9 +4,10 @@
 //! survive an application relaunch or a reboot, so it cannot carry workspace
 //! ownership across one. This memory keys on the bundle identifier instead and
 //! records, per application, each managed window's workspace, tiling kind, last
-//! on-screen frame, and optional local `AXDocument` path and window title (stored
-//! strictly in mode-`0600` `window-memory.json`, never in logs, `spaceman doctor`,
-//! debug output, HUD output, fixtures, snapshots, or control responses).
+//! on-screen frame, tiled layout neighbors and split weights, and optional local
+//! `AXDocument` path and window title (stored strictly in mode-`0600`
+//! `window-memory.json`, never in logs, `spaceman doctor`, debug output, HUD
+//! output, fixtures, snapshots, or control responses).
 //!
 //! A relaunched application's new windows claim those placements in order:
 //! 1. Exact `AXDocument` match
@@ -27,6 +28,8 @@
 //! window on its own, and an invalid file is ignored rather than blocking
 //! recovery.
 
+mod fuzzy;
+
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
@@ -35,13 +38,19 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Rect, WorkspaceId};
+use crate::{Axis, Rect, WorkspaceId};
+pub use fuzzy::fuzzy_title_score;
+use fuzzy::{
+    clean_title_segments, fuzzy_segments_score, normalized_identity_title,
+    strip_common_chrome_segments,
+};
 
 /// Applications remembered at once; the least recently changed is evicted.
 pub const MAX_APPS: usize = 128;
 /// Windows remembered per application.
 pub const MAX_WINDOWS_PER_APP: usize = 32;
-const MAX_BUNDLE_ID_LEN: usize = 255;
+/// Maximum UTF-8 byte length stored for an application bundle identifier.
+pub const MAX_BUNDLE_ID_LEN: usize = 255;
 /// Maximum length (in Unicode scalar values) stored for a window's `AXDocument`.
 pub const MAX_DOCUMENT_LEN: usize = 1024;
 /// Maximum length (in Unicode scalar values) stored for a window's title.
@@ -49,35 +58,90 @@ pub const MAX_TITLE_LEN: usize = 512;
 /// Applications restore saved frames with small adjustments (title bars,
 /// display rounding), so a remembered frame matches within this tolerance.
 pub const FRAME_MATCH_TOLERANCE: i32 = 8;
-/// Minimum fuzzy title similarity score (on a 0..=1000 scale) to match in Tier 3.
-const FUZZY_MATCH_THRESHOLD: u32 = 500;
-/// Minimum token Dice score (on a 0..=1000 scale) to match without a shared
-/// leading or trailing project/site anchor segment. Strictly above `500` so
-/// two-token titles sharing only one token (e.g. `anomalyco/a` vs `anomalyco/b`
-/// or `Report (2024)` vs `Report (2023)`) do not pair unrelated windows.
-const NON_ANCHOR_DICE_THRESHOLD: u32 = 550;
+/// Maximum nested split depth stored in a [`RememberedTile`].
+pub const MAX_SPLIT_DEPTH: usize = 16;
+/// Maximum sibling branches stored on one side of a [`RememberedSplit`].
+pub const MAX_SPLIT_SIBLINGS: usize = 32;
+/// Maximum bundle identifiers stored in one [`RememberedBranch`].
+pub const MAX_BRANCH_BUNDLES: usize = 32;
+/// Full split scale in basis points (`10_000` = 100.00%).
+pub const SHARE_BPS_TOTAL: u16 = 10_000;
 
-/// Generic single-word tokens that never justify a fuzzy title match on their own.
-const GENERIC_TOKENS: &[&str] = &[
-    "blank",
-    "default",
-    "document",
-    "draft",
-    "file",
-    "folder",
-    "home",
-    "new",
-    "note",
-    "notes",
-    "page",
-    "preferences",
-    "settings",
-    "start",
-    "tab",
-    "untitled",
-    "welcome",
-    "window",
-];
+/// One sibling child branch in a [`RememberedSplit`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RememberedBranch {
+    pub share_bps: u16,
+    pub bundles: Vec<String>,
+}
+
+/// One ancestor split along the root-to-leaf path of a [`RememberedTile`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RememberedSplit {
+    pub axis: Axis,
+    pub share_bps: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<RememberedBranch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<RememberedBranch>,
+    /// Whether the split's axis was chosen automatically (Dwindle), so a
+    /// recalled split keeps re-orienting when its area expands. Older records
+    /// omit it and restore as manually set splits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_axis: bool,
+}
+
+/// Where a tiled window sat relative to its neighbors in its workspace's layout tree.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RememberedTile {
+    pub splits: Vec<RememberedSplit>,
+}
+
+impl RememberedTile {
+    fn validate(&self, bundle_id: &str) -> Result<(), String> {
+        if self.splits.is_empty() || self.splits.len() > MAX_SPLIT_DEPTH {
+            return Err(format!(
+                "window memory for {bundle_id} has an invalid tile split depth"
+            ));
+        }
+        for split in &self.splits {
+            if !(1..SHARE_BPS_TOTAL).contains(&split.share_bps) {
+                return Err(format!(
+                    "window memory for {bundle_id} has an out-of-range tile share"
+                ));
+            }
+            if (split.before.is_empty() && split.after.is_empty())
+                || split.before.len() > MAX_SPLIT_SIBLINGS
+                || split.after.len() > MAX_SPLIT_SIBLINGS
+            {
+                return Err(format!(
+                    "window memory for {bundle_id} has invalid tile siblings"
+                ));
+            }
+            for branch in split.before.iter().chain(&split.after) {
+                if !(1..SHARE_BPS_TOTAL).contains(&branch.share_bps) {
+                    return Err(format!(
+                        "window memory for {bundle_id} has an out-of-range sibling share"
+                    ));
+                }
+                if branch.bundles.is_empty() || branch.bundles.len() > MAX_BRANCH_BUNDLES {
+                    return Err(format!(
+                        "window memory for {bundle_id} has invalid sibling bundles"
+                    ));
+                }
+                if branch
+                    .bundles
+                    .iter()
+                    .any(|b| b.is_empty() || b.len() > MAX_BUNDLE_ID_LEN || b == "unknown")
+                {
+                    return Err(format!(
+                        "window memory for {bundle_id} has an invalid sibling bundle identifier"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RememberedWindow {
@@ -85,6 +149,8 @@ pub struct RememberedWindow {
     pub frame: Rect,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub floating: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile: Option<RememberedTile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,18 +163,21 @@ impl fmt::Debug for RememberedWindow {
             .field("workspace", &self.workspace)
             .field("frame", &self.frame)
             .field("floating", &self.floating)
+            .field("tile", &self.tile)
             .finish()
     }
 }
 
 impl RememberedWindow {
-    /// Whether two remembered placements occupy the same workspace, frame, and
-    /// floating state, ignoring document and title enrichment.
+    /// Whether two remembered placements occupy the same workspace, frame,
+    /// floating state, and layout tile placement, ignoring document and title
+    /// enrichment.
     #[must_use]
     pub fn same_placement(&self, other: &Self) -> bool {
         self.workspace == other.workspace
             && self.frame == other.frame
             && self.floating == other.floating
+            && self.tile == other.tile
     }
 
     /// Whether two remembered placements represent the same settled state for
@@ -122,7 +191,35 @@ impl RememberedWindow {
                 == normalized_identity_title(other.title.as_deref())
     }
 
+    /// Borrowed equivalent of [`Self::same_identity`] so steady-state cycles
+    /// can verify unchanged windows before allocating owned `String` fields.
+    #[must_use]
+    pub(crate) fn matches_borrowed(
+        &self,
+        workspace: WorkspaceId,
+        frame: Rect,
+        floating: bool,
+        tile: Option<&RememberedTile>,
+        document: Option<&str>,
+        title: Option<&str>,
+    ) -> bool {
+        self.workspace == workspace
+            && self.frame == frame
+            && self.floating == floating
+            && self.tile.as_ref() == tile
+            && self.document.as_deref() == document
+            && normalized_identity_title(self.title.as_deref()) == normalized_identity_title(title)
+    }
+
     fn normalize(&mut self) {
+        if self.floating
+            || self
+                .tile
+                .as_ref()
+                .is_some_and(|tile| tile.validate("normalized").is_err())
+        {
+            self.tile = None;
+        }
         self.document = self.document.as_deref().and_then(normalize_document);
         self.title = self.title.as_deref().and_then(normalize_title);
     }
@@ -159,13 +256,9 @@ pub(crate) fn normalized_exact_title(raw: Option<&str>) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_lowercase())
 }
 
-fn normalized_identity_title(raw: Option<&str>) -> Option<String> {
-    let cleaned = strip_unread_counters(raw?);
-    (!cleaned.is_empty()).then_some(cleaned)
-}
-
 /// Whether two slices of remembered windows share the same placements
-/// (workspace, frame, and floating state), ignoring document and title churn.
+/// (workspace, frame, floating state, and tile placement), ignoring document
+/// and title churn.
 #[must_use]
 pub fn same_placement_list(left: &[RememberedWindow], right: &[RememberedWindow]) -> bool {
     left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a.same_placement(b))
@@ -212,6 +305,14 @@ impl WindowMemory {
                 ));
             }
             for window in &app.windows {
+                if window.floating && window.tile.is_some() {
+                    return Err(format!(
+                        "window memory for {bundle_id} has tile metadata on a floating window"
+                    ));
+                }
+                if let Some(tile) = &window.tile {
+                    tile.validate(bundle_id)?;
+                }
                 if let Some(document) = &window.document
                     && (document.trim().is_empty() || document.chars().count() > MAX_DOCUMENT_LEN)
                 {
@@ -262,6 +363,11 @@ impl WindowMemory {
                 .returning
                 .iter()
                 .find(|candidate| !self.apps.contains_key(*candidate))
+                .or_else(|| {
+                    self.returning.iter().min_by_key(|candidate| {
+                        self.apps.get(*candidate).map_or(0, |app| app.updated_at)
+                    })
+                })
                 .cloned()
             else {
                 return false;
@@ -370,6 +476,18 @@ pub fn assign<K: Ord + Clone>(
     remembered: &[RememberedWindow],
     windows: &[WindowCandidate<'_, K>],
 ) -> Vec<(K, usize)> {
+    assign_with(remembered, windows, |_, _| true)
+}
+
+/// Like [`assign`], restricting each candidate to remembered placements that
+/// `allows` accepts (for example, keeping a `route` rule's chosen workspace
+/// while claiming a remembered placement on that same workspace).
+#[must_use]
+pub fn assign_with<K: Ord + Clone>(
+    remembered: &[RememberedWindow],
+    windows: &[WindowCandidate<'_, K>],
+    allows: impl Fn(&WindowCandidate<'_, K>, &RememberedWindow) -> bool,
+) -> Vec<(K, usize)> {
     let mut pending: Vec<WindowCandidate<'_, K>> = windows.to_vec();
     pending.sort_by(|left, right| left.id.cmp(&right.id));
     let mut claimed = vec![false; remembered.len()];
@@ -394,6 +512,7 @@ pub fn assign<K: Ord + Clone>(
         remembered,
         &mut claimed,
         &mut assignments,
+        &allows,
         |cand_idx, _, rem_idx, _| {
             let cand_doc = cand_docs[cand_idx].as_deref()?;
             let rem_doc = rem_docs[rem_idx].as_deref()?;
@@ -411,6 +530,7 @@ pub fn assign<K: Ord + Clone>(
         remembered,
         &mut claimed,
         &mut assignments,
+        &allows,
         |cand_idx, _, rem_idx, _| {
             let cand_title = cand_exact_titles[cand_idx].as_deref()?;
             let rem_title = rem_exact_titles[rem_idx].as_deref()?;
@@ -439,6 +559,7 @@ pub fn assign<K: Ord + Clone>(
             remembered,
             &mut claimed,
             &mut assignments,
+            &allows,
             |cand_idx, _, rem_idx, _| {
                 let left = cand_segs[cand_idx].as_deref()?;
                 let right = rem_segs[rem_idx].as_deref()?;
@@ -453,6 +574,7 @@ pub fn assign<K: Ord + Clone>(
         remembered,
         &mut claimed,
         &mut assignments,
+        &allows,
         |_, cand, _, entry| {
             entry
                 .frame
@@ -467,17 +589,23 @@ pub fn assign<K: Ord + Clone>(
         remembered,
         &mut claimed,
         &mut assignments,
+        &allows,
         |_, cand, _, entry| {
-            ((entry.frame.width - cand.frame.width).abs() <= FRAME_MATCH_TOLERANCE
-                && (entry.frame.height - cand.frame.height).abs() <= FRAME_MATCH_TOLERANCE)
+            entry
+                .frame
+                .size_approximately_equals(cand.frame, FRAME_MATCH_TOLERANCE)
                 .then_some(1)
         },
     );
 
     // Tier 6: creation order fallback.
     for candidate in pending {
-        let Some(index) = claimed.iter().position(|is_claimed| !is_claimed) else {
-            break;
+        let Some(index) = claimed
+            .iter()
+            .enumerate()
+            .position(|(idx, is_claimed)| !*is_claimed && allows(&candidate, &remembered[idx]))
+        else {
+            continue;
         };
         claimed[index] = true;
         assignments.push((candidate.id, index));
@@ -492,13 +620,14 @@ fn claim_best_pairs<'a, K: Clone>(
     remembered: &[RememberedWindow],
     claimed: &mut [bool],
     assignments: &mut Vec<(K, usize)>,
+    allows: &impl Fn(&WindowCandidate<'a, K>, &RememberedWindow) -> bool,
     score_pair: impl Fn(usize, &WindowCandidate<'a, K>, usize, &RememberedWindow) -> Option<u32>,
 ) -> Vec<WindowCandidate<'a, K>> {
     let mut matched_pending = vec![false; pending.len()];
     let mut pairs: Vec<(u32, u64, usize, usize)> = Vec::new();
     for (cand_idx, cand) in pending.iter().enumerate() {
         for (rem_idx, entry) in remembered.iter().enumerate() {
-            if claimed[rem_idx] {
+            if claimed[rem_idx] || !allows(cand, entry) {
                 continue;
             }
             if let Some(score) = score_pair(cand_idx, cand, rem_idx, entry) {
@@ -535,241 +664,6 @@ fn frame_distance(left: Rect, right: Rect) -> u64 {
         + u64::from(left.height.abs_diff(right.height))
 }
 
-/// Fuzzy similarity score between two raw titles on a 0..=1000 scale, or
-/// `None` when below [`FUZZY_MATCH_THRESHOLD`].
-#[must_use]
-pub fn fuzzy_title_score(left: &str, right: &str) -> Option<u32> {
-    let left_segs = clean_title_segments(left)?;
-    let right_segs = clean_title_segments(right)?;
-    fuzzy_segments_score(&left_segs, &right_segs)
-}
-
-fn clean_title_segments(raw: &str) -> Option<Vec<String>> {
-    let cleaned = strip_unread_counters(raw);
-    if cleaned.is_empty() {
-        return None;
-    }
-    let segments = split_title_segments(&cleaned);
-    (!segments.is_empty()).then_some(segments)
-}
-
-/// Lowercase `raw`, remove standalone parenthesized/bracketed unread counters
-/// like `(3)`, `(12)`, `(99+)`, `[2]`, and collapse whitespace.
-fn strip_unread_counters(raw: &str) -> String {
-    let lower = raw.to_lowercase();
-    let chars: Vec<char> = lower.chars().collect();
-    let mut out = String::with_capacity(lower.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '(' || ch == '[' {
-            let close = if ch == '(' { ')' } else { ']' };
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
-                let inner = &chars[i + 1..i + 1 + rel_end];
-                if is_unread_counter(inner) {
-                    out.push(' ');
-                    i += rel_end + 2;
-                    continue;
-                }
-            }
-        }
-        out.push(ch);
-        i += 1;
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn is_unread_counter(inner: &[char]) -> bool {
-    let trimmed: Vec<char> = inner
-        .iter()
-        .copied()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let digits = trimmed.strip_suffix(&['+']).unwrap_or(&trimmed);
-    (1..=3).contains(&digits.len()) && digits.iter().all(char::is_ascii_digit)
-}
-
-fn split_title_segments(cleaned: &str) -> Vec<String> {
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let chars: Vec<char> = cleaned.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        let is_sep = matches!(ch, '—' | '–' | '|' | '·')
-            || (ch == '-'
-                && i > 0
-                && i + 1 < chars.len()
-                && chars[i - 1].is_whitespace()
-                && chars[i + 1].is_whitespace());
-        if is_sep {
-            let trimmed = current.trim();
-            if !trimmed.is_empty() {
-                segments.push(trimmed.to_owned());
-            }
-            current.clear();
-        } else {
-            current.push(ch);
-        }
-        i += 1;
-    }
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        segments.push(trimmed.to_owned());
-    }
-    segments
-}
-
-/// Strip a shared leading or trailing app-chrome segment (such as
-/// `"google chrome"` or `"visual studio code"`) when at least 3 multi-segment
-/// titles are present and every one of them shares that exact leading or
-/// trailing segment. Single-segment titles (a utility window's bare
-/// `"Quick Help"`) cannot carry the chrome, so they neither block the strip
-/// nor are changed by it.
-fn strip_common_chrome_segments(
-    cand_segs: &mut [Option<Vec<String>>],
-    rem_segs: &mut [Option<Vec<String>>],
-) {
-    // The participants are fixed up front: once any of them is down to one
-    // segment, stripping stops, exactly as when every title participates.
-    let participants: Vec<bool> = cand_segs
-        .iter()
-        .chain(rem_segs.iter())
-        .map(|segs| segs.as_ref().is_some_and(|segs| segs.len() >= 2))
-        .collect();
-    if participants.iter().filter(|&&is_in| is_in).count() < 3 {
-        return;
-    }
-    loop {
-        let multi = || {
-            cand_segs
-                .iter()
-                .chain(rem_segs.iter())
-                .zip(&participants)
-                .filter_map(|(segs, &is_in)| is_in.then_some(segs.as_ref()).flatten())
-        };
-        if !multi().all(|segs| segs.len() >= 2) {
-            break;
-        }
-        let common_tail = {
-            let mut iter = multi();
-            let first = iter.next().and_then(|s| s.last()).cloned();
-            first.filter(|tail| iter.all(|segs| segs.last() == Some(tail)))
-        };
-        let common_head = {
-            let mut iter = multi();
-            let first = iter.next().and_then(|s| s.first()).cloned();
-            first.filter(|head| iter.all(|segs| segs.first() == Some(head)))
-        };
-        let strip_tail = common_tail.is_some();
-        if !strip_tail && common_head.is_none() {
-            break;
-        }
-        for (segs, &is_in) in cand_segs
-            .iter_mut()
-            .chain(rem_segs.iter_mut())
-            .zip(&participants)
-        {
-            let Some(segs) = segs.as_mut().filter(|_| is_in) else {
-                continue;
-            };
-            if strip_tail {
-                segs.pop();
-            } else {
-                segs.remove(0);
-            }
-        }
-    }
-}
-
-fn fuzzy_segments_score(left: &[String], right: &[String]) -> Option<u32> {
-    if left.is_empty() || right.is_empty() {
-        return None;
-    }
-    let left_tokens = tokenize_segments(left);
-    let right_tokens = tokenize_segments(right);
-    if left_tokens.is_empty() || right_tokens.is_empty() {
-        return None;
-    }
-
-    // Counter-stripped exact equality (e.g. "Inbox (4) - Gmail" vs "Inbox (3) - Gmail").
-    if left == right {
-        return has_non_generic_token(&left_tokens).then_some(1000);
-    }
-
-    let shared_tokens: Vec<&str> = left_tokens
-        .intersection(&right_tokens)
-        .map(String::as_str)
-        .collect();
-    if !shared_tokens
-        .iter()
-        .any(|token| is_non_generic_token(token))
-    {
-        return None;
-    }
-
-    let dice_millis =
-        u32::try_from((2_000 * shared_tokens.len()) / (left_tokens.len() + right_tokens.len()))
-            .unwrap_or(1000);
-
-    let mut best = if dice_millis >= NON_ANCHOR_DICE_THRESHOLD {
-        dice_millis
-    } else {
-        0
-    };
-
-    // Multi-segment titles sharing their leading or trailing project/site segment
-    // (e.g. "spaceman — Cargo.toml" vs "spaceman — main.rs").
-    if left.len() >= 2 && right.len() >= 2 {
-        let matched_anchor = if left.first() == right.first() {
-            left.first()
-        } else if left.last() == right.last() {
-            left.last()
-        } else {
-            None
-        };
-        if let Some(anchor) = matched_anchor {
-            let anchor_tokens = tokenize_str(anchor);
-            if has_non_generic_token(&anchor_tokens) {
-                let anchor_score = (FUZZY_MATCH_THRESHOLD + dice_millis / 2).min(999);
-                best = best.max(anchor_score);
-            }
-        }
-    }
-
-    (best >= FUZZY_MATCH_THRESHOLD).then_some(best)
-}
-
-fn tokenize_segments(segments: &[String]) -> BTreeSet<String> {
-    let mut tokens = BTreeSet::new();
-    for segment in segments {
-        tokens.extend(tokenize_str(segment));
-    }
-    tokens
-}
-
-fn tokenize_str(text: &str) -> BTreeSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|token| token.chars().count() >= 2)
-        .map(str::to_owned)
-        .collect()
-}
-
-fn has_non_generic_token(tokens: &BTreeSet<String>) -> bool {
-    tokens.iter().any(|token| is_non_generic_token(token))
-}
-
-fn is_non_generic_token(token: &str) -> bool {
-    !is_generic_token(token) && !token.chars().all(|c| c.is_ascii_digit())
-}
-
-fn is_generic_token(token: &str) -> bool {
-    GENERIC_TOKENS.binary_search(&token).is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -788,6 +682,7 @@ mod tests {
             workspace: WorkspaceId::new(workspace).unwrap(),
             frame: frame(x),
             floating: false,
+            tile: None,
             document: None,
             title: None,
         }
@@ -803,6 +698,7 @@ mod tests {
             workspace: WorkspaceId::new(workspace).unwrap(),
             frame: frame(x),
             floating: false,
+            tile: None,
             document: document.map(str::to_owned),
             title: title.map(str::to_owned),
         }
@@ -824,7 +720,11 @@ mod tests {
 
     #[test]
     fn generic_tokens_table_is_sorted() {
-        assert!(GENERIC_TOKENS.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            fuzzy::GENERIC_TOKENS
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
     }
 
     #[test]
@@ -982,6 +882,7 @@ mod tests {
             workspace: WorkspaceId::new(workspace).unwrap(),
             frame,
             floating: true,
+            tile: None,
             document: None,
             title: Some(title.to_owned()),
         };
@@ -1043,6 +944,7 @@ mod tests {
                 height,
             },
             floating: true,
+            tile: None,
             document: None,
             title: None,
         };
@@ -1197,7 +1099,7 @@ mod tests {
         restored.validate().unwrap();
         assert!(restored.returns("com.example.App"));
 
-        // Files written before returning marks, titles, or documents existed load unchanged.
+        // Files written before returning marks, tile layouts, titles, or documents existed load unchanged.
         let older: WindowMemory = serde_json::from_str(
             r#"{"apps":{"com.example.App":{"updated_at":1,"windows":[{"workspace":3,"frame":{"x":0,"y":0,"width":400,"height":300}}]}}}"#,
         )
@@ -1205,8 +1107,71 @@ mod tests {
         older.validate().unwrap();
         assert!(!older.returns("com.example.App"));
         let window = &older.get("com.example.App").unwrap().windows[0];
+        assert!(window.tile.is_none());
         assert!(window.document.is_none());
         assert!(window.title.is_none());
+    }
+
+    #[test]
+    fn tile_placement_round_trips_validates_and_legacy_files_without_tile_migrate_cleanly() {
+        let legacy_json = r#"{"apps":{"com.example.Main":{"updated_at":42,"windows":[{"workspace":1,"frame":{"x":0,"y":0,"width":1792,"height":1440}},{"workspace":2,"frame":{"x":100,"y":100,"width":600,"height":420},"floating":true,"title":"Scratchpad Note"}]},"com.example.Sidebar":{"updated_at":42,"windows":[{"workspace":1,"frame":{"x":1792,"y":0,"width":768,"height":1440}}]}}}"#;
+        let legacy: WindowMemory = serde_json::from_str(legacy_json).unwrap();
+        legacy.validate().unwrap();
+        assert!(
+            legacy.get("com.example.Main").unwrap().windows[0]
+                .tile
+                .is_none()
+        );
+        assert!(legacy.get("com.example.Main").unwrap().windows[1].floating);
+
+        let tile = RememberedTile {
+            splits: vec![RememberedSplit {
+                axis: Axis::Horizontal,
+                share_bps: 7_000,
+                before: Vec::new(),
+                after: vec![RememberedBranch {
+                    share_bps: 3_000,
+                    bundles: vec!["com.example.Sidebar".into()],
+                }],
+                auto_axis: false,
+            }],
+        };
+        let mut memory = WindowMemory::default();
+        assert!(memory.record(
+            "com.example.Main",
+            vec![RememberedWindow {
+                workspace: WorkspaceId::ONE,
+                frame: frame(0),
+                floating: false,
+                tile: Some(tile.clone()),
+                document: None,
+                title: None,
+            }],
+            99,
+        ));
+        let json = serde_json::to_string(&memory).unwrap();
+        let restored: WindowMemory = serde_json::from_str(&json).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored, memory);
+        assert_eq!(
+            restored.get("com.example.Main").unwrap().windows[0]
+                .tile
+                .as_ref(),
+            Some(&tile)
+        );
+
+        // Out-of-range share_bps or tile metadata on a floating window is rejected by validate().
+        let bad_bps: WindowMemory = serde_json::from_str(
+            r#"{"apps":{"com.example.Main":{"updated_at":1,"windows":[{"workspace":1,"frame":{"x":0,"y":0,"width":400,"height":300},"tile":{"splits":[{"axis":"horizontal","share_bps":10000,"after":[{"share_bps":3000,"bundles":["com.example.Sidebar"]}]}]}}]}}}"#,
+        )
+        .unwrap();
+        assert!(bad_bps.validate().is_err());
+
+        let float_with_tile: WindowMemory = serde_json::from_str(
+            r#"{"apps":{"com.example.Main":{"updated_at":1,"windows":[{"workspace":1,"frame":{"x":0,"y":0,"width":400,"height":300},"floating":true,"tile":{"splits":[{"axis":"horizontal","share_bps":5000,"after":[{"share_bps":5000,"bundles":["com.example.Sidebar"]}]}]}}]}}}"#,
+        )
+        .unwrap();
+        assert!(float_with_tile.validate().is_err());
     }
 
     #[test]
@@ -1222,6 +1187,7 @@ mod tests {
                     workspace: WorkspaceId::named('K').unwrap(),
                     frame: frame(10),
                     floating: true,
+                    tile: None,
                     document: Some(format!("  {secret_doc}  ")),
                     title: Some(format!("  {secret_title}  ")),
                 },
@@ -1278,5 +1244,122 @@ mod tests {
         let emoji = "😀".repeat(MAX_TITLE_LEN + 10);
         let normalized = normalize_title(&emoji).unwrap();
         assert_eq!(normalized.chars().count(), MAX_TITLE_LEN);
+    }
+
+    #[test]
+    fn size_only_matching_handles_extreme_dimensions_without_overflow() {
+        let remembered = [
+            RememberedWindow {
+                workspace: WorkspaceId::new(1).unwrap(),
+                frame: Rect {
+                    x: 0,
+                    y: 0,
+                    width: i32::MAX,
+                    height: i32::MAX,
+                },
+                floating: false,
+                tile: None,
+                document: None,
+                title: None,
+            },
+            RememberedWindow {
+                workspace: WorkspaceId::new(2).unwrap(),
+                frame: Rect {
+                    x: 0,
+                    y: 0,
+                    width: i32::MIN,
+                    height: i32::MIN,
+                },
+                floating: false,
+                tile: None,
+                document: None,
+                title: None,
+            },
+        ];
+        // Distinct x avoids Tier 4 (`Rect::approximately_equals`) and exercises Tier 5 directly.
+        let candidates = [
+            cand(
+                10,
+                Rect {
+                    x: 100,
+                    y: 0,
+                    width: i32::MIN + 4,
+                    height: i32::MIN + 4,
+                },
+                None,
+                None,
+            ),
+            cand(
+                20,
+                Rect {
+                    x: 100,
+                    y: 0,
+                    width: i32::MAX - 4,
+                    height: i32::MAX - 4,
+                },
+                None,
+                None,
+            ),
+        ];
+        let matched = assign(&remembered, &candidates);
+        assert_eq!(matched, vec![(10, 1), (20, 0)]);
+
+        // Identical (x, y) exercises Tier 4 (`Rect::approximately_equals`) against i32::MAX vs i32::MIN widths.
+        let same_origin = [
+            cand(
+                30,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: i32::MIN + 4,
+                    height: i32::MIN + 4,
+                },
+                None,
+                None,
+            ),
+            cand(
+                40,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: i32::MAX - 4,
+                    height: i32::MAX - 4,
+                },
+                None,
+                None,
+            ),
+        ];
+        assert_eq!(assign(&remembered, &same_origin), vec![(30, 1), (40, 0)]);
+    }
+
+    #[test]
+    fn mark_returning_evicts_oldest_updated_at_when_full_and_all_recorded() {
+        let mut memory = WindowMemory::default();
+        let placement = RememberedWindow {
+            workspace: WorkspaceId::ONE,
+            frame: Rect {
+                x: 10,
+                y: 20,
+                width: 400,
+                height: 300,
+            },
+            floating: false,
+            tile: None,
+            document: None,
+            title: None,
+        };
+        for i in 0..MAX_APPS {
+            let bundle = format!("com.example.app{i:03}");
+            // Give app007 the smallest timestamp so eviction proves updated_at order, not lexical.
+            let ts = if i == 7 { 1 } else { (i as u64) + 100 };
+            assert!(memory.record(&bundle, vec![placement.clone()], ts));
+            assert!(memory.mark_returning(&bundle));
+        }
+        assert!(memory.returns("com.example.app007"));
+        assert!(memory.mark_returning("com.example.fresh"));
+        assert!(memory.returns("com.example.fresh"));
+        assert!(!memory.returns("com.example.app007"));
+        assert_eq!(memory.returning.len(), MAX_APPS);
+        memory.validate().unwrap();
     }
 }

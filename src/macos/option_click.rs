@@ -7,8 +7,8 @@
 
 use std::{cell::RefCell, ffi::c_void, ptr::NonNull};
 
-use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2::{MainThreadMarker, rc::autoreleasepool};
+use objc2_app_kit::{NSApplication, NSRunningApplication, NSWorkspace};
 use objc2_core_foundation::{
     CFDictionary, CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
 };
@@ -106,8 +106,25 @@ struct OwnedHitWindow {
     layer: i64,
     alpha: f64,
     frame: Rect,
+    ignores_mouse_events: bool,
     owner_name: Option<String>,
     bundle_id: Option<String>,
+}
+
+/// Window numbers of Spaceman's own visible windows that currently accept mouse
+/// events (Settings, Setup Tour, and overlay panels whose pointer is inside a
+/// hit region such as a Window Overlay card). Runs on the main thread with zero
+/// Accessibility or WindowServer IPC.
+fn own_interactive_windows() -> Vec<u32> {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return Vec::new();
+    };
+    NSApplication::sharedApplication(mtm)
+        .windows()
+        .iter()
+        .filter(|window| window.isVisible() && !window.ignoresMouseEvents())
+        .filter_map(|window| u32::try_from(window.windowNumber()).ok())
+        .collect()
 }
 
 fn windows_containing(point: (i32, i32), self_pid: i32) -> Option<Vec<OwnedHitWindow>> {
@@ -115,6 +132,7 @@ fn windows_containing(point: (i32, i32), self_pid: i32) -> Option<Vec<OwnedHitWi
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
     )?;
+    let mut own_interactive: Option<Vec<u32>> = None;
     let mut windows = Vec::new();
     for entry in cf_array_items::<CFDictionary>(&list) {
         let Some(frame) = window_server_bounds(entry) else {
@@ -127,8 +145,14 @@ fn windows_containing(point: (i32, i32), self_pid: i32) -> Option<Vec<OwnedHitWi
         if alpha.is_nan() || alpha <= 0.0 {
             continue;
         }
-        let Some((owner_pid, _, layer)) = window_server_entry(entry) else {
+        let Some((owner_pid, window_id, layer)) = window_server_entry(entry) else {
             continue;
+        };
+        let ignores_mouse_events = if owner_pid == self_pid {
+            let interactive = own_interactive.get_or_insert_with(own_interactive_windows);
+            !interactive.contains(&window_id)
+        } else {
+            false
         };
         let owner_name = window_server_owner_name(entry);
         let bundle_id =
@@ -143,6 +167,7 @@ fn windows_containing(point: (i32, i32), self_pid: i32) -> Option<Vec<OwnedHitWi
             layer,
             alpha,
             frame,
+            ignores_mouse_events,
             owner_name,
             bundle_id,
         });
@@ -181,9 +206,7 @@ unsafe extern "C-unwind" fn tap_callback(
     autoreleasepool(|_| {
         let raw_point = CGEvent::location(Some(cg_event));
         let point = (raw_point.x.round() as i32, raw_point.y.round() as i32);
-        let menu_bar_strips = super::displays::outputs()
-            .map(|outputs| outputs.menu_bar_strips())
-            .unwrap_or_default();
+        let menu_bar_strips = super::displays::menu_bar_strips();
         if menu_bar_strips
             .iter()
             .any(|strip| strip.contains(point.0, point.1))
@@ -201,6 +224,7 @@ unsafe extern "C-unwind" fn tap_callback(
                 layer: window.layer,
                 alpha: window.alpha,
                 frame: window.frame,
+                ignores_mouse_events: window.ignores_mouse_events,
                 owner_name: window.owner_name.as_deref(),
                 bundle_id: window.bundle_id.as_deref(),
             })

@@ -88,13 +88,9 @@ impl Window {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModalWidth {
     /// A confirmation, a short list.
-    #[allow(dead_code)]
     Narrow = 460,
     /// A preview over one card of rows (Workspace HUD).
     Medium = 560,
-    /// Two columns, or a long reference list.
-    #[allow(dead_code)]
-    Wide = 640,
 }
 
 impl ModalWidth {

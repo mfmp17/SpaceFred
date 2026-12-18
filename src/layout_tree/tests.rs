@@ -6,6 +6,7 @@ use super::{Child, LayoutTree, MIN_TILE_EXTENT, Node};
 
 mod dwindle_close_open;
 mod dwindle_nested_manual_axis;
+mod recall;
 
 #[test]
 fn edge_insertion_after_resize_uses_the_destination_weight_scale() {
@@ -118,6 +119,12 @@ fn persisted_layout_validation_rejects_duplicate_leaves_and_zero_weights() {
     assert_eq!(
         nested_empty.validate(&slots).unwrap_err(),
         "layout contains an empty nested split"
+    );
+    let bare_leaf: LayoutTree =
+        serde_json::from_value(serde_json::json!({"root": {"Leaf": 1}})).unwrap();
+    assert_eq!(
+        bare_leaf.validate(&slots).unwrap_err(),
+        "layout root must be a split"
     );
     assert!(LayoutTree::default().validate(&[]).is_ok());
 }

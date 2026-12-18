@@ -6,10 +6,7 @@ use rune::motion_gate::{Run, Track};
 use crate::playground::reset_fixture;
 
 fn activity_lab() -> LabsConfig {
-    LabsConfig {
-        activity: true,
-        ..LabsConfig::default()
-    }
+    LabsConfig::from_fn(|feature| feature == LabFeature::Activity)
 }
 
 #[test]
@@ -70,7 +67,7 @@ fn command_shortcuts_skip_a_hidden_lab_pane() {
 fn the_labs_deep_link_opens_the_labs_pane() {
     assert_eq!(
         Pane::from_deep_link(spaceman::deep_link::DeepLinkPane::Labs),
-        Some(Pane::Labs)
+        Pane::Labs
     );
 }
 

@@ -4,10 +4,6 @@
 
 use super::super::*;
 
-fn ws(n: u8) -> WorkspaceId {
-    WorkspaceId::new(n).unwrap()
-}
-
 /// Windows of app `pid`.
 fn win(pid: i32, id: u32) -> crate::PhysicalWindowId {
     crate::PhysicalWindowId {

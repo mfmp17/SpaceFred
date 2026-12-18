@@ -56,7 +56,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
     }
 
     pub(super) fn journal_start(&mut self, restored_state: bool) {
-        let slots = WorkspaceId::all()
+        let slots = WorkspaceId::all_slots()
             .map(|workspace| {
                 self.workspaces
                     .engine(workspace)
@@ -138,15 +138,40 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
 
     /// Compare the model with the window server and journal what changed.
     pub(super) fn check_arrangement(&mut self, outputs: &macos::DisplayOutputs) {
+        // Behind the lock screen, while displays sleep, or while Mission Control,
+        // App Exposé, or a macOS Space slide is active, WindowServer reports scaled
+        // thumbnails or transition frames that Spaceman intentionally holds off on.
+        if self.backend.displays_asleep()
+            || self.backend.screen_locked()
+            || self.space_transition_until().is_some()
+        {
+            self.journal.tracker.clear_pending();
+            return;
+        }
         if self.journal.last_check.is_some_and(|checked| {
             self.backend.now().saturating_duration_since(checked) < JOURNAL_CHECK_INTERVAL
         }) {
+            return;
+        }
+        let mc_clear = self
+            .cycle_cues_cache
+            .as_ref()
+            .is_some_and(|cache| cache.mission_control_clear);
+        if !mc_clear && self.backend.mission_control_active(outputs) {
+            self.journal.tracker.clear_pending();
             return;
         }
         let Some(server_frames) = self.backend.window_server_frames() else {
             return;
         };
         let now = self.backend.now();
+        if self.journal.last_check.is_some_and(|checked| {
+            now.saturating_duration_since(checked) > crate::journal::ANOMALY_SETTLE
+        }) {
+            // An unchecked gap (such as sleep or a locked screen with no cycles)
+            // must not let a pre-gap transient fire immediately on the first wake check.
+            self.journal.tracker.clear_pending();
+        }
         self.journal.last_check = Some(now);
         let visible = self.visible_workspaces(outputs);
         let windows = self.arranged_windows(&server_frames);
@@ -198,7 +223,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 )
             });
         };
-        for workspace in WorkspaceId::all() {
+        for workspace in WorkspaceId::all_slots() {
             for window in self.workspaces.engine(workspace).bound_windows() {
                 push(&window, Some(workspace), WindowRole::Tiled);
             }
@@ -291,7 +316,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             let Some(frame) = server_frames.get(&tile.window.window_id).copied() else {
                 continue;
             };
-            if self.constrained[tile.workspace.index()].contains_key(&tile.window) {
+            if self.frame_state[tile.workspace.index()]
+                .constrained
+                .contains_key(&tile.window)
+            {
                 if !self.workspaces.deck(tile.workspace).is_monocle()
                     && let Some((_, arranged)) = windows.iter().find(|(id, _)| id == &tile.window)
                     && windows.iter().any(|(other, entry)| {

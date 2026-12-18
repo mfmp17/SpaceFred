@@ -4,7 +4,10 @@
 //! left on another macOS desktop (#768).
 use super::*;
 
-fn act(runtime: &mut WorkspaceRuntime<FakeBackend>, action: WorkerAction) -> Result<(), String> {
+fn act(
+    runtime: &mut WorkspaceRuntime<FakeBackend>,
+    action: WorkerAction,
+) -> Result<(), WorkerError> {
     match runtime.execute(
         WorkerCommand::Action(action, outputs()),
         &AtomicBool::new(false),
@@ -511,4 +514,156 @@ fn guarded_omitted_tile_schedules_prompt_close_recheck_until_window_leaves_scree
         1
     );
     assert_eq!(settled.close_recheck, None);
+}
+
+#[test]
+fn guard_omitted_windows_fails_open_when_onscreen_snapshot_is_none() {
+    let kept = window(10);
+    let missing = window(20);
+    let mut runtime = runtime(two_windows(10));
+    runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        runtime.workspaces.engine(WorkspaceId::ONE).bound_windows(),
+        vec![kept.clone(), missing.clone()]
+    );
+
+    runtime.backend.observation = Some(observation_for_windows(
+        "com.example.Test",
+        &kept,
+        &[(kept.clone(), frame(50))],
+    ));
+    runtime.backend.server_snapshot_unavailable = true;
+    let status = runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+
+    assert!(
+        status.close_recheck.is_some(),
+        "fail-open downgrade on unavailable on-screen snapshot must schedule a prompt close_recheck"
+    );
+    assert_eq!(
+        runtime.workspaces.workspace_of(&kept),
+        Some(WorkspaceId::ONE)
+    );
+    assert_eq!(
+        runtime.workspaces.workspace_of(&missing),
+        Some(WorkspaceId::ONE),
+        "unavailable on-screen snapshot must protect omitted bound tiles"
+    );
+
+    // When server_frames IS available and already dropped missing, onscreen=None must not fail open.
+    let mut obs = observation_for_windows("com.example.Test", &kept, &[(kept.clone(), frame(50))]);
+    let server_without_missing = HashMap::from([(kept.window_id, frame(50))]);
+    let mut recheck = None;
+    runtime.guard_omitted_windows(
+        WorkspaceId::ONE,
+        &mut obs,
+        Some(&server_without_missing),
+        None,
+        &mut recheck,
+    );
+    assert!(matches!(
+        obs.applications.as_slice(),
+        [crate::AppObservation::Complete { .. }]
+    ));
+    assert_eq!(recheck, None);
+
+    // A permanently failing window-server snapshot expires after OMISSION_SETTLE
+    // instead of looping every 75 ms forever.
+    runtime.backend.advance(crate::app::cycle::OMISSION_SETTLE);
+    let mut expired_obs =
+        observation_for_windows("com.example.Test", &kept, &[(kept.clone(), frame(50))]);
+    let mut expired_recheck = None;
+    runtime.guard_omitted_windows(
+        WorkspaceId::ONE,
+        &mut expired_obs,
+        None,
+        None,
+        &mut expired_recheck,
+    );
+    assert!(matches!(
+        expired_obs.applications.as_slice(),
+        [crate::AppObservation::Complete { .. }]
+    ));
+    assert_eq!(expired_recheck, None);
+}
+
+#[test]
+fn guard_omitted_windows_drops_settle_timer_on_park_and_keeps_restoring_tile() {
+    let win = window(10);
+    let mut backend = FakeBackend {
+        observation: Some(observation(&win, frame(50))),
+        focused: Some(win.clone()),
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(win.clone(), frame(50));
+    let mut runtime = runtime(backend);
+    runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+
+    // Omit win once so it acquires a settle entry, then switch away so it parks.
+    runtime.backend.observation = Some(observation_for_windows("com.example.Test", &win, &[]));
+    runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+    assert!(runtime.omitted_windows.contains_key(&win));
+
+    runtime
+        .switch_workspace(
+            WorkspaceId::TWO,
+            outputs(),
+            &AtomicBool::new(false),
+            crate::app::commands::CommandOrigin::Explicit,
+        )
+        .unwrap();
+    assert!(runtime.parked.contains_key(&win));
+    assert!(
+        !runtime.omitted_windows.contains_key(&win),
+        "write_park must clear stale omission settle timer immediately even with zero background cycles"
+    );
+
+    // A restoring tile on the active workspace keeps its omission timer across cycles
+    // so it does not loop re-inserting and logging "observation omitted" every cycle.
+    let now = runtime.backend.now();
+    runtime.parked.restore_written(&win, now);
+    assert!(runtime.parked.is_restoring(&win));
+    let started = now - Duration::from_millis(500);
+    runtime
+        .omitted_windows
+        .insert(win.clone(), crate::app::cycle::Omission::new(started));
+    // Guarding another display's workspace must not wipe `win`'s restoring settle entry.
+    let mut other_obs = observation_for_windows("com.example.Test", &win, &[]);
+    let onscreen = HashMap::from([(win.window_id, frame(50))]);
+    let mut recheck = None;
+    runtime.guard_omitted_windows(
+        WorkspaceId::SIX,
+        &mut other_obs,
+        Some(&onscreen),
+        Some(&onscreen),
+        &mut recheck,
+    );
+    assert!(
+        runtime.omitted_windows.contains_key(&win),
+        "another workspace's pass must preserve a restoring tile's omission entry"
+    );
+
+    let mut obs = observation_for_windows("com.example.Test", &win, &[]);
+    runtime.guard_omitted_windows(
+        WorkspaceId::ONE,
+        &mut obs,
+        Some(&onscreen),
+        Some(&onscreen),
+        &mut recheck,
+    );
+    assert!(runtime.omitted_windows.contains_key(&win));
+    // Advancing past OMISSION_SETTLE from `started` (1600ms + 500ms > 2000ms) retires it,
+    // proving the entry was preserved rather than evicted and reset to `now`.
+    runtime.backend.advance(Duration::from_millis(1600));
+    let mut obs = observation_for_windows("com.example.Test", &win, &[]);
+    runtime.guard_omitted_windows(
+        WorkspaceId::ONE,
+        &mut obs,
+        Some(&onscreen),
+        Some(&onscreen),
+        &mut recheck,
+    );
+    assert!(matches!(
+        obs.applications.as_slice(),
+        [crate::AppObservation::Complete { .. }]
+    ));
 }

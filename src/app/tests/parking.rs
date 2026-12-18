@@ -889,6 +889,54 @@ fn unowned_edge_window_is_cached_as_ignored_across_cycles() {
 }
 
 #[test]
+fn offscreen_surface_at_parking_spot_is_skipped_until_it_comes_onscreen() {
+    // Embedded XPC extension views (e.g. System Settings's Privacy & Security pane)
+    // ride off-screen alongside their parked host window, and windows on other Spaces
+    // are also ordered out. Neither should trigger rescue writes while off-screen, yet
+    // a real window that later comes on-screen at the parking spot must still be rescued.
+    let active = window(10);
+    let surface = window(99);
+    let outputs = outputs();
+    let tile = outputs.main().frame;
+    let edge = main_parked_frame(frame(50));
+
+    let mut backend = FakeBackend {
+        observation: Some(observation(&active, tile)),
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(active.clone(), tile);
+    backend.frames.insert(surface.clone(), edge);
+    backend.ordered_out.insert(surface.window_id);
+    let mut runtime = runtime(backend);
+    let cancelled = AtomicBool::new(false);
+
+    runtime.cycle(outputs.clone(), &cancelled).unwrap();
+
+    assert!(
+        !runtime.backend.calls.iter().any(|call| matches!(
+            call,
+            BackendCall::SetPosition(w, _) if w.window_id == surface.window_id
+        )),
+        "off-screen surface at a parking spot must not be moved"
+    );
+    assert!(
+        !runtime.unmovable_stale.is_ignored(surface.window_id),
+        "off-screen candidate must not be permanently cached as ignored"
+    );
+
+    // Once the window actually comes on-screen (e.g. switching to its Space), it is rescued.
+    runtime.backend.ordered_out.remove(&surface.window_id);
+    runtime.cycle(outputs, &cancelled).unwrap();
+    assert!(
+        runtime.backend.calls.iter().any(|call| matches!(
+            call,
+            BackendCall::SetPosition(w, _) if w.window_id == surface.window_id
+        )),
+        "window must be rescued once it becomes on-screen"
+    );
+}
+
+#[test]
 fn an_on_screen_window_an_ignore_rule_now_matches_is_released_instead_of_parked() {
     // Pause restored a hidden workspace's window and an `ignore` rule for it was loaded
     // before Resume: it stays where it is and leaves its workspace, while its sibling on the

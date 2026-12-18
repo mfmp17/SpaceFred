@@ -1,26 +1,21 @@
-//! `[labs] recent_focus` (#374): of several tiles bordering the focused one,
+//! Recent focus (#374): of several tiles bordering the focused one,
 //! directional focus goes to the most recently focused.
 
 use super::super::focus::FOCUS_SETTLE;
 use super::*;
 
-fn config(recent_focus: bool) -> Config {
-    Config::parse(&format!(
-        "version = 1\n[settings]\nlayout = \"columns\"\n[labs]\nrecent_focus = {recent_focus}\n"
-    ))
-    .unwrap()
+fn config() -> Config {
+    Config::parse("version = 1\n[settings]\nlayout = \"columns\"\n").unwrap()
 }
 
 /// `1 | (2 / 3)` on the main display, tile 2 focused.
-fn stacked_pair(
-    recent_focus: bool,
-) -> (WorkspaceRuntime<FakeBackend>, [crate::PhysicalWindowId; 3]) {
+fn stacked_pair() -> (WorkspaceRuntime<FakeBackend>, [crate::PhysicalWindowId; 3]) {
     let windows = [window(10), window(20), window(30)];
     let backend = FakeBackend {
         focused: Some(windows[1].clone()),
         ..FakeBackend::default()
     };
-    let mut runtime = runtime_with_config(backend, config(recent_focus));
+    let mut runtime = runtime_with_config(backend, config());
     for window in &windows {
         bind(&mut runtime, WorkspaceId::ONE, window);
     }
@@ -70,7 +65,7 @@ fn settle_on_third(runtime: &mut WorkspaceRuntime<FakeBackend>, third: &crate::P
 
 #[test]
 fn left_and_back_returns_to_the_lower_tile() {
-    let (mut runtime, [first, _, third]) = stacked_pair(true);
+    let (mut runtime, [first, _, third]) = stacked_pair();
     settle_on_third(&mut runtime, &third);
 
     focus(&mut runtime, Direction::Left);
@@ -87,7 +82,7 @@ fn left_and_back_returns_to_the_lower_tile() {
 
 #[test]
 fn quick_presses_return_before_the_new_focus_is_reported() {
-    let (mut runtime, [first, _, third]) = stacked_pair(true);
+    let (mut runtime, [first, _, third]) = stacked_pair();
     settle_on_third(&mut runtime, &third);
 
     focus(&mut runtime, Direction::Left);
@@ -114,7 +109,7 @@ fn quick_presses_return_before_the_new_focus_is_reported() {
 
 #[test]
 fn a_window_capped_short_of_its_tile_borders_only_what_it_reaches() {
-    let (mut runtime, [first, second, third]) = stacked_pair(true);
+    let (mut runtime, [first, second, third]) = stacked_pair();
     settle_on_third(&mut runtime, &third);
 
     focus(&mut runtime, Direction::Left);
@@ -135,23 +130,6 @@ fn a_window_capped_short_of_its_tile_borders_only_what_it_reaches() {
         ..frame(&first)
     };
     runtime.backend.server_frames.insert(first.clone(), capped);
-
-    assert_eq!(
-        debug_target(&mut runtime, Direction::Right),
-        Some(second.clone())
-    );
-    focus(&mut runtime, Direction::Right);
-    assert_eq!(runtime.backend.focused, Some(second));
-}
-
-#[test]
-fn with_the_lab_off_left_and_back_lands_on_the_upper_tile() {
-    let (mut runtime, [first, second, third]) = stacked_pair(false);
-    settle_on_third(&mut runtime, &third);
-
-    focus(&mut runtime, Direction::Left);
-    assert_eq!(runtime.backend.focused.as_ref(), Some(&first));
-    runtime.focus.age_request(FOCUS_SETTLE);
 
     assert_eq!(
         debug_target(&mut runtime, Direction::Right),

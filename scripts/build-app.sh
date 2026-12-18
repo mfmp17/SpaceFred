@@ -134,10 +134,12 @@ if [ -n "$unsigned" ]; then
   printf '%s\n' "$bundle"
   exit 0
 fi
-codesign --force --timestamp --options runtime --sign "$identity" \
-  "$bundle/Contents/MacOS/spaceman-agent"
+# Inside out: nested executables before the bundle that contains them, so
+# `codesign --verify --deep --strict` sees every architecture signed.
 codesign --force --timestamp --options runtime --sign "$identity" \
   "$bundle/Contents/MacOS/spaceman"
+codesign --force --timestamp --options runtime --sign "$identity" \
+  "$bundle/Contents/MacOS/spaceman-agent"
 codesign --force --timestamp --options runtime --sign "$identity" \
   --identifier one.frederico.spacefred \
   "$bundle"

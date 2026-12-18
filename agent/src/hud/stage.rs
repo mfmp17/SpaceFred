@@ -117,7 +117,7 @@ impl HudPreview {
 
 fn hud_workspace(number: u8, workspace: &DemoWorkspace) -> Option<UiHudWorkspace> {
     let count = workspace.apps.len() as i32;
-    let tiles = workspace
+    let tiles: Vec<UiHudTile> = workspace
         .apps
         .iter()
         .zip(0..)
@@ -127,9 +127,14 @@ fn hud_workspace(number: u8, workspace: &DemoWorkspace) -> Option<UiHudWorkspace
             bundle: Some((*bundle).to_owned()),
         })
         .collect();
+    let fullscreen = workspace.shape == Shape::Fullscreen;
+    let front_tile = fullscreen
+        .then(|| tiles.first().map(|tile| tile.key))
+        .flatten();
     Some(UiHudWorkspace {
         workspace: WorkspaceId::new(number).ok()?,
-        fullscreen: workspace.shape == Shape::Fullscreen,
+        fullscreen,
+        front_tile,
         tiles,
         floating: Vec::new(),
     })
@@ -194,12 +199,7 @@ pub fn stage(preview: &HudPreview, p: Paint, reduce_motion: bool) -> El {
             .find(|entry| entry.workspace == visible)
     });
     if let Some(entry) = visible {
-        let tiles = if entry.fullscreen {
-            &entry.tiles[..entry.tiles.len().min(1)]
-        } else {
-            &entry.tiles[..]
-        };
-        for tile in tiles {
+        for tile in shown_tiles(entry) {
             let frame = grow::scale_tile(tile.rect, PAD, inner_w, inner_h, 4.0, 12.0);
             windows = windows.child(stage_window(tile.key, frame, p));
         }
@@ -251,6 +251,14 @@ pub fn stage(preview: &HudPreview, p: Paint, reduce_motion: bool) -> El {
         .child(mock)
 }
 
+fn shown_tiles(entry: &UiHudWorkspace) -> Vec<&UiHudTile> {
+    if entry.fullscreen {
+        entry.front().into_iter().collect()
+    } else {
+        entry.tiles.iter().collect()
+    }
+}
+
 /// From the miniature's edge to the capsule resting on it.
 const MINIATURE_EDGE: f32 = 16.0;
 /// Around and between the miniature's windows: half on the display, half on each window.
@@ -286,7 +294,7 @@ pub fn miniature(
             .iter()
             .find(|entry| entry.workspace == visible)
     });
-    for tile in visible.map_or(&[][..], |entry| &entry.tiles[..]) {
+    for tile in visible.map(shown_tiles).into_iter().flatten() {
         let (x, y, w, h) = grow::scale_tile(
             tile.rect,
             MINIATURE_GAP,
@@ -530,4 +538,52 @@ pub(crate) const SCENES: &[Scene] = &[
 fn toast_scene(ui: &mut Ui, toast: UiHudToast) {
     reset_fixture(ui, Pane::Rules);
     ui.hud_preview = Some(HudPreview::toasting(toast));
+}
+
+#[cfg(test)]
+mod miniature_tests {
+    use super::*;
+
+    #[test]
+    fn shown_tiles_draws_only_front_tile_in_fullscreen_layout() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let mut entry = UiHudWorkspace {
+            workspace: WorkspaceId::ONE,
+            tiles: vec![
+                UiHudTile {
+                    key: 1,
+                    rect,
+                    bundle: None,
+                },
+                UiHudTile {
+                    key: 2,
+                    rect,
+                    bundle: None,
+                },
+            ],
+            front_tile: Some(2),
+            fullscreen: false,
+            floating: Vec::new(),
+        };
+        assert_eq!(
+            shown_tiles(&entry)
+                .iter()
+                .map(|t| t.key)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        entry.fullscreen = true;
+        assert_eq!(
+            shown_tiles(&entry)
+                .iter()
+                .map(|t| t.key)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+    }
 }

@@ -52,6 +52,8 @@ pub enum Press {
 pub const NEEDS_MODIFIER: &str = "Add ⌥, ⌃ or ⌘";
 pub const SHIFT_ALONE: &str = "⇧ alone isn't enough: add ⌥, ⌃ or ⌘";
 const UNSUPPORTED: &str = "That key can't be a shortcut";
+/// How long the saved checkmark stays beside a newly recorded shortcut before returning to idle.
+pub(crate) const SAVED_HOLD_SECS: f64 = 2.0;
 
 pub fn modifiers(mods: Mods) -> Modifiers {
     Modifiers {
@@ -351,6 +353,7 @@ pub fn begin(ui: &mut Ui, action: &'static str) {
         cancel(ui);
         return;
     }
+    ui.shortcut_saved_at = None;
     ui.shortcut_capture = Capture::Listening {
         action,
         held: Modifiers::default(),
@@ -360,10 +363,32 @@ pub fn begin(ui: &mut Ui, action: &'static str) {
 }
 
 pub fn cancel(ui: &mut Ui) {
-    if ui.shortcut_capture.listening().is_some() {
+    let listening = ui.shortcut_capture.listening().is_some();
+    if ui.shortcut_capture != Capture::Idle {
         ui.shortcut_capture = Capture::Idle;
+        ui.shortcut_saved_at = None;
+    }
+    if listening {
         tell_agent(ui, false);
     }
+}
+
+/// Expires the transient `Capture::Saved` checkmark after `SAVED_HOLD_SECS` on live windows.
+/// Fixture scenes keep `Capture::Saved` pinned so Playground stills stay deterministic.
+pub fn poll(ui: &mut Ui, clock: f64, tx: &mut rune::Tx) -> bool {
+    if ui.fixture || !matches!(ui.shortcut_capture, Capture::Saved { .. }) {
+        ui.shortcut_saved_at = None;
+        return false;
+    }
+    let started = *ui.shortcut_saved_at.get_or_insert(clock);
+    let remaining = SAVED_HOLD_SECS - (clock - started).max(0.0);
+    if remaining <= 0.0 {
+        ui.shortcut_capture = Capture::Idle;
+        ui.shortcut_saved_at = None;
+        return true;
+    }
+    tx.wake_after(std::time::Duration::from_secs_f64(remaining));
+    false
 }
 
 /// The recorder's physical input while it listens; everything else passes by.
@@ -389,6 +414,7 @@ pub fn on_input(ui: &mut Ui, event: &PhysicalInput) -> bool {
             mods,
             pressed: true,
             repeat: false,
+            ..
         } => {
             let outcome = press(key, mods, layout_character);
             record(ui, id, outcome);
@@ -467,6 +493,7 @@ fn record_with(
 fn save(ui: &mut Ui, id: &'static str, edit: impl FnOnce(&mut crate::rules::Doc)) {
     edit_shortcuts(ui, edit);
     let listening = ui.shortcut_capture.listening().is_some();
+    ui.shortcut_saved_at = None;
     ui.shortcut_capture = if ui.error.is_none() {
         Capture::Saved { action: id }
     } else {

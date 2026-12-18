@@ -56,6 +56,8 @@ const CHIPS_PER_ROW: usize = 4;
 const SLOP: f32 = 3.0;
 /// The dot a title rule's icon wears.
 const TITLE_DOT: f32 = 8.0;
+/// Tile hover "+" button footprint.
+const ADD_BTN: f32 = 22.0;
 /// Beside the map's first label: a rule is a default for new windows, never a fence.
 const OPTIONAL: &str = "Optional. Any window can move to any workspace";
 
@@ -479,7 +481,7 @@ impl MapView<'_> {
             .key("add")
             .role("button")
             .label("Add an app here")
-            .size(22.0, 22.0)
+            .size(ADD_BTN, ADD_BTN)
             .center()
             .radius(self.p.k.radius.sm)
             .hover(c.hover)
@@ -523,7 +525,10 @@ impl MapView<'_> {
                     &app.name,
                     METRICS.icon,
                 );
-                let label = if ruled.contains(&bundle_id) {
+                let label = if ruled
+                    .iter()
+                    .any(|id| spaceman::config::same_bundle_id(id, &bundle_id))
+                {
                     format!("{}…", app.name)
                 } else {
                     app.name.clone()

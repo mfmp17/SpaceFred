@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <url><loc>https://anoma.ly/spaceman/</loc></url>
+  <url><loc>https://anoma.ly/spaceman/</loc><lastmod>2026-12-07</lastmod></url>
+  <url><loc>https://anoma.ly/spaceman/changelog</loc><lastmod>2026-12-07</lastmod></url>
   <url><loc>https://anoma.ly/spaceman/vs-rectangle-pro</loc><lastmod>2026-11-28</lastmod></url>
   <url><loc>https://anoma.ly/spaceman/vs-magnet</loc><lastmod>2026-11-28</lastmod></url>
   <url><loc>https://anoma.ly/spaceman/vs-moom</loc><lastmod>2026-11-28</lastmod></url>

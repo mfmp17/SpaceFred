@@ -189,7 +189,7 @@ impl Chip {
             Kind::Empty => format!("Send to empty workspace {workspace}"),
         };
         let chip = el()
-            .key(format!("ws-{workspace}"))
+            .key(format!("ws-{}", workspace.unique_key()))
             .role("button")
             .label(label)
             .size(CHIP, CHIP)

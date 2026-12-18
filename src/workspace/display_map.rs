@@ -52,11 +52,16 @@ impl DisplayMap {
         lane: DisplaySelector,
         workspace: WorkspaceId,
     ) -> Option<WorkspaceId> {
+        if self.previous.get(&lane) == Some(&workspace) {
+            self.previous.remove(&lane);
+        }
         self.lanes.insert(lane, workspace)
     }
 
     pub(crate) fn remove_lane(&mut self, lane: &DisplaySelector) {
         self.lanes.remove(lane);
+        self.previous.remove(lane);
+        self.fronts.retain(|_, front| &front.lane != lane);
     }
 
     pub(crate) fn previous(&self, lane: &DisplaySelector) -> Option<WorkspaceId> {
@@ -70,11 +75,27 @@ impl DisplayMap {
     }
 
     pub(crate) fn set_previous(&mut self, lane: DisplaySelector, workspace: WorkspaceId) {
-        self.previous.insert(lane, workspace);
+        if self
+            .lanes
+            .get(&lane)
+            .is_some_and(|active| *active != workspace)
+        {
+            self.previous.insert(lane, workspace);
+        }
     }
 
     pub(crate) fn remove_previous(&mut self, lane: &DisplaySelector) {
         self.previous.remove(lane);
+    }
+
+    pub(crate) fn retain_previous(
+        &mut self,
+        mut keep: impl FnMut(&DisplaySelector, WorkspaceId) -> bool,
+    ) {
+        let lanes = &self.lanes;
+        self.previous.retain(|lane, workspace| {
+            lanes.get(lane).is_some_and(|active| active != workspace) && keep(lane, *workspace)
+        });
     }
 
     /// The display brought the lane forward just now.

@@ -27,7 +27,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         &mut self,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let window = self
             .current_focus()
             .ok_or("Focused window is unavailable")?;
@@ -40,7 +40,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         window: crate::PhysicalWindowId,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         if u32::try_from(window.app.pid).is_ok_and(|pid| pid == std::process::id()) {
             // Spaceman's own Settings or setup window is never managed: nothing to float.
             return Ok(self.status(0, &outputs));
@@ -49,17 +49,39 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             // A window observed for the first time may not be bound yet.
             self.cycle(outputs.clone(), cancelled)?;
         }
-        let workspace = self
+        let home = self
             .workspaces
             .workspace_of_any(&window)
             .ok_or("Focused window is not managed by SpaceFred")?;
+        let was_pinned = self.workspaces.is_pinned(&window);
+        // A pin shows on whichever workspace its display shows, which need not be its home, so
+        // toggling float tiles it onto that visible workspace instead of rejecting it as inactive.
+        let workspace = if was_pinned {
+            let visible = self.visible_workspaces(&outputs);
+            self.shown_workspace_for(&window, &visible, &outputs)
+                .ok_or("Focused window is not on an active workspace")?
+                .workspace
+        } else {
+            home
+        };
         if !self.is_visible(workspace, &outputs) {
             return Err("Focused window is not on an active workspace".into());
         }
+        self.ensure_managed_workspace(workspace)?;
         if self.workspaces.workspace_of(&window).is_some() {
             self.float_window(window, workspace, outputs, cancelled)
         } else {
-            self.tile_window(window, workspace, outputs, cancelled)
+            let focused = was_pinned && self.current_focus().as_ref() == Some(&window);
+            let mut status =
+                self.tile_window(window.clone(), workspace, outputs.clone(), cancelled)?;
+            if focused {
+                self.record_focused_workspace(workspace);
+                self.focus.note_shown_focus(window, workspace);
+                let hud = status.hud.take();
+                status = self.status(status.failed, &outputs);
+                status.hud = hud;
+            }
+            Ok(status)
         }
     }
 
@@ -69,7 +91,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         workspace: WorkspaceId,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let settings = self.layout_settings(output_for(&self.workspaces, workspace, &outputs));
         let target = self.float_target(&window, settings.usable());
         // Detach from the tiles first so the remaining windows re-fill its
@@ -124,7 +146,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         workspace: WorkspaceId,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         if let Some(reason) = self.keeps_floating(&window, &outputs) {
             return Err(reason.into());
         }
@@ -170,7 +192,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         workspace: WorkspaceId,
         outputs: &macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         // Remember where the float sat, so the next Toggle Float restores it
         // instead of lifting it centered again.
         if self.workspaces.floating_workspace_of(&window).is_some()
@@ -203,7 +225,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // A restore still awaiting confirmation (a summon that has not landed) keeps its
         // recovery frame: make that the tile, not the frame it floated at.
         if self.parked.contains_key(&window)
-            && let Some(tile_frame) = self.applied[workspace.index()]
+            && let Some(tile_frame) = self.frame_state[workspace.index()]
+                .applied
                 .get(&window)
                 .map(|applied| applied.target)
                 .or_else(|| self.backend.frame(&window).ok())

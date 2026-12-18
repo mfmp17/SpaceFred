@@ -50,10 +50,76 @@ impl Rule {
     }
 }
 
+mod cached_doc {
+    use std::ops::{Deref, DerefMut};
+    use std::sync::Mutex;
+
+    use spaceman::shortcuts::Shortcuts;
+    use toml_edit::DocumentMut;
+
+    pub(super) struct CachedDoc {
+        doc: DocumentMut,
+        shortcuts: Mutex<Option<Shortcuts>>,
+    }
+
+    impl Clone for CachedDoc {
+        fn clone(&self) -> Self {
+            let cached = self.shortcuts.lock().ok().and_then(|guard| guard.clone());
+            Self {
+                doc: self.doc.clone(),
+                shortcuts: Mutex::new(cached),
+            }
+        }
+    }
+
+    impl CachedDoc {
+        pub(super) fn new(doc: DocumentMut, shortcuts: Option<Shortcuts>) -> Self {
+            Self {
+                doc,
+                shortcuts: Mutex::new(shortcuts),
+            }
+        }
+
+        pub(super) fn shortcuts(&self) -> Shortcuts {
+            if let Ok(guard) = self.shortcuts.lock()
+                && let Some(cached) = guard.as_ref()
+            {
+                return cached.clone();
+            }
+            let parsed = spaceman::config::Config::parse(&self.doc.to_string())
+                .map(|config| config.shortcuts().clone())
+                .unwrap_or_default();
+            if let Ok(mut guard) = self.shortcuts.lock() {
+                *guard = Some(parsed.clone());
+            }
+            parsed
+        }
+    }
+
+    impl Deref for CachedDoc {
+        type Target = DocumentMut;
+
+        fn deref(&self) -> &DocumentMut {
+            &self.doc
+        }
+    }
+
+    impl DerefMut for CachedDoc {
+        fn deref_mut(&mut self) -> &mut DocumentMut {
+            if let Ok(mut guard) = self.shortcuts.lock() {
+                *guard = None;
+            }
+            &mut self.doc
+        }
+    }
+}
+
+use cached_doc::CachedDoc;
+
 #[derive(Clone)]
 pub struct Doc {
     path: Option<PathBuf>,
-    doc: DocumentMut,
+    doc: CachedDoc,
     /// Why the file couldn't be read, while it can't; saving is refused until it can.
     pub error: Option<String>,
     /// True when an external config change arrived while a drag deferred reloading.
@@ -81,12 +147,18 @@ impl Doc {
 
     pub fn parse(source: &str) -> Doc {
         match source.parse::<DocumentMut>() {
-            Ok(doc) => Doc {
-                path: None,
-                doc,
-                error: spaceman::config::Config::parse(source).err(),
-                pending_reload: false,
-            },
+            Ok(doc) => {
+                let (shortcuts, error) = match spaceman::config::Config::parse(source) {
+                    Ok(config) => (Some(config.shortcuts().clone()), None),
+                    Err(error) => (Some(spaceman::shortcuts::Shortcuts::default()), Some(error)),
+                };
+                Doc {
+                    path: None,
+                    doc: CachedDoc::new(doc, shortcuts),
+                    error,
+                    pending_reload: false,
+                }
+            }
             Err(error) => Doc::broken(None, error.to_string()),
         }
     }
@@ -94,7 +166,10 @@ impl Doc {
     fn broken(path: Option<PathBuf>, error: String) -> Doc {
         Doc {
             path,
-            doc: DocumentMut::new(),
+            doc: CachedDoc::new(
+                DocumentMut::new(),
+                Some(spaceman::shortcuts::Shortcuts::default()),
+            ),
             error: Some(error),
             pending_reload: false,
         }
@@ -221,7 +296,13 @@ impl Doc {
     pub fn app_place(&self, bundle_id: &str) -> Option<Place> {
         self.rules()
             .into_iter()
-            .find(|rule| rule.app_wide() && rule.bundle_id.as_deref() == Some(bundle_id))
+            .find(|rule| {
+                rule.app_wide()
+                    && rule
+                        .bundle_id
+                        .as_deref()
+                        .is_some_and(|id| spaceman::config::same_bundle_id(id, bundle_id))
+            })
             .map(|rule| rule.place)
     }
 
@@ -230,166 +311,19 @@ impl Doc {
         let existing = self
             .rules()
             .into_iter()
-            .find(|rule| rule.app_wide() && rule.bundle_id.as_deref() == Some(bundle_id))
+            .find(|rule| {
+                rule.app_wide()
+                    && rule
+                        .bundle_id
+                        .as_deref()
+                        .is_some_and(|id| spaceman::config::same_bundle_id(id, bundle_id))
+            })
             .map(|rule| rule.index);
         match (existing, place) {
             (Some(index), Some(place)) => self.place(index, place),
             (Some(index), None) => self.remove(index),
             (None, Some(place)) => self.add(bundle_id, place),
             (None, None) => {}
-        }
-    }
-
-    /// The display a workspace asks for in `[[workspaces]]` or `workspaces = [...]`, if it names one.
-    pub fn monitor(&self, workspace: WorkspaceId) -> Option<String> {
-        match self.doc.get("workspaces")? {
-            Item::ArrayOfTables(tables) => tables
-                .iter()
-                .find(|table| table_workspace(*table) == Some(workspace))
-                .and_then(|table| string(table, "monitor")),
-            Item::Value(Value::Array(entries)) => entries
-                .iter()
-                .filter_map(Value::as_inline_table)
-                .find(|table| table_workspace(*table) == Some(workspace))
-                .and_then(|table| string(table, "monitor")),
-            _ => None,
-        }
-    }
-
-    /// Named workspaces (`A`–`Z`) enabled by `[[rules]]` or `[[workspaces]]` in this file.
-    pub fn named_workspaces(&self) -> Vec<WorkspaceId> {
-        self.workspaces_with_referenced(std::iter::empty())
-            .into_iter()
-            .filter(|workspace| workspace.letter().is_some())
-            .collect()
-    }
-
-    /// `defaults`, followed by any other workspaces referenced in `[[rules]]` or `[[workspaces]]`.
-    pub fn workspaces_with_referenced(
-        &self,
-        defaults: impl IntoIterator<Item = WorkspaceId>,
-    ) -> Vec<WorkspaceId> {
-        let mut out: Vec<WorkspaceId> = defaults.into_iter().collect();
-        let mut extra: Vec<WorkspaceId> = self
-            .rules()
-            .into_iter()
-            .filter_map(|rule| match rule.place {
-                Place::Workspace(workspace) => Some(workspace),
-                Place::Float | Place::Pin | Place::Tile | Place::Ignore => None,
-            })
-            .chain(WorkspaceId::all().filter(|workspace| self.monitor(*workspace).is_some()))
-            .collect();
-        extra.sort();
-        for workspace in extra {
-            if !out.contains(&workspace) {
-                out.push(workspace);
-            }
-        }
-        out
-    }
-
-    fn has_workspace_route(&self, workspace: WorkspaceId) -> bool {
-        self.rules()
-            .into_iter()
-            .any(|rule| rule.place == Place::Workspace(workspace))
-    }
-
-    /// Sets the display a workspace asks for; `None` clears the override back to the default,
-    /// retaining a solely declared named workspace on `"main"` so it stays enabled.
-    pub fn set_monitor(&mut self, workspace: WorkspaceId, monitor: Option<&str>) {
-        let keep_named = workspace.letter().is_some() && !self.has_workspace_route(workspace);
-        if let Some(Item::Value(Value::Array(entries))) = self.doc.get_mut("workspaces") {
-            let found = entries.iter().position(|item| {
-                item.as_inline_table()
-                    .and_then(|table| table_workspace(table))
-                    == Some(workspace)
-            });
-            let remove_index = match (found, monitor) {
-                (Some(index), Some(monitor)) => {
-                    if let Some(table) = entries.get_mut(index).and_then(Value::as_inline_table_mut)
-                    {
-                        table.insert("monitor", Value::from(monitor));
-                    }
-                    None
-                }
-                (Some(index), None) if keep_named => {
-                    if let Some(table) = entries.get_mut(index).and_then(Value::as_inline_table_mut)
-                    {
-                        table.insert("monitor", Value::from("main"));
-                    }
-                    None
-                }
-                (Some(index), None) => Some(index),
-                (None, Some(monitor)) => {
-                    let mut table = InlineTable::new();
-                    TableLike::insert(&mut table, "workspace", workspace_value(workspace));
-                    table.insert("monitor", Value::from(monitor));
-                    push_inline_table(entries, table);
-                    None
-                }
-                (None, None) => None,
-            };
-            if let Some(index) = remove_index {
-                self.remove_entry("workspaces", index);
-            } else if let Some(Item::Value(Value::Array(entries))) = self.doc.get("workspaces")
-                && entries.is_empty()
-            {
-                self.doc.remove("workspaces");
-            }
-            return;
-        }
-        if monitor.is_none()
-            && !self
-                .doc
-                .get("workspaces")
-                .is_some_and(Item::is_array_of_tables)
-        {
-            return;
-        }
-        if !self
-            .doc
-            .get("workspaces")
-            .is_some_and(Item::is_array_of_tables)
-        {
-            self.doc.remove("workspaces");
-            self.doc
-                .insert("workspaces", Item::ArrayOfTables(ArrayOfTables::new()));
-        }
-        let Some(Item::ArrayOfTables(tables)) = self.doc.get_mut("workspaces") else {
-            return;
-        };
-        let found = tables
-            .iter()
-            .position(|table| table_workspace(table) == Some(workspace));
-        let remove_index = match (found, monitor) {
-            (Some(index), Some(monitor)) => {
-                if let Some(table) = tables.get_mut(index) {
-                    set_table_item(table, "monitor", value(monitor));
-                }
-                None
-            }
-            (Some(index), None) if keep_named => {
-                if let Some(table) = tables.get_mut(index) {
-                    set_table_item(table, "monitor", value("main"));
-                }
-                None
-            }
-            (Some(index), None) => Some(index),
-            (None, Some(monitor)) => {
-                let mut table = Table::new();
-                table.insert("workspace", workspace_value(workspace));
-                table.insert("monitor", value(monitor));
-                tables.push(table);
-                None
-            }
-            (None, None) => None,
-        };
-        if let Some(index) = remove_index {
-            self.remove_entry("workspaces", index);
-        } else if let Some(Item::ArrayOfTables(tables)) = self.doc.get("workspaces")
-            && tables.is_empty()
-        {
-            self.doc.remove("workspaces");
         }
     }
 
@@ -582,6 +516,7 @@ mod shortcuts;
 mod spacing;
 #[cfg(test)]
 mod tests;
+mod workspaces;
 
 /// Updates an existing key in place so its key comment decor and value
 /// spacing/trailing comments are preserved across Settings edits.

@@ -110,7 +110,7 @@ impl Config {
                     .matcher
                     .bundle_id
                     .as_deref()
-                    .is_none_or(|value| value == bundle_id)
+                    .is_none_or(|value| super::same_bundle_id(value, bundle_id))
         })
     }
 }

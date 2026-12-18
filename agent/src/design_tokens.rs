@@ -29,6 +29,10 @@ fn checked(path: &str) -> bool {
     let drawn = path.starts_with("src/onboarding")
         || path.starts_with("src/hud")
         || path.starts_with("src/window_overlay")
+        || path.starts_with("src/drag_overlay")
+        || path.starts_with("src/focus_overlay")
+        || path.starts_with("src/ghost_overlay")
+        || path == "src/overlay.rs"
         || path.starts_with("src/switcher")
         || path == "src/panes/layout/preview.rs"
         || path == "src/playground.rs";
@@ -64,20 +68,91 @@ fn code_lines(text: &str) -> Vec<&str> {
                 None => break,
             }
         }
-        code.push(line.split("//").next().unwrap_or(""));
+        code.push(strip_line_comment(line));
         index += 1;
     }
     code
+}
+
+fn skip_quoted(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index = (index + 2).min(bytes.len()),
+            b'"' => return index + 1,
+            _ => index += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn skip_raw_string(bytes: &[u8], mut index: usize, hashes: usize) -> usize {
+    while index < bytes.len() {
+        if bytes[index] == b'"'
+            && bytes
+                .get(index + 1..index + 1 + hashes)
+                .is_some_and(|tail| tail.iter().all(|&byte| byte == b'#'))
+        {
+            return index + 1 + hashes;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+/// Returns `line` up to the first `//` line comment outside string or character literals.
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => return &line[..i],
+            b'b' if bytes.get(i + 1) == Some(&b'"') && (i == 0 || !ident(bytes[i - 1])) => {
+                i = skip_quoted(bytes, i + 2);
+            }
+            b'r' | b'b' if i == 0 || !ident(bytes[i - 1]) => {
+                let start = if bytes[i] == b'r' {
+                    i + 1
+                } else if bytes.get(i + 1) == Some(&b'r') {
+                    i + 2
+                } else {
+                    i += 1;
+                    continue;
+                };
+                let mut hashes = 0;
+                while bytes.get(start + hashes) == Some(&b'#') {
+                    hashes += 1;
+                }
+                if bytes.get(start + hashes) == Some(&b'"') {
+                    i = skip_raw_string(bytes, start + hashes + 1, hashes);
+                } else {
+                    i += 1;
+                }
+            }
+            b'"' => i = skip_quoted(bytes, i + 1),
+            b'\'' => {
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    i = (i + 3).min(bytes.len());
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                    }
+                } else if bytes.get(i + 2) == Some(&b'\'') {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    line
 }
 
 fn ident(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// `4.0)` → 4.0; anything but a lone number before the closing parenthesis → None.
-fn lone_number(after_paren: &str) -> Option<f64> {
-    let end = after_paren.find(')')?;
-    let arg = after_paren[..end].trim();
+fn parse_number(arg: &str) -> Option<f64> {
+    let arg = arg.trim();
     if arg.is_empty()
         || !arg
             .bytes()
@@ -86,6 +161,19 @@ fn lone_number(after_paren: &str) -> Option<f64> {
         return None;
     }
     arg.replace('_', "").parse().ok()
+}
+
+/// `4.0)` → 4.0; anything but a lone number before the closing parenthesis → None.
+fn lone_number(after_paren: &str) -> Option<f64> {
+    let end = after_paren.find(')')?;
+    parse_number(&after_paren[..end])
+}
+
+/// `22.0, 22.0)` → Some((22.0, 22.0)); two plain numeric literals before `)`.
+fn number_pair(after_paren: &str) -> Option<(f64, f64)> {
+    let end = after_paren.find(')')?;
+    let (a, b) = after_paren[..end].split_once(',')?;
+    Some((parse_number(a)?, parse_number(b)?))
 }
 
 fn whole_word(code: &str, word: &str) -> usize {
@@ -143,6 +231,15 @@ fn violations(path: &str, text: &str) -> usize {
                 + usize::from(round)
                 + usize::from(row_height)
                 + usize::from(row_padding);
+        }
+        if !tokens {
+            for (pos, _) in code.match_indices(".size(") {
+                if let Some((w, h)) = number_pair(&code[pos + 6..])
+                    && (w > 0.0 || h > 0.0)
+                {
+                    count += 1;
+                }
+            }
         }
     }
     count
@@ -275,21 +372,23 @@ fn view(p: Paint) -> El {
         .px(METRICS.gutter) // a token
         .py(8.0)
         .min_h(44.0)
+        .size(22.0, 22.0)
         .radius(6.0)
         .text_style(p.k.ty.ui)
         .child(Dialog::new())
         .child(text(\"x\").style(TextStyle::new(12.0, 400.0)))
 }
 ";
-    // gap, radius, min_h, .k.ty., Dialog and TextStyle::new anywhere; py only in a file of rows.
-    assert_eq!(violations("src/view.rs", sample), 6);
-    assert_eq!(violations("src/panes/general.rs", sample), 7);
+    // gap, radius, min_h, size, .k.ty., Dialog and TextStyle::new anywhere; py only in a file of rows.
+    assert_eq!(violations("src/view.rs", sample), 7);
+    assert_eq!(violations("src/panes/general.rs", sample), 8);
     // The token files may name the ramp and set row heights; a one-off is still a one-off.
     assert_eq!(violations("src/controls.rs", sample), 2);
     assert_eq!(violations("src/controls/keycaps.rs", sample), 2);
     for skipped in [
         "src/onboarding/desk.rs",
         "src/hud/pill.rs",
+        "src/ghost_overlay.rs",
         "src/switcher/cards.rs",
         "src/playground.rs",
         "src/panes/layout/preview.rs",
@@ -333,4 +432,17 @@ fn ceilings_only_go_down() {
     assert!(tightened(&counts, &BTreeMap::new()).is_err());
     let text = tightened(&counts, &loose).expect("lowering is allowed");
     assert_eq!(parse_ceilings(&text), exact);
+}
+
+#[test]
+fn double_slash_inside_string_literals_does_not_hide_trailing_violations() {
+    let sample = r##"
+fn view() -> El {
+    let _url = "https://example.com"; row().gap(10.0) // .gap(11.0)
+    let _raw = r#"spaceman://settings/rules"#; row().radius(6.0)
+    let _escaped = "a\"//b"; row().gap(13.0)
+    let _quote_char = '"'; // .gap(15.0)
+}
+"##;
+    assert_eq!(violations("src/view.rs", sample), 3);
 }

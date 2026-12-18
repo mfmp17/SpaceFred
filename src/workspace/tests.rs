@@ -694,3 +694,290 @@ fn pinned_floats_do_not_place_their_app_on_a_workspace() {
         Some(WorkspaceId::SIX)
     );
 }
+
+#[test]
+fn per_display_workspace_pools_format_and_persist_cleanly() {
+    for pool in 0..=WorkspaceId::EXTRA_DISPLAY_POOLS {
+        for n in 1..=10u8 {
+            let ws = WorkspaceId::for_pool(pool, n).unwrap();
+            assert_eq!(ws.pool(), Some(pool));
+            assert_eq!(ws.number(), Some(n));
+            assert_eq!(ws.letter(), None);
+            assert_eq!(ws.canonical(), WorkspaceId::new(n).unwrap());
+            assert_eq!(ws.to_string(), n.to_string());
+        }
+    }
+    let named = WorkspaceId::named('D').unwrap();
+    assert_eq!(named.pool(), None);
+    assert_eq!(named.canonical(), named);
+
+    // Default mode emits no display_pools key (100% byte-for-byte compatible).
+    let default_json = serde_json::to_string(&Workspaces::default().state()).unwrap();
+    assert!(!default_json.contains("display_pools"), "{default_json}");
+
+    // Per-display mode persists extra display pools and validates cleanly.
+    let mut workspaces = Workspaces::default();
+    workspaces.set_per_display(true);
+    let ext = DisplaySelector::Preferred("ext-uuid".into());
+    workspaces.upgrade_pool_selector(1, &DisplaySelector::Secondary, ext.clone());
+    let main_win = window(101);
+    let ext_win = window(202);
+    let ext_float = window(203);
+    workspaces.engine_mut(WorkspaceId::TWO).insert_slot(Slot {
+        id: SlotId(1),
+        binding: BindingState::Bound(main_win.clone()),
+    });
+    let ext_ws2 = WorkspaceId::for_pool(1, 2).unwrap();
+    let ext_ws4 = WorkspaceId::for_pool(1, 4).unwrap();
+    workspaces.engine_mut(ext_ws2).insert_slot(Slot {
+        id: SlotId(1),
+        binding: BindingState::Bound(ext_win.clone()),
+    });
+    workspaces.own_floating(ext_float.clone(), ext_ws4);
+    workspaces.switch(ext_ws2);
+
+    let state = workspaces.state();
+    state.validate().unwrap();
+    let json = serde_json::to_string(&state).unwrap();
+    assert!(json.contains("display_pools"), "{json}");
+
+    let mut restored = Workspaces::default();
+    restored.set_per_display(true);
+    restored.restore(serde_json::from_str(&json).unwrap());
+    assert_eq!(restored.workspace_of(&main_win), Some(WorkspaceId::TWO));
+    assert_eq!(restored.workspace_of(&ext_win), Some(ext_ws2));
+    assert_eq!(restored.floating_workspace_of(&ext_float), Some(ext_ws4));
+    assert_eq!(restored.active_for(&ext), Some(ext_ws2));
+
+    // If per_display_workspaces was turned off while stopped, saved pool windows merge into
+    // Main's 1..=10 so no parked window is left unowned.
+    let mut merged = Workspaces::default();
+    merged.restore(serde_json::from_str(&json).unwrap());
+    assert_eq!(merged.workspace_of(&main_win), Some(WorkspaceId::TWO));
+    assert_eq!(merged.workspace_of(&ext_win), Some(WorkspaceId::TWO));
+    assert_eq!(
+        merged.floating_workspace_of(&ext_float),
+        Some(WorkspaceId::FOUR)
+    );
+    merged.state().validate().unwrap();
+}
+
+#[test]
+fn per_display_named_workspace_lane_survives_restart() {
+    let ext = DisplaySelector::Preferred("ext-display".into());
+    let named_a = WorkspaceId::named('A').unwrap();
+    let mut workspaces = Workspaces::default();
+    workspaces.set_per_display(true);
+    workspaces.bind_pool_selector(1, ext.clone());
+    workspaces.enable(named_a);
+    workspaces.set_assignment(named_a, ext.clone());
+    workspaces.switch(named_a);
+    assert_eq!(workspaces.active_for(&ext), Some(named_a));
+
+    let state = workspaces.state();
+    state.validate().unwrap();
+    let json = serde_json::to_string(&state).unwrap();
+
+    let mut restored = Workspaces::default();
+    restored.set_per_display(true);
+    restored.enable(named_a);
+    restored.set_assignment(named_a, ext.clone());
+    restored.restore(serde_json::from_str(&json).unwrap());
+    assert_eq!(restored.active_for(&ext), Some(named_a));
+    assert_eq!(
+        restored.previous_for(&ext),
+        Some(WorkspaceId::for_pool(1, 1).unwrap())
+    );
+}
+
+#[test]
+fn retain_named_clears_layout_deck_and_assignment_when_disabling_empty_workspace() {
+    let ext = DisplaySelector::Preferred("ext-display".into());
+    let named_a = WorkspaceId::named('A').unwrap();
+    let mut workspaces = Workspaces::default();
+    workspaces.set_assignment(WorkspaceId::TWO, ext.clone());
+    workspaces.set_assignment(WorkspaceId::THREE, ext.clone());
+    workspaces.switch(WorkspaceId::TWO);
+    workspaces.switch(WorkspaceId::THREE);
+    workspaces.enable(named_a);
+    workspaces.set_assignment(named_a, ext);
+    let tile = window(90);
+    workspaces.engine_mut(named_a).insert_slot(Slot {
+        id: SlotId(1),
+        binding: BindingState::Bound(tile.clone()),
+    });
+    workspaces.set_deck(named_a, crate::workspace::DeckMode::Monocle);
+    assert!(workspaces.deck(named_a).is_monocle());
+    workspaces.forget_window(named_a, &tile);
+    // Simulate a persisted/pre-existing monocle deck on an emptied named workspace.
+    workspaces.set_deck(named_a, crate::workspace::DeckMode::Monocle);
+    workspaces.retain_named(|_| false);
+    assert!(!workspaces.is_enabled(named_a));
+    assert!(!workspaces.deck(named_a).is_monocle());
+    assert_eq!(
+        workspaces.assignment(named_a),
+        &Workspaces::default_assignment(named_a)
+    );
+}
+
+#[test]
+fn per_display_named_previous_survives_restart_and_disable_pool_resets_empty_layout() {
+    let ext = DisplaySelector::Preferred("ext-display".into());
+    let named_a = WorkspaceId::named('A').unwrap();
+    let pool1_ws3 = WorkspaceId::for_pool(1, 3).unwrap();
+
+    let mut workspaces = Workspaces::default();
+    workspaces.set_per_display(true);
+    workspaces.bind_pool_selector(1, ext.clone());
+    workspaces.enable(named_a);
+    workspaces.set_assignment(named_a, ext.clone());
+    workspaces.switch(named_a);
+    workspaces.switch(pool1_ws3);
+    assert_eq!(workspaces.active_for(&ext), Some(pool1_ws3));
+    assert_eq!(workspaces.previous_for(&ext), Some(named_a));
+
+    let state = workspaces.state();
+    state.validate().unwrap();
+    let mut restored = Workspaces::default();
+    restored.set_per_display(true);
+    restored.enable(named_a);
+    restored.set_assignment(named_a, ext.clone());
+    restored.restore(state);
+    assert_eq!(restored.active_for(&ext), Some(pool1_ws3));
+    assert_eq!(restored.previous_for(&ext), Some(named_a));
+
+    // Empty pool workspace with non-default layout resets to default when disabled.
+    restored
+        .engine_mut(pool1_ws3)
+        .restore_layout(crate::layout_tree::LayoutTree::flat(
+            crate::Axis::Vertical,
+            std::iter::empty(),
+        ));
+    restored.disable_pool(1);
+    assert_eq!(
+        *restored.engine(pool1_ws3).layout(),
+        crate::layout_tree::LayoutTree::default()
+    );
+    assert_ne!(restored.previous_for(&ext), Some(named_a));
+}
+
+#[test]
+fn display_map_invariants_drop_absent_lane_and_self_referential_previous() {
+    let ext = DisplaySelector::Preferred("ext-display".into());
+    let named_a = WorkspaceId::named('A').unwrap();
+    let named_b = WorkspaceId::named('B').unwrap();
+    let pool1_ws1 = WorkspaceId::for_pool(1, 1).unwrap();
+    let pool1_ws2 = WorkspaceId::for_pool(1, 2).unwrap();
+
+    // (a) Restoring a state with per_display=false drops previous on absent pool lane and lets retain_named disable A.
+    let mut per_disp = Workspaces::default();
+    per_disp.set_per_display(true);
+    per_disp.bind_pool_selector(1, ext.clone());
+    per_disp.enable(named_a);
+    per_disp.set_previous(ext.clone(), named_a);
+    assert_eq!(per_disp.previous_for(&ext), Some(named_a));
+    let saved = per_disp.state();
+
+    let mut plain = Workspaces::default();
+    plain.restore(saved);
+    plain.retain_named(|_| false);
+    assert_eq!(plain.previous_for(&ext), None);
+    assert!(!plain.is_enabled(named_a));
+
+    // (b) Removing the last workspace on a lane via set_assignment / move_to_display clears cross-selector previous.
+    let mut moved = Workspaces::default();
+    moved.enable(named_a);
+    moved.enable(named_b);
+    moved.set_assignment(named_a, ext.clone());
+    moved.set_previous(ext.clone(), named_b);
+    assert_eq!(moved.previous_for(&ext), Some(named_b));
+    moved.move_to_display(named_a, DisplaySelector::Main, None);
+    assert_eq!(moved.active_for(&ext), None);
+    assert_eq!(moved.previous_for(&ext), None);
+
+    // (c) upgrade_pool_selector preserves front recency order (renaming before remove_lane)
+    //     and never orphans non-pool previous(from) or sets previous[to] == lanes[to].
+    let mut upgraded = Workspaces::default();
+    upgraded.set_per_display(true);
+    upgraded.enable(named_a);
+    upgraded.set_previous(DisplaySelector::Secondary, named_a);
+    upgraded.seed_display_front("ext-id", &DisplaySelector::Secondary);
+    upgraded.seed_display_front("main-id", &DisplaySelector::Main);
+    upgraded.upgrade_pool_selector(1, &DisplaySelector::Secondary, ext.clone());
+    assert_eq!(upgraded.previous_for(&DisplaySelector::Secondary), None);
+    assert_ne!(upgraded.previous_for(&ext), upgraded.active_for(&ext));
+    assert_eq!(
+        upgraded.state().fronts,
+        vec![
+            ("ext-id".into(), ext.clone()),
+            ("main-id".into(), DisplaySelector::Main),
+        ]
+    );
+
+    let mut self_ref = Workspaces::default();
+    self_ref.set_per_display(true);
+    self_ref.switch(pool1_ws2);
+    self_ref.switch(pool1_ws1);
+    self_ref.switch(pool1_ws2);
+    assert_eq!(
+        self_ref.previous_for(&DisplaySelector::Secondary),
+        Some(pool1_ws1)
+    );
+    // Put named_a on Secondary so upgrade takes the !moved_pool_lane branch (setting to = pool1_ws1).
+    self_ref.enable(named_a);
+    self_ref.set_assignment(named_a, DisplaySelector::Secondary);
+    self_ref.switch(named_a);
+    self_ref.set_previous(DisplaySelector::Secondary, pool1_ws1);
+    self_ref.upgrade_pool_selector(1, &DisplaySelector::Secondary, ext.clone());
+    assert_eq!(self_ref.active_for(&ext), Some(pool1_ws1));
+    assert_eq!(self_ref.previous_for(&ext), None);
+
+    // (d) Ordinary per_display=false state round-trip preserves Secondary named workspace even when Main is fronted.
+    let mut single = Workspaces::default();
+    single.enable(named_a);
+    single.set_assignment(named_a, DisplaySelector::Secondary);
+    single.switch_on("main-id", named_a, Some(WorkspaceId::ONE));
+    single.switch_on("main-id", WorkspaceId::ONE, Some(named_a));
+    let saved_single = single.state();
+    let mut restored_single = Workspaces::default();
+    restored_single.enable(named_a);
+    restored_single.set_assignment(named_a, DisplaySelector::Secondary);
+    restored_single.restore(saved_single.clone());
+    assert_eq!(
+        restored_single.active_for(&DisplaySelector::Secondary),
+        Some(named_a)
+    );
+    assert_eq!(restored_single.state(), saved_single);
+
+    // (e) retain_named in per_display mode cleans disabled named lanes and previous entries
+    //     (restoring pool_ws1 on pool lanes and removing non-pool lanes).
+    let named_c = WorkspaceId::named('C').unwrap();
+    let mut rt_clean = Workspaces::default();
+    rt_clean.set_per_display(true);
+    rt_clean.bind_pool_selector(1, ext.clone());
+    rt_clean.enable(named_a);
+    rt_clean.enable(named_b);
+    rt_clean.enable(named_c);
+    rt_clean.set_assignment(named_a, DisplaySelector::Secondary);
+    rt_clean.set_assignment(named_b, DisplaySelector::Secondary);
+    rt_clean.set_assignment(named_c, ext.clone());
+    rt_clean.switch_on("ext-id", named_b, None);
+    rt_clean.switch_on("ext-id", named_a, Some(named_b));
+    rt_clean.switch_on("ext-id", pool1_ws2, Some(named_a));
+    rt_clean.switch_on("ext-id", pool1_ws1, Some(pool1_ws2));
+    // Now lanes[Secondary] = A, previous[Secondary] = B, fronts[ext-id] = ext.
+    rt_clean.retain_named(|ws| ws == named_c);
+    assert_eq!(rt_clean.active_for(&DisplaySelector::Secondary), None);
+    assert_eq!(rt_clean.previous_for(&DisplaySelector::Secondary), None);
+
+    // Pool lane holding a now-disabled named workspace falls back to pool1_ws1.
+    rt_clean.switch_on("ext-id", named_c, None);
+    rt_clean.enable(named_a);
+    rt_clean.enable(named_b);
+    rt_clean.set_assignment(named_a, DisplaySelector::Secondary);
+    rt_clean.set_assignment(named_b, DisplaySelector::Secondary);
+    rt_clean.switch_on("ext-id", named_b, Some(named_c));
+    rt_clean.switch_on("ext-id", named_a, Some(named_b));
+    rt_clean.retain_named(|ws| ws == named_a || ws == named_b);
+    assert_eq!(rt_clean.active_for(&ext), Some(pool1_ws1));
+}

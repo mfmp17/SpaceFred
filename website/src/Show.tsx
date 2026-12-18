@@ -153,7 +153,7 @@ function Still({ onStart, live }: { onStart: () => void; live: boolean }) {
       onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onStart())}
       className={`absolute inset-0 size-full cursor-pointer outline-none transition-opacity duration-700 ${live ? "pointer-events-none opacity-0" : "opacity-100"}`}
     >
-      <image href="show/renders/intro.jpg" width={EX.w} height={EX.h} />
+      <image href={`${import.meta.env.BASE_URL}show/renders/intro.jpg`} width={EX.w} height={EX.h} />
     </svg>
   );
 }
@@ -241,7 +241,7 @@ export function Show({ header, hero }: { header: React.ReactNode; hero: (start: 
         if (cancelled || !canvas.current) return;
         show.current = createShow({
           canvas: canvas.current,
-          base: new URL("show/", document.baseURI).href,
+          base: new URL(`${import.meta.env.BASE_URL}show/`, document.baseURI).href,
           capture,
           reduced,
           on: {
@@ -409,7 +409,7 @@ export function Show({ header, hero }: { header: React.ReactNode; hero: (start: 
             className={`relative flex size-full flex-col items-center justify-center gap-8 px-6 text-center ${card ? "" : "invisible"}`}
             style={{ background: "radial-gradient(110% 75% at 50% -12%, #23232b 0%, #141418 42%, #0a0a0c 72%), #0a0a0c" }}
           >
-            <img src="icon-512.png" alt="" width={104} height={104} className="size-[clamp(80px,9vw,104px)] rounded-[23%] shadow-[0_0_0_1px_rgba(255,255,255,.06),0_18px_40px_-12px_rgba(0,0,0,.8)]" />
+            <img src={`${import.meta.env.BASE_URL}icon-512.png`} alt="" width={104} height={104} className="size-[clamp(80px,9vw,104px)] rounded-[23%] shadow-[0_0_0_1px_rgba(255,255,255,.06),0_18px_40px_-12px_rgba(0,0,0,.8)]" />
             <div className="flex flex-col items-center gap-1.5">
               <p className="text-[clamp(30px,4vw,44px)] leading-none font-semibold tracking-[-0.02em] text-[#f5f5f7]">Spaceman</p>
               <p className="text-[clamp(16px,1.7vw,19px)] text-[#8e8e93]">For your windows.</p>

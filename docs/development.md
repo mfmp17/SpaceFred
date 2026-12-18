@@ -1,8 +1,7 @@
 # Development
 
-Read the root [AGENTS.md](../AGENTS.md) before changing implementation. It defines architecture and
-safety invariants. [PLAN.md](../PLAN.md) and [RESEARCH.md](RESEARCH.md) are historical design records,
-not current product documentation.
+Read [AGENTS.md](../AGENTS.md) before changing implementation; it defines Spaceman's architecture
+and safety invariants.
 
 ## Dev Loop
 
@@ -24,37 +23,26 @@ exit and reopens that bundle if it does, resuming tiling if it was automatic bef
 ## Verify
 
 ```sh
-scripts/check            # fmt, release metadata, clippy, tests, audit, CA roots, replay, config, website
-scripts/check --no-web   # the same without the website
+scripts/check            # fmt, file-size, folder-shape, metadata, installer, clippy, tests, audit, CA roots, replay, config, website
+scripts/check --no-web   # same checks without website/
 ```
 
-### Focused Reliability Checks
-
-The reliability regressions in `src/app/tests/reliability.rs` exercise ambiguous multi-display tabs,
-cross-file crash recovery, delayed window-server confirmation, and display-gap parking through the
-fake backend. `src/app/input.rs` tests ordered input, queue limits, and complete gestures without
-preview ticks. Layout and geometry tests cover resize-then-drag and multi-display parking. Run the
-focused checks without touching desktop windows:
+Focused non-window unit suites and read-only / dry-run probes:
 
 ```sh
 cargo test --locked --lib app::tests::reliability
 cargo test --locked --lib app::input::tests
 cargo test --locked --lib layout_tree::tests
 cargo test --locked --lib geometry::tests
-```
 
-Read-only or dry-run macOS probes:
-
-```sh
 cargo run --locked -- config-check config.example.toml
 cargo run --locked -- displays
 cargo run --locked -- snapshot
 cargo run --locked -- retile
 cargo run --locked -- watch 20
-cargo run --locked -p spaceman-agent -- --size 1324x580 --playground Activity/activity --snap /tmp/activity.png
 ```
 
-Settings scenes render headless, so a UI change carries its before and after
+Render headless Settings scenes before and after UI changes
 ([Design system › Verification](design-system.md#verification)):
 
 ```sh
@@ -62,13 +50,14 @@ cargo run --locked -p spaceman-agent -- --list-scenes
 OUT=captures/after SIZES="860x580 920x660" THEMES="dark light" scripts/snap-set.sh general hud-customize
 ```
 
-Commands with `--apply` and the menu-bar app move real windows. Disable every other window manager and
-use disposable windows before running them. The live harnesses below are the exception: they require
-AeroSpace to be enabled initially so they can capture a baseline, then they disable and restore it.
+Commands passed `--apply` and `Spaceman.app` move real windows: disable other window managers and
+use disposable windows first (the `live-*.sh` scripts below instead require AeroSpace initially so
+they can capture and restore its baseline).
 
 ## Live Acceptance
 
 ```sh
+./scripts/build-app.sh
 ./scripts/live-ghostty-tabs.sh
 ./scripts/live-workspaces.sh
 ```
@@ -85,8 +74,8 @@ on a user's normal workspace merely because unit tests pass.
 
 ```sh
 ./scripts/build-app.sh
-./scripts/gauntlet.sh                                 # on this Mac
-./scripts/gauntlet.sh --host user@test-mac            # on another Mac over ssh
+./scripts/gauntlet.sh                                 # local disposable Mac/VM
+./scripts/gauntlet.sh --host user@test-mac            # remote Mac over SSH (GAUNTLET_SSH overrides ssh)
 ./scripts/gauntlet.sh --only switch,reflow --reflow-budget-ms 300
 ```
 
@@ -121,9 +110,8 @@ The harness itself is `scripts/gauntlet/*.swift`, compiled by `gauntlet.sh` into
 
 ## Documentation Checks
 
-When commands, menu labels, config fields, state paths, shortcuts, packaging, or recovery semantics
-change, update README and the corresponding document in the same change. Inspect links, stale labels,
-and whitespace:
+Update `README.md` and `docs/` in the same change whenever controls, menu labels, config keys, CLI
+commands, paths, privacy output, or recovery semantics change:
 
 ```sh
 rg -n '\[[^]]+\]\([^)]+' --glob '*.md'

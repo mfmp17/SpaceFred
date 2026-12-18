@@ -18,22 +18,37 @@ update_channel = "stable"
 # it alone, "display" warps it when it is not on the target's display, and "window" warps it
 # when it is outside the newly focused window (on an empty target workspace, the display).
 # mouse_follows_focus = "off"
-# Whether a three-finger horizontal swipe steps through workspaces (default: true). Read only
-# with [labs] swipe_switch = true; then false makes Spaceman ignore the gesture for macOS.
+# Whether a horizontal trackpad swipe steps through workspaces (default: true). Set to false
+# to leave the gesture to macOS.
 # trackpad_swipe = true
+# How many fingers trigger the workspace swipe: 3 (default) or 4 (for Accessibility "Three
+# Finger Drag", leaving three-finger gestures to macOS).
+# trackpad_swipe_fingers = 3
+# How far a horizontal workspace swipe must travel across the trackpad, as a whole percentage
+# of its width from 3 to 40 (default: 15). Covers both three- and four-finger swipes.
+# trackpad_swipe_threshold = 15
+# Suppress application scrolling and post-swipe momentum during recognized workspace swipes
+# while tiling (default: true). Set to false to let swipes also scroll the window underneath.
+# trackpad_swipe_suppress_scroll = true
 # How the menu bar icon looks: "full" (default) draws a glyph for each display, "compact"
 # one glyph for the focused workspace, and "off" hides it (open Spaceman again for Settings).
-# Read only with [labs] menu_bar_icon_style = true.
 # menu_bar_icon = "full"
 # Automatically pause tiling (and restore windows) when only a built-in laptop display is
 # connected, and resume automatically when an external display reconnects (default: false).
 # Desktop Macs with no built-in display are never auto-paused.
 pause_on_builtin_display = false
+# Give each connected display its own independent workspaces 1-10 (default: false, which
+# shares 1-10 across displays with 1-5 on main and 6-10 on secondary).
+per_display_workspaces = false
+# Open unrecognized new windows floating at their native size without resizing existing tiles
+# (default: false). Explicit rules and remembered relaunch placements take precedence; press
+# Option+Shift+Space to tile any floating window into the chosen layout.
+float_new_windows = false
 # Center a window that is alone on its display (or in Fullscreen Layout) at this width;
 # 0 (the default) lets it fill the display. 320 through 16384 points.
 single_window_max_width = 0
-# The same for its height, read only with [labs] single_window_height = true; with both,
-# the window is centered on both axes. 0 (the default) or 320 through 16384 points.
+# The same for its height; with both, the window is centered on both axes.
+# 0 (the default) or 320 through 16384 points.
 single_window_max_height = 0
 # The order the Workspace HUD, the menu bar menu and three-finger swipes list workspaces in.
 # Listed workspaces come first; the rest follow as 1-10, then A-Z. It never enables a letter.
@@ -88,8 +103,7 @@ action = "float"
 bundle_id = "com.tinyspeck.slackmacgap"
 action = "route"
 workspace = 2
-# windows = "all" routes every new Slack window here, not only the first one;
-# read only with [labs] route_all_windows = true.
+# windows = "all" routes every new Slack window here, not only the first one.
 
 # Named workspaces A-Z are opt-in. Configuring one registers Option+letter to
 # switch and Option+Shift+letter to move the focused window there.
@@ -98,11 +112,18 @@ bundle_id = "ai.opencode.desktop"
 action = "route"
 workspace = "D"
 
-# Workspace assignments are optional. monitor accepts "main", "secondary", a
-# display UUID, or an exact display name from `spaceman displays`.
+# Workspace entries are optional and set monitor, launch, or both.
+# monitor accepts "main", "secondary", a display UUID, or an exact display name
+# from `spaceman displays`. launch accepts a macOS bundle ID or an ordered array
+# of bundle IDs: switching to that workspace focuses live configured apps there
+# or opens closed ones, reserving Ghost Slots while tiled apps finish starting.
 [[workspaces]]
 workspace = 9
 monitor = "main"
+
+[[workspaces]]
+workspace = 2
+launch = "com.tinyspeck.slackmacgap"
 
 [[workspaces]]
 workspace = "D"
@@ -119,6 +140,7 @@ monitor = "main"
 #
 # [shortcuts]
 # defaults = true
+# modifier = "alt"
 # option_click_keep_visible = true
 #
 # [shortcuts.bindings]
@@ -132,34 +154,6 @@ monitor = "main"
 # Option+\ summons it centred on the focused display (or hides it again).
 # activity = true adds Settings › Activity, the live arrangement log and
 # doctor diagnostics; with it off the pane stays out of Settings.
-# portrait_edge_rows = true makes the top and bottom edges of a display taller
-# than it is wide drop targets: drag a tiled window there for a half-height row.
-# physical_displays = true lists the menu bar's workspaces and the menu's
-# display sections left to right, draws a portrait display's glyph and HUD
-# Layouts previews tall, and tells same-named displays apart ("left", "right").
-# recent_focus = true makes Option+H/J/K/L go to the most recently focused of
-# several tiles bordering the focused one on that side, so pressing one way and
-# back returns where you were.
-# swipe_switch = true lets settings.trackpad_swipe turn the three-finger swipe
-# off, and adds its switch to Settings › Shortcuts. Settings › Labs has a switch
-# for each.
-# empty_workspace_focus = true makes an empty workspace chosen on another display
-# the focused one for commands such as Option+Shift+Tab, until another window
-# takes focus.
-# float_follows_display = true makes a floating window dragged to another
-# display join the workspace showing there, as a dragged tile already does.
-# workspace_steps = true turns on "switch next|prev" and "move next|prev [--follow]",
-# which step through the focused display's workspaces (bind them under
-# [shortcuts.bindings]; none has a built-in chord).
-# four_finger_swipe = true makes the workspace swipe take four fingers instead of
-# three (for Accessibility "Three Finger Drag"), leaving three-finger swipes to
-# macOS.
-# single_window_height = true makes settings.single_window_max_height cap a lone
-# window's height too, and adds its row to Settings › Layout › Wide displays.
-# route_all_windows = true makes a route rule with windows = "all" send every new
-# window of its app to its workspace, not only the first one.
-# menu_bar_icon_style = true makes Spaceman read settings.menu_bar_icon, and adds
-# its picker to Settings › General.
 # focus_follows_mouse = true focuses the tile the pointer comes to rest on,
 # without a click; floats, the Scratchpad and the menu bar are never hovered.
 # window_overlay = true dims the window under the pointer while Option+Shift is
@@ -168,21 +162,16 @@ monitor = "main"
 # command_tab = true gives Command+Tab to Spaceman while tiling runs: a quick press
 # goes to the previous window on any workspace; native Command+Tab comes back the
 # moment Spaceman pauses, quits or crashes (spaceman ctl restore-command-tab, too).
+# swipe_scrub = true turns trackpad workspace swipes into an interactive Workspace
+# HUD picker: glide across multiple workspaces (or back to cancel) while fingers
+# stay down, and commit one workspace switch when you lift.
 #
 # [labs]
 # scratchpad = false
 # activity = false
-# portrait_edge_rows = false
-# physical_displays = false
-# recent_focus = false
-# swipe_switch = false
-# empty_workspace_focus = false
-# float_follows_display = false
-# workspace_steps = false
-# four_finger_swipe = false
-# single_window_height = false
-# route_all_windows = false
-# menu_bar_icon_style = false
 # focus_follows_mouse = false
 # window_overlay = false
 # command_tab = false
+# swipe_scrub = false
+# focus_border = false
+# dim_inactive_displays = false

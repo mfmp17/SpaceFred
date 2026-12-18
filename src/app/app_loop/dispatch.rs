@@ -151,12 +151,31 @@ impl WorkerDispatch {
         )
     }
 
+    /// An initial restoration pass has not started yet (unlike `RestoreRetryDue`,
+    /// where a first pass already ran and ordinary inspection commands like
+    /// `ctl debug` may run between retries).
+    pub(in crate::app) const fn has_pending_initial_restore(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            WorkerLifecycle::RestorePending(_)
+                | WorkerLifecycle::Running {
+                    then: AfterCommand::StartRestore(_),
+                    ..
+                }
+        )
+    }
+
     /// Sends an ordinary command. Callers send only while the worker is not
     /// busy; a restoration owed stays owed until the command finishes.
     pub(in crate::app) fn send(&mut self, command: WorkerCommand) -> bool {
         if self.gone {
             return false;
         }
+        debug_assert!(
+            !self.is_busy(),
+            "WorkerDispatch::send called while worker is already busy: {:?}",
+            self.lifecycle
+        );
         let interruptible = command.interruptible();
         if self.commands.send(command).is_err() {
             self.lifecycle = WorkerLifecycle::Idle;

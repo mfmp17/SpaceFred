@@ -22,7 +22,7 @@ fn a_one_shot_app_move_after_a_write_is_written_back() {
     runtime.cycle(outputs.clone(), &cancelled).unwrap();
     let target = runtime.backend.frames[&left];
     let neighbor = runtime.backend.frames[&right];
-    assert!(runtime.applied[ws].contains_key(&left));
+    assert!(runtime.frame_state[ws].applied.contains_key(&left));
     let writes = runtime.backend.observed_apply_count;
 
     // Within the bounce window the app places the window itself, once: moved
@@ -39,11 +39,11 @@ fn a_one_shot_app_move_after_a_write_is_written_back() {
     assert_eq!(runtime.backend.observed_apply_count, writes + 1);
     assert_eq!(runtime.backend.frames[&left], target);
     assert_eq!(runtime.backend.frames[&right], neighbor);
-    assert!(!runtime.constrained[ws].contains_key(&left));
+    assert!(!runtime.frame_state[ws].constrained.contains_key(&left));
 
     runtime.cycle(outputs, &cancelled).unwrap();
     assert_eq!(runtime.backend.frames[&left], target);
-    assert!(!runtime.constrained[ws].contains_key(&left));
+    assert!(!runtime.frame_state[ws].constrained.contains_key(&left));
 }
 
 #[test]
@@ -76,5 +76,5 @@ fn an_app_that_keeps_moving_its_tile_settles_at_the_attempt_limit() {
     }
     let limit = usize::from(super::super::super::cycle::APPLY_ATTEMPT_LIMIT);
     assert!(runtime.backend.observed_apply_count - first < limit);
-    assert!(runtime.constrained[ws].contains_key(&left));
+    assert!(runtime.frame_state[ws].constrained.contains_key(&left));
 }

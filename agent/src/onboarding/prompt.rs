@@ -57,11 +57,28 @@ const RIPPLE: [Beat; 3] = [
 /// The prompt under the desktop, as wide as the display it belongs to.
 pub fn card(ui: &Ui, p: Paint, play: &Play, still: bool) -> El {
     let c = &p.k.c;
-    let showing = play.card();
     let chords = demo::chords(ui);
+    let mut showing = play.card();
+    if let Card::Lesson {
+        index,
+        learned: false,
+    } = showing
+        && chords[play.lesson(index).mv.index()].is_none()
+    {
+        let mut demo = play.demo;
+        demo.skip_unbound(&chords);
+        showing = if demo.complete() {
+            Card::Ready
+        } else {
+            Card::Lesson {
+                index: demo.learned(),
+                learned: false,
+            }
+        };
+    }
     let (ask, keys, said) = match showing {
         Card::Lesson { index, learned } => {
-            let lesson = LESSONS[index];
+            let lesson = play.lesson(index);
             let chord = chords[lesson.mv.index()];
             (
                 title(p, index, lesson.title, learned),

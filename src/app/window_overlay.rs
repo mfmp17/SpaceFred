@@ -161,7 +161,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         command: WindowOverlayCommand,
         outputs: macos::DisplayOutputs,
         cancelled: &AtomicBool,
-    ) -> Result<CycleStatus, String> {
+    ) -> Result<CycleStatus, WorkerError> {
         let mut status = match command {
             WindowOverlayCommand::Snapshot => Ok(self.status(0, &outputs)),
             WindowOverlayCommand::MoveTo { window, workspace } => {
@@ -183,7 +183,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 self.reorder_window(window, workspace, side, outputs.clone(), cancelled, origin)
             }
         }?;
-        status.window_overlay = Some(self.window_overlay(&outputs));
+        status.window_overlay = Some(Box::new(self.window_overlay(&outputs)));
         Ok(status)
     }
 
@@ -207,7 +207,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         // AXWindow still exists. Only fresh on-screen evidence can produce a card.
         let frames = self.backend.onscreen_window_frames().unwrap_or_default();
         // Read after the frames: a window missing here has left the screen since.
-        let stacking = self.backend.onscreen_window_order().unwrap_or_default();
+        let stacking = if frames.is_empty() {
+            Vec::new()
+        } else {
+            self.backend.onscreen_window_order().unwrap_or_default()
+        };
         let focused = self.backend.focused_window();
         let displays = visible
             .iter()
@@ -315,8 +319,8 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         windows.drain(..windows.len().saturating_sub(MAX_WINDOWS));
         let numbers = display_numbers(outputs);
         let workspaces = self
-            .config
-            .ordered_workspaces()
+            .all_ordered_workspaces(outputs)
+            .into_iter()
             .filter(|listed| {
                 self.workspaces.is_enabled(*listed)
                     && self

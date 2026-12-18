@@ -18,27 +18,56 @@ pub struct Rect {
 
 impl Rect {
     #[must_use]
-    pub fn approximately_equals(self, other: Self, tolerance: i32) -> bool {
+    pub const fn approximately_equals(self, other: Self, tolerance: i32) -> bool {
         self.position_approximately_equals(other, tolerance)
-            && (self.width - other.width).abs() <= tolerance
-            && (self.height - other.height).abs() <= tolerance
+            && self.size_approximately_equals(other, tolerance)
     }
 
     /// Position-only tolerance comparison; sizes may legitimately differ when
     /// an application constrains its own dimensions.
     #[must_use]
-    pub fn position_approximately_equals(self, other: Self, tolerance: i32) -> bool {
-        (self.x - other.x).abs() <= tolerance && (self.y - other.y).abs() <= tolerance
+    pub const fn position_approximately_equals(self, other: Self, tolerance: i32) -> bool {
+        tolerance >= 0
+            && self.x.abs_diff(other.x) <= tolerance.unsigned_abs()
+            && self.y.abs_diff(other.y) <= tolerance.unsigned_abs()
+    }
+
+    /// Size-only tolerance comparison.
+    #[must_use]
+    pub const fn size_approximately_equals(self, other: Self, tolerance: i32) -> bool {
+        tolerance >= 0
+            && self.width.abs_diff(other.width) <= tolerance.unsigned_abs()
+            && self.height.abs_diff(other.height) <= tolerance.unsigned_abs()
     }
 
     #[must_use]
     pub const fn contains(self, x: i32, y: i32) -> bool {
-        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+        self.contains_i64(x as i64, y as i64, 0)
+    }
+
+    /// Like [`Self::contains`], expanded outward by `margin` points on every
+    /// edge in `i64` so extreme coordinates never wrap or saturate.
+    #[must_use]
+    pub const fn contains_within(self, x: i32, y: i32, margin: i32) -> bool {
+        self.contains_i64(x as i64, y as i64, margin as i64)
     }
 
     #[must_use]
     pub const fn contains_center(self, other: Self) -> bool {
-        self.contains(other.x + other.width / 2, other.y + other.height / 2)
+        self.contains_i64(
+            other.x as i64 + (other.width as i64) / 2,
+            other.y as i64 + (other.height as i64) / 2,
+            0,
+        )
+    }
+
+    const fn contains_i64(self, x: i64, y: i64, margin: i64) -> bool {
+        let left = self.x as i64;
+        let top = self.y as i64;
+        x >= left - margin
+            && x < left + self.width as i64 + margin
+            && y >= top - margin
+            && y < top + self.height as i64 + margin
     }
 }
 
@@ -100,12 +129,52 @@ const fn percent(value: i32, percent: i64) -> i32 {
 }
 
 /// Width and height of the intersection of two rectangles; not positive when disjoint.
-fn overlap(a: Rect, b: Rect) -> (i64, i64) {
+#[must_use]
+pub fn overlap(a: Rect, b: Rect) -> (i64, i64) {
     let width = (i64::from(a.x) + i64::from(a.width)).min(i64::from(b.x) + i64::from(b.width))
         - i64::from(a.x.max(b.x));
     let height = (i64::from(a.y) + i64::from(a.height)).min(i64::from(b.y) + i64::from(b.height))
         - i64::from(a.y.max(b.y));
     (width, height)
+}
+
+/// Smallest bounding rectangle containing both `left` and `right`.
+#[must_use]
+pub fn union_rect(left: Rect, right: Rect) -> Rect {
+    let x = left.x.min(right.x);
+    let y = left.y.min(right.y);
+    let right_edge = (i64::from(left.x) + i64::from(left.width))
+        .max(i64::from(right.x) + i64::from(right.width));
+    let bottom_edge = (i64::from(left.y) + i64::from(left.height))
+        .max(i64::from(right.y) + i64::from(right.height));
+    Rect {
+        x,
+        y,
+        width: (right_edge - i64::from(x)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        height: (bottom_edge - i64::from(y)).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+    }
+}
+
+/// Finds the display owning `frame`: the one containing its center first, else the display
+/// with the largest overlapping area whose overlap width strictly exceeds `min_overlap_width`
+/// (pass `1` to ignore a 1-pixel off-screen parking strip, or `0` for any overlap).
+#[must_use]
+pub fn display_for_frame(frame: Rect, displays: &[Rect], min_overlap_width: i64) -> Option<Rect> {
+    displays
+        .iter()
+        .copied()
+        .find(|display| display.contains_center(frame))
+        .or_else(|| {
+            displays
+                .iter()
+                .copied()
+                .filter_map(|display| {
+                    let (width, height) = overlap(frame, display);
+                    (width > min_overlap_width && height > 0).then_some((display, width * height))
+                })
+                .max_by_key(|(_, area)| *area)
+                .map(|(display, _)| display)
+        })
 }
 
 /// Whether `covers` together hide every pixel of `frame`. An empty frame is hidden.
@@ -192,12 +261,23 @@ pub fn onto_displays(frame: Rect, displays: &[Rect], fallback: Rect) -> Rect {
     }
 }
 
+/// Places `frame` centered inside `output`, keeping its top-left on screen when `frame` is
+/// larger than `output`.
+#[must_use]
+pub fn center_on(frame: Rect, output: Rect) -> Rect {
+    let x = output.x + ((output.width - frame.width) / 2).max(0);
+    let y = output.y + ((output.height - frame.height) / 2).max(0);
+    onto_displays(Rect { x, y, ..frame }, &[], output)
+}
+
 /// Whether a window at `actual` sits where parking it at `target` leaves it.
 /// macOS keeps a window's title bar on screen, so it may hold the window above
 /// the requested bottom corner; the horizontal position is what hides it.
 #[must_use]
 pub fn parked_at(actual: Rect, target: Rect, tolerance: i32) -> bool {
-    (actual.x - target.x).abs() <= tolerance && actual.y <= target.y + tolerance
+    tolerance >= 0
+        && actual.x.abs_diff(target.x) <= tolerance.unsigned_abs()
+        && i64::from(actual.y) <= i64::from(target.y) + i64::from(tolerance)
 }
 
 /// [`parked_frame_clear_of`] when the displays' full bounds are their visible frames.
@@ -263,11 +343,19 @@ pub fn parked_frame_clear_of(
                     .any(|screen| screen.contains_center(*frame) || screen.contains_center(*held))
         })
         .min_by_key(|(_, _, rank)| *rank)
-        .map_or(
-            Rect {
-                x: output.x + output.width,
-                y: output.y,
-                ..window
+        .map_or_else(
+            || {
+                let outer_right = std::iter::once(&output)
+                    .chain(displays)
+                    .chain(screens)
+                    .map(|screen| screen.x + screen.width)
+                    .max()
+                    .unwrap_or(output.x + output.width);
+                Rect {
+                    x: outer_right,
+                    y: output.y,
+                    ..window
+                }
             },
             |(frame, _, _)| frame,
         )
@@ -583,5 +671,226 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn union_rect_bounds_both_rectangles_including_negative_coordinates() {
+        let left = Rect {
+            x: -1440,
+            y: 100,
+            width: 1440,
+            height: 900,
+        };
+        let right = Rect {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        assert_eq!(
+            union_rect(left, right),
+            Rect {
+                x: -1440,
+                y: 0,
+                width: 4000,
+                height: 1440,
+            }
+        );
+    }
+
+    #[test]
+    fn display_for_frame_prefers_center_and_honors_min_overlap_width() {
+        let left = Rect {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 800,
+        };
+        let right = Rect {
+            x: 1000,
+            y: 0,
+            width: 1000,
+            height: 800,
+        };
+        let displays = [left, right];
+
+        // Center lies in `left`, even if a large portion spans into `right`.
+        let centered_left = Rect {
+            x: 200,
+            y: 100,
+            width: 1400,
+            height: 600,
+        };
+        assert_eq!(display_for_frame(centered_left, &displays, 1), Some(left));
+
+        // 1-pixel off-screen parking sliver on `right`'s right edge: ignored when min_overlap_width = 1,
+        // matched when min_overlap_width = 0.
+        let parked_sliver = Rect {
+            x: 1999,
+            y: 700,
+            width: 600,
+            height: 400,
+        };
+        assert_eq!(display_for_frame(parked_sliver, &displays, 1), None);
+        assert_eq!(display_for_frame(parked_sliver, &displays, 0), Some(right));
+
+        // Off-center frame spanning vertically above both displays picks the larger overlap area.
+        let mostly_right = Rect {
+            x: 900,
+            y: -500,
+            width: 500,
+            height: 700,
+        };
+        assert_eq!(display_for_frame(mostly_right, &displays, 1), Some(right));
+    }
+
+    #[test]
+    fn center_on_centers_normally_on_offset_displays_and_clamps_oversized_frames() {
+        let main = Rect {
+            x: 0,
+            y: 25,
+            width: 1440,
+            height: 875,
+        };
+        let dialog = Rect {
+            x: 2999,
+            y: 2039,
+            width: 400,
+            height: 200,
+        };
+        assert_eq!(
+            center_on(dialog, main),
+            Rect {
+                x: 520,
+                y: 362,
+                width: 400,
+                height: 200,
+            }
+        );
+
+        let left_display = Rect {
+            x: -1440,
+            y: 0,
+            width: 1440,
+            height: 900,
+        };
+        assert_eq!(
+            center_on(dialog, left_display),
+            Rect {
+                x: -920,
+                y: 350,
+                width: 400,
+                height: 200,
+            }
+        );
+
+        let oversized = Rect {
+            x: 4000,
+            y: 3000,
+            width: 3000,
+            height: 2000,
+        };
+        assert_eq!(
+            center_on(oversized, main),
+            Rect {
+                x: 0,
+                y: 25,
+                width: 3000,
+                height: 2000,
+            }
+        );
+    }
+
+    #[test]
+    fn rect_predicates_and_parked_at_handle_extreme_i32_bounds_and_negative_tolerance() {
+        let min = Rect {
+            x: i32::MIN,
+            y: i32::MIN,
+            width: i32::MIN,
+            height: i32::MIN,
+        };
+        let max = Rect {
+            x: i32::MAX,
+            y: i32::MAX,
+            width: i32::MAX,
+            height: i32::MAX,
+        };
+        assert!(!min.approximately_equals(max, 4));
+        assert!(!min.position_approximately_equals(max, 4));
+        assert!(!min.size_approximately_equals(max, 4));
+        assert!(!max.approximately_equals(max, -1));
+        assert!(!max.size_approximately_equals(max, -1));
+        assert!(max.approximately_equals(
+            Rect {
+                x: i32::MAX - 2,
+                y: i32::MAX - 2,
+                width: i32::MAX - 2,
+                height: i32::MAX - 2,
+            },
+            2
+        ));
+        assert!(max.contains(i32::MAX, i32::MAX));
+        assert!(!min.contains(i32::MIN, i32::MIN));
+        assert!(max.contains_within(i32::MAX - 10, i32::MAX - 10, 10));
+        assert!(!min.contains_within(i32::MIN, i32::MIN, 10));
+        assert!(max.contains_center(max));
+        assert!(!min.contains_center(min));
+        assert!(
+            Rect {
+                x: i32::MAX - 5,
+                y: i32::MAX - 5,
+                width: 10,
+                height: 10,
+            }
+            .contains_center(Rect {
+                x: i32::MAX - 2,
+                y: i32::MAX - 2,
+                width: 4,
+                height: 4,
+            })
+        );
+        assert!(parked_at(max, max, 2));
+        assert!(!parked_at(min, max, 2));
+        assert!(!parked_at(max, max, -1));
+
+        let near_max = Rect {
+            x: i32::MAX - 10,
+            y: i32::MAX - 10,
+            width: 100,
+            height: 50,
+        };
+        let beside_max = Rect {
+            x: i32::MAX - 20,
+            y: i32::MAX - 20,
+            width: 20,
+            height: 20,
+        };
+        assert_eq!(
+            union_rect(near_max, beside_max),
+            Rect {
+                x: i32::MAX - 20,
+                y: i32::MAX - 20,
+                width: 110,
+                height: 60,
+            }
+        );
+        let span = union_rect(
+            Rect {
+                x: i32::MIN,
+                y: i32::MIN,
+                width: 10,
+                height: 10,
+            },
+            Rect {
+                x: i32::MAX - 10,
+                y: i32::MAX - 10,
+                width: 10,
+                height: 10,
+            },
+        );
+        assert_eq!(span.x, i32::MIN);
+        assert_eq!(span.y, i32::MIN);
+        assert_eq!(span.width, i32::MAX);
+        assert_eq!(span.height, i32::MAX);
     }
 }

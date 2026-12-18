@@ -8,7 +8,7 @@ use std::{
 use serde_json::Value;
 use spaceman::{
     WorkspaceId,
-    config::{Config, HudStyle, WindowDisposition},
+    config::{Config, DispositionPatch, HudStyle, WindowDisposition},
     shortcuts::{Command, Key, Modifiers},
 };
 
@@ -114,8 +114,8 @@ fn concurrent_mixed_cli_config_mutations_preserve_every_edit() {
             .unwrap_or_else(|err| panic!("attempt {attempt}: invalid config ({err}):\n{saved}"));
         assert!(!parsed.hud(), "attempt {attempt}:\n{saved}");
         assert_eq!(
-            parsed.disposition("com.example.App", &sample_window(None)),
-            WindowDisposition::Route(WorkspaceId::TWO),
+            parsed.patch("com.example.App", &sample_window(None)),
+            DispositionPatch::from(WindowDisposition::Route(WorkspaceId::TWO)),
             "attempt {attempt}:\n{saved}"
         );
         let mut workspaces = spaceman::Workspaces::default();
@@ -194,8 +194,8 @@ fn config_edits_preserve_symlink_and_update_target() {
     let target_parsed = Config::parse(&fs::read_to_string(&target).unwrap()).unwrap();
     assert!(!target_parsed.hud());
     assert_eq!(
-        target_parsed.disposition("com.example.App", &sample_window(None)),
-        WindowDisposition::Floating
+        target_parsed.patch("com.example.App", &sample_window(None)),
+        DispositionPatch::from(WindowDisposition::Floating)
     );
     let entries: Vec<_> = fs::read_dir(&temp.dir)
         .unwrap()
@@ -500,12 +500,12 @@ fn rules_add_writes_pin_and_title_contains_rules_and_lists_them_back() {
 
     let config = Config::parse(&temp.read()).unwrap();
     assert_eq!(
-        config.disposition("com.apple.Stickies", &sample_window(None)),
-        WindowDisposition::Pinned
+        config.patch("com.apple.Stickies", &sample_window(None)),
+        DispositionPatch::from(WindowDisposition::Pinned)
     );
     assert_eq!(
-        config.disposition("com.apple.Safari", &sample_window(Some("work — PR"))),
-        WindowDisposition::Route(WorkspaceId::TWO)
+        config.patch("com.apple.Safari", &sample_window(Some("work — PR"))),
+        DispositionPatch::from(WindowDisposition::Route(WorkspaceId::TWO))
     );
     let listed = temp.run(&["rules", "list", "--json"]);
     let json: Value = serde_json::from_str(listed.stdout.as_deref().unwrap()).unwrap();
@@ -532,10 +532,6 @@ fn config_gets_sets_shows_and_resets_trackpad_swipe() {
 
     let set = temp.run(&["config", "set", "trackpad_swipe", "false"]);
     assert_eq!(set.exit_code, 0, "{:?}", set.stderr);
-    // Read only with its Lab on.
-    assert!(Config::parse(&temp.read()).unwrap().trackpad_swipe());
-    let lab = temp.run(&["config", "set", "labs.swipe_switch", "true"]);
-    assert_eq!(lab.exit_code, 0, "{:?}", lab.stderr);
     assert!(!Config::parse(&temp.read()).unwrap().trackpad_swipe());
     let shown = temp.run(&["config", "show", "--json"]).stdout.unwrap();
     let show: Value = serde_json::from_str(&shown).unwrap();
@@ -544,6 +540,149 @@ fn config_gets_sets_shows_and_resets_trackpad_swipe() {
     let reset = temp.run(&["config", "reset", "trackpad_swipe"]);
     assert_eq!(reset.exit_code, 0, "{:?}", reset.stderr);
     assert!(!temp.read().contains("trackpad_swipe"));
+}
+
+#[test]
+fn config_gets_sets_shows_and_resets_trackpad_swipe_fingers_and_migrates_legacy_lab() {
+    use spaceman::swipe::Fingers;
+
+    let temp = TempConfig::new("config-trackpad-swipe-fingers");
+    temp.write("version = 1\n");
+    assert_eq!(
+        temp.run(&["config", "get", "trackpad_swipe_fingers"])
+            .stdout
+            .as_deref(),
+        Some("3")
+    );
+
+    let bad_num = temp.run(&["config", "set", "trackpad_swipe_fingers", "5"]);
+    assert_eq!(bad_num.exit_code, 1);
+    assert!(
+        bad_num
+            .stderr
+            .unwrap()
+            .contains("settings.trackpad_swipe_fingers must be 3 or 4, got 5")
+    );
+    let bad_str = temp.run(&["config", "set", "trackpad_swipe_fingers", "four"]);
+    assert_eq!(bad_str.exit_code, 1);
+    assert!(bad_str.stderr.unwrap().contains("expected 3 or 4"));
+
+    let set = temp.run(&["config", "set", "trackpad_swipe_fingers", "4"]);
+    assert_eq!(set.exit_code, 0, "{:?}", set.stderr);
+    assert_eq!(
+        set.stdout.as_deref(),
+        Some("set trackpad_swipe_fingers = 4")
+    );
+    assert_eq!(
+        Config::parse(&temp.read()).unwrap().swipe_fingers(),
+        Fingers::Four
+    );
+    let show: Value = serde_json::from_str(
+        temp.run(&["config", "show", "--json"])
+            .stdout
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(show["settings"]["trackpad_swipe_fingers"], 4);
+
+    let reset = temp.run(&["config", "reset", "trackpad_swipe_fingers"]);
+    assert_eq!(reset.exit_code, 0, "{:?}", reset.stderr);
+    assert_eq!(
+        reset.stdout.as_deref(),
+        Some("reset trackpad_swipe_fingers = 3")
+    );
+    assert!(!temp.read().contains("trackpad_swipe_fingers"));
+
+    // Legacy [labs] four_finger_swipe = true is honored by get/show and cleared on set/reset.
+    temp.write("version = 1\n[labs]\nfour_finger_swipe = true\n");
+    assert_eq!(
+        temp.run(&["config", "get", "trackpad_swipe_fingers"])
+            .stdout
+            .as_deref(),
+        Some("4")
+    );
+    let show_legacy: Value = serde_json::from_str(
+        temp.run(&["config", "show", "--json"])
+            .stdout
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(show_legacy["settings"]["trackpad_swipe_fingers"], 4);
+    assert!(show_legacy.get("labs").is_none());
+
+    // An unrelated config edit preserves legacy four_finger_swipe so the user keeps 4 fingers.
+    let unrelated = temp.run(&["config", "set", "hud", "false"]);
+    assert_eq!(unrelated.exit_code, 0, "{:?}", unrelated.stderr);
+    assert_eq!(
+        Config::parse(&temp.read()).unwrap().swipe_fingers(),
+        Fingers::Four
+    );
+
+    // Setting trackpad_swipe_fingers = 3 clears legacy four_finger_swipe so 3 wins.
+    let set_three = temp.run(&["config", "set", "trackpad_swipe_fingers", "3"]);
+    assert_eq!(set_three.exit_code, 0, "{:?}", set_three.stderr);
+    assert!(!temp.read().contains("four_finger_swipe"));
+    assert_eq!(
+        Config::parse(&temp.read()).unwrap().swipe_fingers(),
+        Fingers::Three
+    );
+
+    // Resetting trackpad_swipe_fingers clears legacy four_finger_swipe too.
+    temp.write("version = 1\n[labs]\nfour_finger_swipe = true\n");
+    let reset_legacy = temp.run(&["config", "reset", "trackpad_swipe_fingers"]);
+    assert_eq!(reset_legacy.exit_code, 0, "{:?}", reset_legacy.stderr);
+    assert!(!temp.read().contains("four_finger_swipe"));
+    assert_eq!(
+        Config::parse(&temp.read()).unwrap().swipe_fingers(),
+        Fingers::Three
+    );
+}
+
+#[test]
+fn config_gets_sets_shows_and_resets_trackpad_swipe_suppress_scroll() {
+    let temp = TempConfig::new("config-trackpad-swipe-suppress-scroll");
+    temp.write("version = 1\n");
+    assert_eq!(
+        temp.run(&["config", "get", "trackpad_swipe_suppress_scroll"])
+            .stdout
+            .as_deref(),
+        Some("true")
+    );
+    assert_eq!(
+        temp.run(&["config", "get", "settings.trackpad_swipe_suppress_scroll"])
+            .stdout
+            .as_deref(),
+        Some("true")
+    );
+
+    let bad = temp.run(&["config", "set", "trackpad_swipe_suppress_scroll", "off"]);
+    assert_eq!(bad.exit_code, 1);
+    assert!(bad.stderr.unwrap().contains("expected 'true' or 'false'"));
+
+    let set = temp.run(&["config", "set", "trackpad_swipe_suppress_scroll", "false"]);
+    assert_eq!(set.exit_code, 0, "{:?}", set.stderr);
+    assert_eq!(
+        set.stdout.as_deref(),
+        Some("set trackpad_swipe_suppress_scroll = false")
+    );
+    assert!(
+        !Config::parse(&temp.read())
+            .unwrap()
+            .trackpad_swipe_suppress_scroll()
+    );
+    let shown = temp.run(&["config", "show", "--json"]).stdout.unwrap();
+    let show: Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(show["settings"]["trackpad_swipe_suppress_scroll"], false);
+
+    let reset = temp.run(&["config", "reset", "trackpad_swipe_suppress_scroll"]);
+    assert_eq!(reset.exit_code, 0, "{:?}", reset.stderr);
+    assert_eq!(
+        reset.stdout.as_deref(),
+        Some("reset trackpad_swipe_suppress_scroll = true")
+    );
+    assert!(!temp.read().contains("trackpad_swipe_suppress_scroll"));
 }
 
 #[test]
@@ -689,4 +828,34 @@ fn config_commands_preserve_shortcuts_option_click_keep_visible() {
     let parsed = Config::parse(&saved).unwrap();
     assert!(!parsed.hud());
     assert!(!parsed.shortcuts().option_click_keep_visible);
+}
+
+#[test]
+fn edit_locked_errors_and_preserves_file_when_comment_preserving_merge_fails() {
+    let temp = TempConfig::new("merge-error");
+    let before = concat!(
+        "# Keep this comment.\n",
+        "version = 1\n\n",
+        "[[rules]]\n",
+        "bundle_id = \"com.example.App\"\n",
+        "action = \"float\"\n",
+    );
+    temp.write(before);
+
+    let err = super::super::document::ConfigDoc::edit_locked_removing(&temp.path, |doc| {
+        doc.rules.clear();
+        // Out-of-bounds removal position forces comment-preserving merge to fail.
+        Ok(((), Some(vec![99])))
+    })
+    .unwrap_err();
+
+    assert!(
+        err.contains("comments and formatting could not be preserved"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        temp.read(),
+        before,
+        "failed merge must leave existing config.toml and its comments untouched"
+    );
 }

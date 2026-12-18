@@ -107,7 +107,9 @@ pub fn save_workspace_monitor_at(
         .parse::<DocumentMut>()
         .map_err(|error| format!("{}: {error}", path.display()))?;
     let clear = *selector == Workspaces::default_assignment(workspace)
-        && (workspace.number().is_some() || routes_to(&doc, workspace));
+        && (workspace.number().is_some()
+            || routes_to(&doc, workspace)
+            || has_launch(&doc, workspace));
     set_workspace_monitor(&mut doc, workspace, (!clear).then(|| selector.as_str()));
     let rendered = doc.to_string();
     let parsed = Config::parse(&rendered)
@@ -115,6 +117,27 @@ pub fn save_workspace_monitor_at(
     write_config_atomic(path, rendered.as_bytes())
         .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
     Ok(parsed)
+}
+
+/// Whether `workspace`'s entry in `workspaces` sets `launch`.
+fn has_launch(doc: &DocumentMut, workspace: WorkspaceId) -> bool {
+    match doc.get("workspaces") {
+        Some(Item::ArrayOfTables(tables)) => tables.iter().any(|table| {
+            table
+                .get("workspace")
+                .and_then(Item::as_value)
+                .and_then(workspace_of)
+                == Some(workspace)
+                && table.contains_key("launch")
+        }),
+        Some(Item::Value(Value::Array(entries))) => entries.iter().any(|entry| {
+            entry.as_inline_table().is_some_and(|table| {
+                table.get("workspace").and_then(workspace_of) == Some(workspace)
+                    && table.contains_key("launch")
+            })
+        }),
+        _ => false,
+    }
 }
 
 /// Whether any `[[rules]]` entry names `workspace`.
@@ -169,6 +192,18 @@ fn set_workspace_monitor(doc: &mut DocumentMut, workspace: WorkspaceId, monitor:
                 }
             }
             (Some(index), None) => {
+                if entries
+                    .get(index)
+                    .and_then(Value::as_inline_table)
+                    .is_some_and(|table| table.contains_key("launch"))
+                {
+                    if let Some(table) = entries.get_mut(index).and_then(Value::as_inline_table_mut)
+                    {
+                        table.remove("monitor");
+                        table.fmt();
+                    }
+                    return;
+                }
                 let comment =
                     comment_lines(entries.get(index).and_then(|entry| entry.decor().prefix()));
                 entries.remove(index);
@@ -219,6 +254,15 @@ fn set_workspace_monitor(doc: &mut DocumentMut, workspace: WorkspaceId, monitor:
             }
         }
         (Some(index), None) => {
+            if tables
+                .get(index)
+                .is_some_and(|table| table.contains_key("launch"))
+            {
+                if let Some(table) = tables.get_mut(index) {
+                    table.remove("monitor");
+                }
+                return;
+            }
             let removed = tables
                 .get(index)
                 .map(|table| (table.position(), comment_lines(table.decor().prefix())));
@@ -540,7 +584,7 @@ mod tests {
             saved[0]
         );
         let routed = format!(
-            "{source}\n[[rules]]\nbundle_id = \"x\"\naction = \"route\"\nworkspace = \"A\"\n"
+            "{source}\n[[rules]]\nbundle_id = \"com.example.x\"\naction = \"route\"\nworkspace = \"A\"\n"
         );
         let saved = save("routed", &routed, &[(a, DisplaySelector::Main)]);
         assert!(!saved[0].contains("[[workspaces]]"), "{}", saved[0]);

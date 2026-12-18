@@ -84,8 +84,8 @@ fn rules_map_includes_workspace_10_by_default_and_once_when_referenced() {
         document: None,
     };
     assert_eq!(
-        config.disposition("com.example.Editor", &sample_window),
-        spaceman::config::WindowDisposition::Route(ws10)
+        config.patch("com.example.Editor", &sample_window),
+        spaceman::config::DispositionPatch::from(spaceman::config::WindowDisposition::Route(ws10))
     );
     let after_add = Layout::new(&doc, WIDTH);
     assert_eq!(after_add.grid.tiles, expected_numbered);
@@ -283,7 +283,7 @@ fn rules_ui() -> Ui {
     ui
 }
 
-fn disposition(doc: &Doc, bundle_id: &str) -> spaceman::config::WindowDisposition {
+fn patch(doc: &Doc, bundle_id: &str) -> spaceman::config::DispositionPatch {
     let window = spaceman::ObservedWindow {
         id: spaceman::PhysicalWindowId {
             app: spaceman::AppInstanceId {
@@ -304,7 +304,7 @@ fn disposition(doc: &Doc, bundle_id: &str) -> spaceman::config::WindowDispositio
     };
     spaceman::config::Config::parse(&doc.source())
         .unwrap()
-        .disposition(bundle_id, &window)
+        .patch(bundle_id, &window)
 }
 
 #[test]
@@ -470,7 +470,10 @@ fn built_in_floats_are_default_chips_and_take_a_tile_or_pin_override() {
     // A chip is not a rule: nothing about Stickies is in the file, and it floats anyway.
     assert_eq!(on_map(&ui, STICKIES), None);
     assert!(!ui.doc.source().contains(STICKIES));
-    assert_eq!(disposition(&ui.doc, STICKIES), WindowDisposition::Floating);
+    assert_eq!(
+        patch(&ui.doc, STICKIES),
+        spaceman::config::DispositionPatch::from(WindowDisposition::Floating)
+    );
     // The chips sit under the map and change none of its drop targets.
     let (with, without) = (
         Layout::with_running(&ui.doc, WIDTH, &ui.default_floats).grid,
@@ -488,7 +491,10 @@ fn built_in_floats_are_default_chips_and_take_a_tile_or_pin_override() {
         "{}",
         ui.doc.source()
     );
-    assert_eq!(disposition(&ui.doc, STICKIES), WindowDisposition::Tiled);
+    assert_eq!(
+        patch(&ui.doc, STICKIES),
+        spaceman::config::DispositionPatch::from(WindowDisposition::Tiled)
+    );
     assert_eq!(chips(&ui), [(STICKIES, true), (CALCULATOR, false)]);
     ui.default_floats.clear();
     assert_eq!(chips(&ui), [(STICKIES, true)]);
@@ -502,7 +508,10 @@ fn built_in_floats_are_default_chips_and_take_a_tile_or_pin_override() {
     ui.default_floats = vec![STICKIES.to_owned()];
     ui.set_default_float(STICKIES, Some(Place::Pin));
     assert!(ui.doc.source().contains("action = \"pin\""));
-    assert_eq!(disposition(&ui.doc, STICKIES), WindowDisposition::Pinned);
+    assert_eq!(
+        patch(&ui.doc, STICKIES),
+        spaceman::config::DispositionPatch::from(WindowDisposition::Pinned)
+    );
     assert!(chips(&ui).is_empty());
     assert_eq!(on_map(&ui, STICKIES), Some(Place::Pin));
 }

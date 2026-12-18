@@ -27,7 +27,14 @@ pub(super) fn retain_root(
                     auto_axis,
                     children: Vec::new(),
                 },
-                1 if matches!(surviving[0].node, Node::Split { .. }) => {
+                1 if matches!(
+                    surviving[0].node,
+                    Node::Split {
+                        axis: child_axis,
+                        ..
+                    } if reorient || child_axis == axis
+                ) =>
+                {
                     let mut promoted = surviving.remove(0).node;
                     if reorient && shrank {
                         reorient_dwindle(&mut promoted, output);
@@ -217,5 +224,100 @@ pub(super) fn extract(node: Node, slot: SlotId) -> (Option<Node>, Option<Node>) 
                 None,
             )
         }
+    }
+}
+
+fn replace_leaf(node: &mut Node, from: SlotId, to: SlotId) -> bool {
+    match node {
+        Node::Leaf(slot) if *slot == from => {
+            *slot = to;
+            true
+        }
+        Node::Leaf(_) => false,
+        Node::Split { children, .. } => children
+            .iter_mut()
+            .any(|child| replace_leaf(&mut child.node, from, to)),
+    }
+}
+
+impl super::LayoutTree {
+    /// Replaces leaf `from` in place with `to`, preserving split axes, weights, and siblings.
+    pub(crate) fn replace_slot(&mut self, from: SlotId, to: SlotId) -> bool {
+        if from == to || self.root.contains(to) {
+            return false;
+        }
+        replace_leaf(&mut self.root, from, to)
+    }
+
+    /// Clones this tree pruned down to `retained` leaves, preserving relative order and weights.
+    pub(crate) fn retained_for(
+        &self,
+        retained: &HashSet<SlotId>,
+        fallback_axis: Axis,
+        output: Rect,
+        reorient: bool,
+    ) -> Self {
+        let mut tree = Self {
+            root: retain_root(self.root.clone(), retained, fallback_axis, output, reorient),
+        };
+        if reorient {
+            tree.unwrap_single_split_root();
+        }
+        tree
+    }
+
+    /// Syncs leaves to `ordered_ids` (pruning absent IDs and inserting new ones in order).
+    pub(crate) fn sync_ids(
+        &mut self,
+        fallback_axis: Axis,
+        ordered_ids: &[SlotId],
+        mut anchor: Option<SlotId>,
+        mode: crate::config::LayoutMode,
+        output: Rect,
+        mut shown: Option<&Self>,
+    ) -> bool {
+        let retained: HashSet<SlotId> = ordered_ids.iter().copied().collect();
+        let existing: HashSet<SlotId> = self.slots().into_iter().collect();
+        if existing == retained && existing.len() == ordered_ids.len() {
+            return false;
+        }
+        if !existing.is_subset(&retained) {
+            shown = None;
+        }
+        let reorient =
+            mode == crate::config::LayoutMode::Dwindle && output.width > 0 && output.height > 0;
+        let root = std::mem::replace(
+            &mut self.root,
+            Node::Split {
+                axis: fallback_axis,
+                auto_axis: false,
+                children: Vec::new(),
+            },
+        );
+        self.root = retain_root(root, &retained, fallback_axis, output, reorient);
+        if reorient {
+            self.unwrap_single_split_root();
+        }
+        for &id in ordered_ids {
+            if existing.contains(&id) {
+                continue;
+            }
+            match mode {
+                crate::config::LayoutMode::Dwindle => {
+                    anchor = Some(self.insert_dwindle(id, anchor, output, shown));
+                    shown = None;
+                }
+                crate::config::LayoutMode::Columns => {
+                    if let Some(previous) = anchor
+                        && super::insert_sibling(&mut self.root, previous, id)
+                    {
+                        anchor = Some(id);
+                    } else {
+                        self.append(fallback_axis, id, 1);
+                    }
+                }
+            }
+        }
+        true
     }
 }

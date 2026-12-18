@@ -624,3 +624,297 @@ fn move_workspace_leaves_a_replacement_tile_minimized_while_away_alone() {
             if window == &minimized
     )));
 }
+
+#[test]
+fn minimized_window_is_not_refocused_or_raised_by_reclaim_fullscreen_restore_or_move_workspace() {
+    let app = AppInstanceId {
+        pid: 42,
+        launched_at: 1,
+    };
+    let target = crate::PhysicalWindowId {
+        app: app.clone(),
+        window_id: 401,
+    };
+    let sibling_ws2 = crate::PhysicalWindowId {
+        app: app.clone(),
+        window_id: 402,
+    };
+    let cancelled = AtomicBool::new(false);
+
+    // Case 1: `reclaim_from_sibling` must NOT refocus a just-minimized/set-aside target when
+    // macOS hands focus to a sibling window on another workspace within `FOCUS_SETTLE`.
+    let mut backend = FakeBackend {
+        focused: Some(sibling_ws2.clone()),
+        frontmost: Some(app.clone()),
+        observation: Some(crate::NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: vec![],
+        }),
+        ..FakeBackend::default()
+    };
+    backend.frames.insert(target.clone(), frame(1));
+    backend.frames.insert(sibling_ws2.clone(), frame(2));
+    backend.set_aside.insert(target.clone());
+    let mut rt = runtime(backend);
+    bind(&mut rt, WorkspaceId::ONE, &target);
+    bind(&mut rt, WorkspaceId::TWO, &sibling_ws2);
+    let now = rt.backend.now();
+    rt.focus.request(now, target.clone(), std::iter::empty());
+    let visible = rt.visible_workspaces(&outputs());
+    rt.reclaim_from_sibling(&sibling_ws2, &visible);
+    assert!(
+        !rt.backend
+            .calls
+            .iter()
+            .any(|call| matches!(call, BackendCall::Focus(w) if w == &target)),
+        "reclaim_from_sibling must not focus/deminiaturize a set-aside target"
+    );
+
+    // Case 2: `restores_fullscreen` in `run_cycle` must NOT focus or raise a minimized/set-aside
+    // `preferred_focus` tile on a Fullscreen Layout workspace, and must still settle the restore.
+    let mut backend_fs = FakeBackend {
+        observation: Some(crate::NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: vec![crate::AppObservation::Unavailable {
+                app: app.clone(),
+                error: "busy".into(),
+            }],
+        }),
+        ..FakeBackend::default()
+    };
+    backend_fs.frames.insert(target.clone(), frame(1));
+    backend_fs.set_aside.insert(target.clone());
+    let mut rt_fs = runtime(backend_fs);
+    bind(&mut rt_fs, WorkspaceId::ONE, &target);
+    rt_fs
+        .workspaces
+        .set_deck(WorkspaceId::ONE, crate::workspace::DeckMode::Monocle);
+    rt_fs.workspaces.remember_focus(WorkspaceId::ONE, &target);
+    rt_fs.focus.restore_fullscreen_on(WorkspaceId::ONE);
+    rt_fs.cycle(outputs(), &cancelled).unwrap();
+    assert!(
+        !rt_fs.backend.calls.iter().any(|call| matches!(
+            call,
+            BackendCall::Focus(w) | BackendCall::Raise(w) if w == &target
+        )),
+        "restores_fullscreen must not focus or raise a set-aside tile"
+    );
+    assert!(
+        rt_fs.workspaces.windows(WorkspaceId::ONE).contains(&target)
+            && rt_fs.workspaces.deck(WorkspaceId::ONE).is_monocle(),
+        "slot must stay bound in Monocle across reconcile so cycle.rs restores_fullscreen guard runs"
+    );
+    assert!(
+        !rt_fs.focus.restores_fullscreen(WorkspaceId::ONE),
+        "restores_fullscreen flag must be settled even when preferred_focus is set aside"
+    );
+
+    // Case 3: `move_workspace_to_display` revealing a replacement Fullscreen Layout workspace must
+    // NOT raise a minimized/set-aside `preferred_focus` tile.
+    let moved = window(50);
+    let mut backend_mw = FakeBackend {
+        focused: Some(moved.clone()),
+        frontmost: Some(moved.app.clone()),
+        ..FakeBackend::default()
+    };
+    backend_mw.frames.insert(moved.clone(), frame(10));
+    backend_mw.frames.insert(target.clone(), frame(1));
+    backend_mw.set_aside.insert(target.clone());
+    let mut rt_mw = runtime(backend_mw);
+    bind(&mut rt_mw, WorkspaceId::ONE, &moved);
+    bind(&mut rt_mw, WorkspaceId::TWO, &target);
+    rt_mw
+        .workspaces
+        .set_deck(WorkspaceId::TWO, crate::workspace::DeckMode::Monocle);
+    rt_mw.workspaces.remember_focus(WorkspaceId::TWO, &target);
+    rt_mw
+        .move_workspace_to_display(DisplayTarget::Next, outputs(), &cancelled)
+        .unwrap();
+    assert!(
+        !rt_mw.backend.calls.iter().any(|call| matches!(
+            call,
+            BackendCall::Focus(w) | BackendCall::Raise(w) if w == &target
+        )),
+        "move_workspace_to_display must not raise a set-aside replacement monocle tile"
+    );
+}
+
+#[test]
+fn minimized_float_is_skipped_by_move_workspace_entry_move_window_active_and_cycle_focus() {
+    let app = AppInstanceId {
+        pid: 43,
+        launched_at: 1,
+    };
+    let visible_tile = window(60);
+    let min_float = crate::PhysicalWindowId {
+        app: app.clone(),
+        window_id: 431,
+    };
+    let cancelled = AtomicBool::new(false);
+
+    // 1. `move_workspace_to_display`: minimized float is sole window on `moved_ws` -> must NOT
+    //    be focused when moved to Secondary.
+    let mut backend_mw = FakeBackend::default();
+    backend_mw.frames.insert(min_float.clone(), frame(1));
+    backend_mw.set_aside.insert(min_float.clone());
+    backend_mw.ordered_out.insert(min_float.window_id);
+    let mut rt_mw = runtime(backend_mw);
+    rt_mw.workspaces.float(
+        min_float.clone(),
+        WorkspaceId::ONE,
+        crate::workspace::FloatCause::Manual,
+    );
+    rt_mw
+        .move_workspace_to_display(DisplayTarget::Next, outputs(), &cancelled)
+        .unwrap();
+    assert!(
+        !rt_mw
+            .backend
+            .calls
+            .iter()
+            .any(|call| matches!(call, BackendCall::Focus(w) if w == &min_float)),
+        "move_workspace_to_display must not focus a minimized float on moved_ws"
+    );
+
+    // 2. `move_window` to an active workspace: minimized float must NOT be focused.
+    let mut backend_mv = FakeBackend::default();
+    backend_mv.frames.insert(min_float.clone(), frame(1));
+    backend_mv.set_aside.insert(min_float.clone());
+    let mut rt_mv = runtime(backend_mv);
+    rt_mv.workspaces.float(
+        min_float.clone(),
+        WorkspaceId::ONE,
+        crate::workspace::FloatCause::Manual,
+    );
+    rt_mv
+        .move_window(min_float.clone(), WorkspaceId::SIX, outputs(), &cancelled)
+        .unwrap();
+    assert!(
+        !rt_mv
+            .backend
+            .calls
+            .iter()
+            .any(|call| matches!(call, BackendCall::Focus(w) if w == &min_float)),
+        "move_window onto an active workspace must not focus a minimized float"
+    );
+
+    // 3. `cycle_focus` (Option+Backtick): skips minimized float on the same workspace.
+    let mut backend_cy = FakeBackend {
+        focused: Some(visible_tile.clone()),
+        frontmost: Some(visible_tile.app.clone()),
+        ..FakeBackend::default()
+    };
+    backend_cy.frames.insert(visible_tile.clone(), frame(10));
+    backend_cy.frames.insert(min_float.clone(), frame(1));
+    backend_cy.set_aside.insert(min_float.clone());
+    backend_cy.ordered_out.insert(min_float.window_id);
+    let mut rt_cy = runtime(backend_cy);
+    bind(&mut rt_cy, WorkspaceId::ONE, &visible_tile);
+    rt_cy.workspaces.float(
+        min_float.clone(),
+        WorkspaceId::ONE,
+        crate::workspace::FloatCause::Manual,
+    );
+    rt_cy.cycle_focus(outputs(), &cancelled).unwrap();
+    assert!(
+        !rt_cy
+            .backend
+            .calls
+            .iter()
+            .any(|call| matches!(call, BackendCall::Focus(w) if w == &min_float)),
+        "cycle_focus must not step onto a minimized/set-aside float"
+    );
+}
+
+#[test]
+fn rollback_move_workspace_preserves_original_display_across_same_coords_replacement() {
+    let all = three_outputs();
+    let displays = all.displays();
+    let main = displays[0].clone();
+    let old_secondary = displays[1].clone();
+    let mut replacement = displays[2].clone();
+    replacement.frame = old_secondary.frame;
+    let connected = macos::DisplayOutputs::new(vec![main.clone(), replacement.clone()]).unwrap();
+
+    let original = crate::Rect {
+        x: old_secondary.frame.x + 120,
+        y: 120,
+        width: 400,
+        height: 300,
+    };
+    let moved = window(70);
+    let floated = window(71);
+    let displaced = window(72);
+    let displaced_frame = crate::Rect {
+        x: replacement.frame.x + 40,
+        y: 40,
+        width: 500,
+        height: 400,
+    };
+    let mut backend = FakeBackend {
+        frames: HashMap::from([
+            (moved.clone(), frame(40)),
+            (floated.clone(), main_parked_frame(original)),
+            (displaced.clone(), displaced_frame),
+        ]),
+        focused: Some(moved.clone()),
+        frontmost: Some(moved.app.clone()),
+        ..FakeBackend::default()
+    };
+    backend.refuses_parking.insert(displaced.clone());
+
+    let mut rt = runtime(backend);
+    rt.note_outputs(&all);
+    bind(&mut rt, WorkspaceId::ONE, &moved);
+    rt.workspaces
+        .own_floating(floated.clone(), WorkspaceId::TWO);
+    bind(&mut rt, WorkspaceId::SIX, &displaced);
+    rt.parked
+        .insert(floated.clone(), original, Some(old_secondary.id.clone()));
+    rt.persist_parked().unwrap();
+
+    // Unplug old_secondary and plug in replacement at identical coordinates.
+    rt.note_outputs(&connected);
+    rt.backend.calls.clear();
+
+    let cancelled = AtomicBool::new(false);
+    let Err(error) =
+        rt.move_workspace_to_display(DisplayTarget::Next, connected.clone(), &cancelled)
+    else {
+        panic!("move_workspace_to_display should roll back when displaced parking fails");
+    };
+    assert!(error.contains("could not be parked"), "{error}");
+
+    let record = rt.parked.record(&floated).unwrap();
+    assert_eq!(record.original, original);
+    assert_eq!(
+        record.original_display.as_deref(),
+        Some(old_secondary.id.as_str())
+    );
+    assert!(!rt.parked.is_restoring(&floated));
+    assert_eq!(rt.parked.reparks(&floated), 0);
+    assert_eq!(rt.backend.persisted.get(&floated), Some(&original));
+
+    // Pause/quit (#406) and retry both target main, not the replacement display.
+    assert!(
+        main.frame
+            .contains_center(rt.recovery_target(&floated).unwrap())
+    );
+    assert!(
+        main.frame
+            .contains_center(rt.incoming_recovery_target(&floated, &connected).unwrap())
+    );
+
+    rt.backend.refuses_parking.remove(&displaced);
+    rt.move_workspace_to_display(DisplayTarget::Next, connected, &cancelled)
+        .unwrap();
+    assert!(!rt.parked.contains_key(&floated));
+    let restored = rt.backend.frames[&floated];
+    assert!(
+        main.frame.contains_center(restored),
+        "expected retried move-workspace to restore float onto main {:?}, got {restored:?}",
+        main.frame
+    );
+}

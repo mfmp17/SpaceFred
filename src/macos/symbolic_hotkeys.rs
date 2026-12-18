@@ -223,6 +223,10 @@ impl CommandTabSwitch for SkyLightSwitch {
     fn set_enabled(&self, enabled: bool) -> Result<(), String> {
         set_command_tab_enabled(enabled)
     }
+
+    fn is_enabled(&self) -> Option<bool> {
+        command_tab_enabled()
+    }
 }
 
 /// Turns the Dock's `⌘Tab` and `⌘⇧Tab` back on whatever turned them off, and forgets any record
@@ -276,7 +280,8 @@ pub(crate) fn install_panic_hook() {
 
 /// `spaceman-agent --symbolic-hotkey-watchdog`: waits, at no CPU, for the agent's end of the
 /// pipe on standard input to close (a clean exit, a crash or `kill -9` alike), then turns the
-/// Dock's `⌘Tab` and `⌘⇧Tab` back on.
+/// Dock's `⌘Tab` and `⌘⇧Tab` back on, but only when the agent armed it first: a pipe closed
+/// before Spaceman turned them off, or while another app had them off, restores nothing.
 pub fn run_watchdog() {
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGPIPE] {
         // SAFETY: ignoring a signal installs no handler code. The watchdog must outlive the

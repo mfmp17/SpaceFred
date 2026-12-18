@@ -4,7 +4,10 @@
 #[cfg(test)]
 mod tests;
 
-use std::time::SystemTime;
+use std::{
+    path::Path,
+    time::{Duration, Instant, SystemTime},
+};
 
 use rune::{El, Tx, row, text};
 use spaceman::journal::{
@@ -26,6 +29,7 @@ pub(crate) const SCENES: &[Scene] = &[("activity", |ui| {
 
 const WINDOW_24H_MS: u64 = 24 * 3_600 * 1_000;
 const MAX_ROWS: usize = 16;
+const VITALS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tone {
@@ -233,43 +237,148 @@ fn activity_row(line: &JournalLine, now_ms: u64) -> Option<ActivityRow> {
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
 #[derive(Clone, Default)]
 pub struct ActivityPane {
-    stamp: Option<(Option<SystemTime>, u64)>,
+    live_stamp: Option<FileStamp>,
+    rotated_stamp: Option<FileStamp>,
+    live_offset: u64,
+    lines: Vec<JournalLine>,
+    skipped: usize,
     loaded: bool,
+    vitals: String,
+    vitals_at: Option<Instant>,
     pub error: Option<String>,
     pub report: DoctorReport,
     fixture_vitals: Option<String>,
 }
 
 impl ActivityPane {
-    /// Reloads the journal when the pane is visible and the file changed since the last read.
+    /// Primes vitals and journal state when entering the Activity pane so the
+    /// initial instant frame renders populated data instead of blank defaults.
+    pub fn prepare_open(&mut self, fixture: bool) {
+        if fixture {
+            return;
+        }
+        self.vitals_at = None;
+        let _ = self.poll(true, false);
+    }
+
+    /// Polls the journal (incrementally tailing appends) and refreshes process vitals at 1 Hz
+    /// while the Activity pane is visible.
     pub fn poll(&mut self, visible: bool, fixture: bool) -> bool {
         if !visible || fixture {
             return false;
         }
-        if self.loaded && self.stamp == journal_stamp() {
+        let mut changed = false;
+        let now = Instant::now();
+        if self
+            .vitals_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= VITALS_POLL_INTERVAL)
+        {
+            self.vitals_at = Some(now);
+            let next = process_vitals();
+            if next != self.vitals {
+                self.vitals = next;
+                changed = true;
+            }
+        }
+        let Some((live, rotated)) = spaceman::journal::default_paths() else {
+            if !self.loaded {
+                self.loaded = true;
+                self.error = Some("HOME is unavailable".into());
+                return true;
+            }
+            return changed;
+        };
+        if self.poll_paths(&live, &rotated, spaceman::journal::unix_millis()) {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Reads or incrementally tails `live` (with `rotated` fallback on first load or rotation).
+    pub(crate) fn poll_paths(&mut self, live: &Path, rotated: &Path, now_ms: u64) -> bool {
+        let live_stamp = file_stamp(live);
+        let rotated_stamp = file_stamp(rotated);
+        if self.loaded && self.live_stamp == live_stamp && self.rotated_stamp == rotated_stamp {
             return false;
         }
-        self.reload();
+        let live_len = live_stamp.map_or(0, |stamp| stamp.len);
+        let same_live_file = match (self.live_stamp, live_stamp) {
+            #[cfg(unix)]
+            (Some(prev), Some(curr)) => prev.dev == curr.dev && prev.ino == curr.ino,
+            #[cfg(not(unix))]
+            (Some(_), Some(_)) => true,
+            _ => false,
+        };
+        let can_tail = self.loaded
+            && self.error.is_none()
+            && self.rotated_stamp == rotated_stamp
+            && same_live_file
+            && live_len >= self.live_offset;
+        if can_tail {
+            if live_len > self.live_offset {
+                match spaceman::journal::read_from(live, self.live_offset) {
+                    Ok((appended, skipped, next_offset)) => {
+                        self.live_offset = next_offset;
+                        self.skipped += skipped;
+                        self.lines.extend(appended);
+                        let cutoff = now_ms.saturating_sub(WINDOW_24H_MS);
+                        self.lines.retain(|line| line.t >= cutoff);
+                        self.live_stamp = live_stamp;
+                        self.report = DoctorReport::from_lines(&self.lines, now_ms, self.skipped);
+                        return true;
+                    }
+                    Err(error) => {
+                        self.error = Some(error);
+                        self.live_stamp = live_stamp;
+                        return true;
+                    }
+                }
+            }
+            self.live_stamp = live_stamp;
+            return false;
+        }
+        self.reload_paths(live, rotated, live_stamp, rotated_stamp, now_ms);
         true
     }
 
-    fn reload(&mut self) {
+    fn reload_paths(
+        &mut self,
+        live: &Path,
+        rotated: &Path,
+        live_stamp: Option<FileStamp>,
+        rotated_stamp: Option<FileStamp>,
+        now_ms: u64,
+    ) {
         self.loaded = true;
-        self.stamp = journal_stamp();
-        let Some((live, rotated)) = spaceman::journal::default_paths() else {
-            self.error = Some("HOME is unavailable".into());
-            return;
-        };
-        match spaceman::journal::read(&[&rotated, &live]) {
-            Ok((lines, skipped)) => {
+        self.live_stamp = live_stamp;
+        self.rotated_stamp = rotated_stamp;
+        match read_full(rotated, live) {
+            Ok((mut lines, skipped, live_offset)) => {
+                let cutoff = now_ms.saturating_sub(WINDOW_24H_MS);
+                lines.retain(|line| line.t >= cutoff);
                 self.error = None;
-                let now_ms = spaceman::journal::unix_millis();
-                self.report = DoctorReport::from_lines(&lines, now_ms, skipped);
+                self.lines = lines;
+                self.skipped = skipped;
+                self.live_offset = live_offset;
+                self.report = DoctorReport::from_lines(&self.lines, now_ms, skipped);
             }
             Err(error) => {
                 self.error = Some(error);
+                self.lines.clear();
+                self.skipped = 0;
+                self.live_offset = 0;
             }
         }
     }
@@ -318,8 +427,14 @@ impl ActivityPane {
             },
         ];
         Self {
-            stamp: None,
+            live_stamp: None,
+            rotated_stamp: None,
+            live_offset: 0,
+            lines: Vec::new(),
+            skipped: 0,
             loaded: true,
+            vitals: String::new(),
+            vitals_at: None,
             error: None,
             report: DoctorReport::from_lines(&lines, now_ms, 0),
             fixture_vitals: Some("28 MB · 34 fds".into()),
@@ -332,8 +447,8 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
     let vitals = ui
         .activity
         .fixture_vitals
-        .clone()
-        .unwrap_or_else(process_vitals);
+        .as_deref()
+        .unwrap_or(ui.activity.vitals.as_str());
 
     let (runtime_desc, runtime_dot) = match ui.agent.as_ref() {
         Some(agent) if agent.automatic => {
@@ -351,7 +466,10 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
             (active, p.success())
         }
         Some(agent) if !agent.accessibility => (
-            "Paused · Accessibility permission required".into(),
+            format!(
+                "Paused · {} permission required",
+                spaceman::permission_guide::list_name()
+            ),
             p.warning(),
         ),
         Some(_) => ("Paused · Parked windows restored".into(), p.muted()),
@@ -543,10 +661,26 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
     scroll_body("activity-body", controls::page("sections", sections))
 }
 
-fn journal_stamp() -> Option<(Option<SystemTime>, u64)> {
-    let (live, _) = spaceman::journal::default_paths()?;
-    let metadata = std::fs::metadata(live).ok()?;
-    Some((metadata.modified().ok(), metadata.len()))
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(FileStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+        #[cfg(unix)]
+        dev: metadata.dev(),
+        #[cfg(unix)]
+        ino: metadata.ino(),
+    })
+}
+
+fn read_full(rotated: &Path, live: &Path) -> Result<(Vec<JournalLine>, usize, u64), String> {
+    let (mut lines, mut skipped) = spaceman::journal::read(&[rotated])?;
+    let (live_lines, live_skipped, live_offset) = spaceman::journal::read_from(live, 0)?;
+    lines.extend(live_lines);
+    skipped += live_skipped;
+    Ok((lines, skipped, live_offset))
 }
 
 pub(crate) fn process_vitals() -> String {

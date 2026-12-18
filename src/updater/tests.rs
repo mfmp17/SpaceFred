@@ -340,13 +340,13 @@ fn quitting_installs_a_ready_update_for_the_next_launch() {
     let updater = Updater::with_phase(Phase::Checking);
     assert_eq!(updater.shared.lock().adopt(staged("0.3.3", 'a')), None);
     let mut installed = Vec::new();
-    let version = updater
+    let outcome = updater
         .apply_for(Some(UpdateChannel::Stable), Ok(updates.clone()), |staged| {
             installed.push(staged.update.clone());
             Ok(())
         })
         .unwrap();
-    assert_eq!(version, "0.3.3");
+    assert_eq!(outcome, InstallOutcome::Installed("0.3.3".into()));
     assert_eq!(installed.len(), 1);
     // The receipt names it once it runs, and no later check can stage another.
     let receipt = receipt_for(&updates, &"e".repeat(64)).unwrap();
@@ -355,16 +355,137 @@ fn quitting_installs_a_ready_update_for_the_next_launch() {
     assert!(updater.install_on_quit().is_none());
     assert!(updater.shared.lock().adopt(staged("0.3.4", 'b')).is_some());
 
-    // A swap that fails leaves Spaceman as it was, and the quit goes on.
+    // A swap that fails leaves Spaceman and its previous receipt untouched.
     let updater = Updater::with_phase(Phase::Idle);
-    assert_eq!(updater.shared.lock().adopt(staged("0.3.3", 'a')), None);
+    let mut failed = staged("0.3.4", 'b');
+    failed.executable = "f".repeat(64);
+    assert_eq!(updater.shared.lock().adopt(failed), None);
     let error = updater
         .apply_for(Some(UpdateChannel::Stable), Ok(updates.clone()), |_| {
-            Err("read-only".into())
+            Err(bundle::InstallError::BeforeSwap("read-only".into()))
         })
         .unwrap_err();
     assert_eq!(error, "read-only");
     assert_eq!(updater.status(), UiUpdateStatus::Failed);
+    assert_eq!(
+        receipt_for(&updates, &"e".repeat(64)).unwrap().version,
+        "0.3.3"
+    );
+    assert_eq!(receipt_for(&updates, &"f".repeat(64)), None);
+    drop(std::fs::remove_dir_all(updates));
+}
+
+#[test]
+fn relaunch_spawn_failure_after_swap_keeps_backup_and_marks_installed() {
+    let updates = temporary("relaunch-failed");
+    let staging = updates.join(".Spaceman-update-0.3.3");
+    let backup_app = staging.join("Spaceman.app");
+    std::fs::create_dir_all(&backup_app).unwrap();
+    std::fs::write(backup_app.join("marker"), "previous").unwrap();
+
+    let updater = Updater::with_phase(Phase::Idle);
+    let update = StagedUpdate {
+        channel: UpdateChannel::Stable,
+        staged: bundle::Staged {
+            update: backup_app.clone(),
+            installed: updates.join("Spaceman.app"),
+        },
+        sha256: "a".repeat(64),
+        version: "0.3.3".into(),
+        executable: "e".repeat(64),
+    };
+    assert_eq!(updater.shared.lock().adopt(update), None);
+
+    let outcome = updater
+        .apply_for(Some(UpdateChannel::Stable), Ok(updates.clone()), |_| {
+            Err(bundle::InstallError::Relaunch(
+                "couldn't schedule the relaunch: EAGAIN".into(),
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        outcome,
+        InstallOutcome::NeedsReopen {
+            version: "0.3.3".into(),
+            error: "couldn't schedule the relaunch: EAGAIN".into(),
+        }
+    );
+    // The backup bundle in staging (the previous version) is kept, not deleted.
+    assert!(backup_app.join("marker").is_file());
+    // The receipt stays valid for the swapped-in version, and status is not Failed.
+    assert_eq!(
+        receipt_for(&updates, &"e".repeat(64)).unwrap().version,
+        "0.3.3"
+    );
+    assert_eq!(
+        updater.status(),
+        UiUpdateStatus::NeedsReopen {
+            version: "0.3.3".into(),
+        }
+    );
+    assert!(!updater.status().can_check());
+    assert!(!updater.ready());
+    assert!(updater.shared.lock().stop);
+    assert!(updater.install_on_quit().is_none());
+    assert!(updater.shared.lock().adopt(staged("0.3.4", 'b')).is_some());
+
+    // An in-flight check finishing after NeedsReopen discards its own aborted
+    // staging folder instead of leaking it, and never removes the backup bundle.
+    let aborted_staging = updates.join(".Spaceman-update-0.3.3-aborted");
+    let aborted_app = aborted_staging.join("Spaceman.app");
+    std::fs::create_dir_all(&aborted_app).unwrap();
+    finish_stage(
+        &updater.shared,
+        &updates.join("Spaceman.app"),
+        StagedUpdate {
+            channel: UpdateChannel::Stable,
+            staged: bundle::Staged {
+                update: aborted_app,
+                installed: updates.join("Spaceman.app"),
+            },
+            sha256: "a".repeat(64),
+            version: "0.3.3".into(),
+            executable: "e".repeat(64),
+        },
+    );
+    assert!(
+        !aborted_staging.exists(),
+        "aborted staging dir must not leak"
+    );
+    assert!(
+        backup_app.join("marker").is_file(),
+        "backup bundle must remain"
+    );
+
+    // By contrast, a pre-swap failure discards the unused staging folder and sets Failed.
+    let failed_staging = updates.join(".Spaceman-update-0.3.4");
+    let failed_app = failed_staging.join("Spaceman.app");
+    std::fs::create_dir_all(&failed_app).unwrap();
+    let updater = Updater::with_phase(Phase::Idle);
+    let failed_update = StagedUpdate {
+        channel: UpdateChannel::Stable,
+        staged: bundle::Staged {
+            update: failed_app,
+            installed: updates.join("Spaceman.app"),
+        },
+        sha256: "b".repeat(64),
+        version: "0.3.4".into(),
+        executable: "f".repeat(64),
+    };
+    assert_eq!(updater.shared.lock().adopt(failed_update), None);
+    let err = updater
+        .apply_for(Some(UpdateChannel::Stable), Ok(updates.clone()), |_| {
+            Err(bundle::InstallError::BeforeSwap("swap refused".into()))
+        })
+        .unwrap_err();
+    assert_eq!(err, "swap refused");
+    assert!(!failed_staging.exists());
+    assert_eq!(updater.status(), UiUpdateStatus::Failed);
+    assert_eq!(
+        receipt_for(&updates, &"e".repeat(64)).unwrap().version,
+        "0.3.3"
+    );
+    assert_eq!(receipt_for(&updates, &"f".repeat(64)), None);
     drop(std::fs::remove_dir_all(updates));
 }
 
@@ -391,7 +512,7 @@ fn switching_channels_offline_discards_a_staged_update_for_the_old_channel() {
 
     // User switches back to Stable while offline: prepare_check discards the
     // staged Dev bundle before the offline manifest fetch fails.
-    prepare_check(&updater.shared, UpdateChannel::Stable);
+    prepare_check(&updater.shared, Some(UpdateChannel::Stable));
     updater.shared.set_phase(Phase::Failed);
 
     assert!(!staged_root.exists());
@@ -400,7 +521,7 @@ fn switching_channels_offline_discards_a_staged_update_for_the_old_channel() {
     let mut installed = false;
     assert!(
         updater
-            .install_on_quit_for(UpdateChannel::Stable, Ok(updates.clone()), |_| {
+            .install_on_quit_for(Some(UpdateChannel::Stable), Ok(updates.clone()), |_| {
                 installed = true;
                 Ok(())
             })
@@ -433,7 +554,7 @@ fn quitting_respects_the_selected_channel_even_before_a_new_check_runs() {
     let mut installed = false;
     assert!(
         updater
-            .install_on_quit_for(UpdateChannel::Stable, Ok(updates.clone()), |_| {
+            .install_on_quit_for(Some(UpdateChannel::Stable), Ok(updates.clone()), |_| {
                 installed = true;
                 Ok(())
             })
@@ -452,17 +573,39 @@ fn quitting_respects_the_selected_channel_even_before_a_new_check_runs() {
             .adopt(staged_for(UpdateChannel::Dev, "0.0.0-dev-62", 'd')),
         None
     );
-    prepare_check(&updater.shared, UpdateChannel::Dev);
+    prepare_check(&updater.shared, Some(UpdateChannel::Dev));
     updater.shared.set_phase(Phase::Failed);
     assert!(updater.ready());
     let mut installed_dev = false;
     let outcome = updater
-        .install_on_quit_for(UpdateChannel::Dev, Ok(updates.clone()), |_| {
+        .install_on_quit_for(Some(UpdateChannel::Dev), Ok(updates.clone()), |_| {
             installed_dev = true;
             Ok(())
         })
         .unwrap();
     assert_eq!(outcome.unwrap(), "0.0.0-dev-62");
     assert!(installed_dev);
+
+    // Unreadable config (selected = None) keeps and installs the staged Dev update rather than
+    // falling back to Stable and deleting it.
+    let updater = Updater::with_phase(Phase::Idle);
+    assert_eq!(
+        updater
+            .shared
+            .lock()
+            .adopt(staged_for(UpdateChannel::Dev, "0.0.0-dev-63", 'e')),
+        None
+    );
+    prepare_check(&updater.shared, None);
+    assert!(updater.ready());
+    let mut installed_unknown = false;
+    let outcome = updater
+        .install_on_quit_for(None, Ok(updates.clone()), |_| {
+            installed_unknown = true;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(outcome.unwrap(), "0.0.0-dev-63");
+    assert!(installed_unknown);
     drop(std::fs::remove_dir_all(updates));
 }

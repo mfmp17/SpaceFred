@@ -157,7 +157,9 @@ impl Workspaces {
         workspace: WorkspaceId,
         cause: FloatCause,
     ) {
-        debug_assert!(self.workspace_of(&window).is_none());
+        if self.workspace_of(&window).is_some() {
+            return;
+        }
         let pin = match self.residency.get(&window) {
             Some(Residency::Floating { pin, .. }) => pin,
             _ => Pin::default(),
@@ -177,6 +179,9 @@ impl Workspaces {
     /// A summoned scratchpad window moved to another workspace leaves the scratchpad and
     /// floats there by hand.
     pub(crate) fn own_floating(&mut self, window: PhysicalWindowId, workspace: WorkspaceId) {
+        if self.workspace_of(&window).is_some() {
+            return;
+        }
         let cause = match self.residency.get(&window) {
             Some(Residency::Floating { cause, .. }) => cause,
             Some(Residency::Scratchpad {
@@ -184,7 +189,8 @@ impl Workspaces {
                 ..
             }) if shown == workspace => return,
             Some(Residency::Scratchpad { .. }) => FloatCause::Manual,
-            Some(Residency::Tiled { .. }) | None => FloatCause::Automatic,
+            Some(Residency::Tiled { .. }) => return,
+            None => FloatCause::Automatic,
         };
         self.float(window, workspace, cause);
     }
@@ -225,6 +231,18 @@ impl Workspaces {
         )
     }
 
+    /// Whether `window` held a tile before its current float residency.
+    #[must_use]
+    pub(crate) fn is_former_tile(&self, window: &PhysicalWindowId) -> bool {
+        self.residency.former_tiles.contains(window)
+    }
+
+    /// Marks an already-floating `window` as having previously held a tile (for example a
+    /// minimized or Space-returning tile that briefly arrived non-resizable or rule-floated).
+    pub(crate) fn mark_former_tile(&mut self, window: PhysicalWindowId) {
+        self.residency.former_tiles.insert(window);
+    }
+
     /// Floats `window`, which held a tile on `workspace` until now, for `cause`, remembering
     /// that it already took its app's first-window route. The window must hold no tile.
     pub(crate) fn float_former_tile(
@@ -233,6 +251,9 @@ impl Workspaces {
         workspace: WorkspaceId,
         cause: FloatCause,
     ) {
+        if self.workspace_of(&window).is_some() {
+            return;
+        }
         self.float(window.clone(), workspace, cause);
         self.residency.former_tiles.insert(window);
     }
@@ -276,6 +297,9 @@ impl Workspaces {
     /// A shown scratchpad window hands over its scratchpad entry, toggle order and size
     /// included, so the group stays in the scratchpad (#754).
     pub(crate) fn hand_float_to(&mut self, from: &PhysicalWindowId, to: &PhysicalWindowId) -> bool {
+        if self.workspace_of(to).is_some() {
+            return false;
+        }
         match self.residency.get(from) {
             Some(residency) if residency.floating_workspace().is_some() => {
                 let former_tile = self.residency.former_tiles.contains(from);
@@ -300,6 +324,28 @@ impl Workspaces {
         output: crate::Rect,
         anchor: Option<crate::SlotId>,
     ) {
+        self.adopt_recalled_tile(
+            window,
+            workspace,
+            mode,
+            output,
+            anchor,
+            None,
+            &std::collections::HashMap::new(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn adopt_recalled_tile(
+        &mut self,
+        window: PhysicalWindowId,
+        workspace: WorkspaceId,
+        mode: crate::config::LayoutMode,
+        output: crate::Rect,
+        anchor: Option<crate::SlotId>,
+        recalled: Option<&crate::window_memory::RememberedTile>,
+        slot_bundles: &std::collections::HashMap<crate::SlotId, &str>,
+    ) {
         if self.workspace_of(&window).is_some() {
             return;
         }
@@ -310,7 +356,7 @@ impl Workspaces {
             id: crate::SlotId(engine.model().next_slot_id),
             binding: crate::BindingState::Bound(window),
         };
-        engine.insert_slot_with(slot, mode, output, anchor);
+        engine.insert_recalled_slot_with(slot, mode, output, anchor, recalled, slot_bundles);
     }
 
     /// Whether `window` shows on every workspace, by hand or by a `pin` rule.
@@ -392,10 +438,12 @@ impl Workspaces {
     /// Hides a window that holds no tile in the scratchpad, at the back of the toggle order.
     /// Returns false if it was already there.
     pub(crate) fn stash(&mut self, window: PhysicalWindowId, size: Option<(i32, i32)>) -> bool {
-        if matches!(
-            self.residency.get(&window),
-            Some(Residency::Scratchpad { .. })
-        ) {
+        if self.workspace_of(&window).is_some()
+            || matches!(
+                self.residency.get(&window),
+                Some(Residency::Scratchpad { .. })
+            )
+        {
             return false;
         }
         self.forget_floating(&window);
@@ -448,6 +496,46 @@ impl Workspaces {
             None => drop(self.residency.remove(window)),
         }
         true
+    }
+
+    /// Moves every float (preserving its cause and pins) and summoned scratchpad entry on
+    /// `source` onto `target`, returning the windows that moved.
+    pub(crate) fn rehome_residency(
+        &mut self,
+        source: WorkspaceId,
+        target: WorkspaceId,
+    ) -> Vec<PhysicalWindowId> {
+        if source == target {
+            return Vec::new();
+        }
+        let floats: Vec<_> = self
+            .residency
+            .records
+            .iter()
+            .filter_map(|(window, residency)| match *residency {
+                Residency::Floating {
+                    workspace, cause, ..
+                } if workspace == source => Some((window.clone(), cause)),
+                _ => None,
+            })
+            .collect();
+        let mut moved = Vec::with_capacity(floats.len());
+        for (window, cause) in floats {
+            self.float(window.clone(), target, cause);
+            moved.push(window);
+        }
+        for (window, residency) in &mut self.residency.records {
+            if let Residency::Scratchpad {
+                shown_on: shown_on @ Some(_),
+                ..
+            } = residency
+                && *shown_on == Some(source)
+            {
+                *shown_on = Some(target);
+                moved.push(window.clone());
+            }
+        }
+        moved
     }
 
     /// Empties the scratchpad, returning the windows it held.

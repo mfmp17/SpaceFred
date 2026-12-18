@@ -9,6 +9,7 @@ use super::{
         ConfigDoc, RuleDoc, RuleView, format_rule_summary, resolve_config_path, to_json_pretty,
     },
     help,
+    workspaces::split_json_flag,
 };
 
 #[derive(Serialize)]
@@ -90,13 +91,9 @@ pub(crate) fn run(executable: &str, args: &[&str], path_override: Option<&Path>)
 }
 
 fn run_list(args: &[&str], path_override: Option<&Path>) -> Result<String, String> {
-    let mut json = false;
-    for &arg in args {
-        if arg == "--json" {
-            json = true;
-        } else {
-            return Err(format!("unexpected argument: {arg}"));
-        }
+    let (json, positional) = split_json_flag(args)?;
+    if !positional.is_empty() {
+        return Err(format!("unexpected argument: {}", positional[0]));
     }
     let path = resolve_config_path(path_override)?;
     let (doc, _) = ConfigDoc::load_or_default(&path)?;
@@ -176,9 +173,8 @@ fn parse_add_options(args: &[&str]) -> Result<AddOptions, String> {
                     return Err(format!("{flag} specified more than once"));
                 }
                 let value = next_value(flag, inline_value, &mut index)?;
-                if value.trim().is_empty() {
-                    return Err(format!("{flag} cannot be empty"));
-                }
+                spaceman::config::validate_bundle_id(&value)
+                    .map_err(|reason| format!("{flag} {reason}"))?;
                 app = Some(value);
             }
             "--title" => {
@@ -441,40 +437,43 @@ fn run_remove(args: &[&str], path_override: Option<&Path>) -> Result<String, Str
     let (target, json) = parse_remove_args(args)?;
     let path = resolve_config_path(path_override)?;
 
-    let (removed, remaining) = ConfigDoc::edit_locked_removing(&path, |doc| {
-        let mut removed = Vec::new();
-        let mut positions = Vec::new();
-        match target {
-            RemoveTarget::Index(position) => {
-                if position == 0 || position > doc.rules.len() {
-                    return Err(format!(
-                        "rule index {position} is out of range ({} rules configured)",
-                        doc.rules.len()
-                    ));
+    let (removed, remaining) =
+        ConfigDoc::edit_locked_removing(&path, |doc| {
+            let mut removed = Vec::new();
+            let mut positions = Vec::new();
+            match target {
+                RemoveTarget::Index(position) => {
+                    if position == 0 || position > doc.rules.len() {
+                        return Err(format!(
+                            "rule index {position} is out of range ({} rules configured)",
+                            doc.rules.len()
+                        ));
+                    }
+                    let rule = doc.rules.remove(position - 1);
+                    removed.push(RuleView::from_doc(position, &rule));
+                    positions.push(position - 1);
                 }
-                let rule = doc.rules.remove(position - 1);
-                removed.push(RuleView::from_doc(position, &rule));
-                positions.push(position - 1);
-            }
-            RemoveTarget::App(bundle_id) => {
-                let mut kept = Vec::with_capacity(doc.rules.len());
-                for (index, rule) in doc.rules.drain(..).enumerate() {
-                    if rule.bundle_id.as_deref() == Some(bundle_id.as_str()) {
-                        removed.push(RuleView::from_doc(index + 1, &rule));
-                        positions.push(index);
-                    } else {
-                        kept.push(rule);
+                RemoveTarget::App(bundle_id) => {
+                    let mut kept = Vec::with_capacity(doc.rules.len());
+                    for (index, rule) in doc.rules.drain(..).enumerate() {
+                        if rule.bundle_id.as_deref().is_some_and(|value| {
+                            spaceman::config::same_bundle_id(value, &bundle_id)
+                        }) {
+                            removed.push(RuleView::from_doc(index + 1, &rule));
+                            positions.push(index);
+                        } else {
+                            kept.push(rule);
+                        }
+                    }
+                    doc.rules = kept;
+                    if removed.is_empty() {
+                        return Err(format!("no rules found for bundle_id {bundle_id:?}"));
                     }
                 }
-                doc.rules = kept;
-                if removed.is_empty() {
-                    return Err(format!("no rules found for bundle_id {bundle_id:?}"));
-                }
             }
-        }
-        let remaining = doc.rules.len();
-        Ok(((removed, remaining), Some(positions)))
-    })?;
+            let remaining = doc.rules.len();
+            Ok(((removed, remaining), Some(positions)))
+        })?;
     if json {
         to_json_pretty(&RuleRemovedOutput {
             path: path.display().to_string(),
@@ -501,5 +500,32 @@ fn run_remove(args: &[&str], path_override: Option<&Path>) -> Result<String, Str
             "removed {} rules ({remaining} remaining)",
             removed.len()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rules_list_handles_double_dash_like_other_subcommands() {
+        let dir = std::env::temp_dir().join(format!(
+            "spaceman-rules-list-test-{}-{}",
+            std::process::id(),
+            spaceman::config::now().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        assert!(run_list(&["--json", "--"], Some(&path)).is_ok());
+        assert_eq!(
+            run_list(&["--", "--json"], Some(&path)).unwrap_err(),
+            "unexpected argument: --json"
+        );
+        assert_eq!(
+            run_list(&["--bogus"], Some(&path)).unwrap_err(),
+            "unknown option: --bogus"
+        );
+        drop(std::fs::remove_dir_all(dir));
     }
 }

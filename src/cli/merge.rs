@@ -8,9 +8,11 @@
 //! blank line sets off from a removed key or entry is not attached to it: it stays, moved onto
 //! what follows (the next key, the next table, or the end of the file), as Settings does.
 
-use toml_edit::{
-    Array, ArrayOfTables, Decor, DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value,
+use spaceman::config::toml_comments::{
+    detached_prefix as set_off, join_comment_prefix, prepend_decor_comment as prepend,
+    splice_comment_after,
 };
+use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 /// Comments set off from removed keys and entries, each with the document position of the table
 /// header it sat under (`None` before every header), waiting to move onto the next table.
@@ -338,79 +340,16 @@ fn keep_entry_comment(table: &Table, kept: &mut Kept) {
 fn restore(doc: &mut DocumentMut, mut kept: Kept) {
     kept.sort_by_key(|(position, _)| position.unwrap_or(isize::MIN));
     for (position, comment) in kept.into_iter().rev() {
-        if let Some(table) = next_table(doc.as_table_mut(), position.unwrap_or(isize::MIN)) {
-            prepend(table.decor_mut(), &comment);
-        } else {
-            let trailing = doc.trailing().as_str().unwrap_or_default();
-            let trailing = format!("{comment}{trailing}");
-            doc.set_trailing(trailing);
-        }
+        splice_comment_after(doc, position, &comment);
     }
-}
-
-/// The header table that comes first after document position `after`.
-fn next_table(table: &mut Table, after: isize) -> Option<&mut Table> {
-    fn walk<'a>(table: &'a mut Table, after: isize, best: &mut Option<(isize, &'a mut Table)>) {
-        for (_, item) in table.iter_mut() {
-            let subs: Vec<&mut Table> = match item {
-                Item::Table(sub) => vec![sub],
-                Item::ArrayOfTables(array) => array.iter_mut().collect(),
-                _ => continue,
-            };
-            for sub in subs {
-                match header_position(sub) {
-                    Some(position)
-                        if position > after
-                            && best.as_ref().is_none_or(|(current, _)| position < *current) =>
-                    {
-                        *best = Some((position, sub));
-                    }
-                    _ => walk(sub, after, best),
-                }
-            }
-        }
-    }
-    let mut best = None;
-    walk(table, after, &mut best);
-    best.map(|(_, table)| table)
-}
-
-/// The comment lines in a removed item's leading whitespace that a blank line sets off from it,
-/// ending in a newline; the comment directly above the item is attached to it and goes with it.
-fn set_off(prefix: Option<&RawString>) -> Option<String> {
-    let text = prefix?.as_str()?;
-    let mut blank_end = None;
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        offset += line.len();
-        // A whole line only: the indent before the item itself isn't a blank line.
-        if line.ends_with('\n') && line.trim().is_empty() {
-            blank_end = Some(offset);
-        }
-    }
-    let kept = text[..blank_end?].trim_end();
-    kept.contains('#').then(|| format!("{kept}\n"))
 }
 
 fn push_comment(text: &mut String, comment: &str) {
-    if !text.is_empty() {
-        text.push('\n');
-    }
-    text.push_str(comment);
-}
-
-/// Puts `comment` above what `decor` leads, a blank line still setting it off.
-fn prepend(decor: &mut Decor, comment: &str) {
-    let existing = decor
-        .prefix()
-        .and_then(RawString::as_str)
-        .unwrap_or_default();
-    let prefix = if existing.starts_with(['\r', '\n']) {
-        format!("{comment}{existing}")
+    if text.is_empty() {
+        text.push_str(comment);
     } else {
-        format!("{comment}\n{existing}")
-    };
-    decor.set_prefix(prefix);
+        *text = join_comment_prefix(text, comment);
+    }
 }
 
 /// For each new element in order, the old element it continues, if any. Equal lengths pair
@@ -576,6 +515,60 @@ mod tests {
         assert!(
             merged.find("bundle_id = \"b\"") < merged.find("bundle_id = \"c\""),
             "{merged}"
+        );
+    }
+
+    #[test]
+    fn merge_into_preserves_detached_comments_across_dotted_keys_and_eof_comments() {
+        let dotted = "version = 1
+
+[settings]
+
+# Gap notes
+
+gaps.inner = 6
+
+[shortcuts]
+modifier = \"control\"
+";
+        let rendered = "version = 1
+
+[shortcuts]
+modifier = \"control\"
+";
+        let merged = merge_into(dotted, rendered).unwrap();
+        assert!(
+            merged.find("# Gap notes") < merged.find("[shortcuts]"),
+            "dotted subtable comment must stay before [shortcuts]:\n{merged}"
+        );
+
+        let root_dotted = "version = 1
+
+# Root gap note
+
+settings.gaps.inner = 6
+
+[shortcuts]
+modifier = \"control\"
+";
+        let merged = merge_into(root_dotted, rendered).unwrap();
+        assert!(
+            merged.find("# Root gap note") < merged.find("[shortcuts]"),
+            "root dotted comment must stay before [shortcuts]:\n{merged}"
+        );
+
+        let with_eof = "version = 1
+
+# Detached
+
+[labs]
+scratchpad = true
+# Footer
+";
+        let merged = merge_into(with_eof, "version = 1\n").unwrap();
+        assert!(
+            merged.contains("# Detached\n\n# Footer\n"),
+            "blank line before EOF comment must survive:\n{merged:?}"
         );
     }
 }

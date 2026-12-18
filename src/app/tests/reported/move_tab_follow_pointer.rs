@@ -48,10 +48,6 @@ fn monitors() -> macos::DisplayOutputs {
     .unwrap()
 }
 
-fn ws(number: u8) -> WorkspaceId {
-    WorkspaceId::new(number).unwrap()
-}
-
 fn id(number: u32) -> crate::PhysicalWindowId {
     crate::PhysicalWindowId {
         app: AppInstanceId {

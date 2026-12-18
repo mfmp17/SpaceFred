@@ -38,8 +38,7 @@ pub struct Spacing {
     /// A lone tile (one tiled window, or Fullscreen Layout) is centered at this width when the
     /// usable rect is wider; `0` is off.
     pub single_window_max_width: i32,
-    /// A lone tile is centered at this height when the usable rect is taller; `0` is off. It
-    /// is read only with `[labs] single_window_height` on (`Config::spacing` clears it).
+    /// A lone tile is centered at this height when the usable rect is taller; `0` is off.
     pub single_window_max_height: i32,
 }
 

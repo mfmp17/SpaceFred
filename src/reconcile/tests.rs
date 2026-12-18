@@ -774,3 +774,79 @@ fn a_native_tab_handoff_is_pending_only_at_its_tiles_frame() {
         &incoming
     ));
 }
+
+#[test]
+fn frame_matched_replacement_succeeds_without_previous_focused_or_with_lagging_focus() {
+    let tabs = app(10, 1);
+    let tile = Rect {
+        width: 620,
+        ..OUTPUT
+    };
+    // No continuity.previous_focused recorded on this workspace (#718/#763).
+    let model = Model {
+        workspace: crate::model::Workspace {
+            slots: vec![Slot {
+                id: SlotId(1),
+                binding: BindingState::Bound(window(&tabs, 1, tile).id),
+            }],
+        },
+        ..Model::default()
+    };
+    let evidence = ReconciliationEvidence {
+        previous_placements: HashMap::from([(SlotId(1), tile)]),
+        ..ReconciliationEvidence::default()
+    };
+    let settings = Settings::for_output(OUTPUT);
+
+    // Case 1: focused on incoming tab, previous_focused is None.
+    let res = reconcile(
+        &model,
+        &NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: vec![complete(
+                &tabs,
+                "com.example.tabs",
+                Some(2),
+                vec![window(&tabs, 2, tile)],
+            )],
+        },
+        &evidence,
+        &settings,
+    );
+    assert_eq!(res.model.workspace.slots.len(), 1);
+    assert_eq!(res.model.workspace.slots[0].id, SlotId(1));
+    assert_eq!(
+        res.model.workspace.slots[0]
+            .bound_window()
+            .unwrap()
+            .window_id,
+        2
+    );
+
+    // Case 2: focused lagged (None), outgoing window gone, incoming matches exact frame.
+    let res_lag = reconcile(
+        &model,
+        &NativeObservation {
+            cycle: 1,
+            mouse_down: false,
+            applications: vec![complete(
+                &tabs,
+                "com.example.tabs",
+                None,
+                vec![window(&tabs, 2, tile)],
+            )],
+        },
+        &evidence,
+        &settings,
+    );
+    assert_eq!(res_lag.model.workspace.slots.len(), 1);
+    assert_eq!(res_lag.model.workspace.slots[0].id, SlotId(1));
+    assert_eq!(
+        res_lag.model.workspace.slots[0]
+            .bound_window()
+            .unwrap()
+            .window_id,
+        2
+    );
+}

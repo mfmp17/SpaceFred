@@ -8,6 +8,10 @@
 use serde_json::Value;
 
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+/// The largest download a manifest may declare (256 MiB, many times a Spaceman zip). Bytes
+/// are only checked against the SHA-256 once they're all on disk, so a damaged or hostile
+/// manifest must not be able to ask for gigabytes first.
+pub const MAX_TARGET_SIZE: u64 = 256 * 1024 * 1024;
 
 /// A version is display text: never ordered, only shown and tested for
 /// equality. It also names the version directory an update is staged into,
@@ -189,7 +193,7 @@ pub fn parse_manifest(source: &str) -> Option<Manifest> {
             name.clone(),
             Target {
                 url: text(item.get("url")?, 2048)?.to_owned(),
-                size: integer(item.get("size")?, 0, MAX_SAFE_INTEGER)?,
+                size: integer(item.get("size")?, 0, MAX_TARGET_SIZE)?,
                 sha256: text(item.get("sha256")?, 2048)
                     .filter(|sha| is_sha256(sha))?
                     .to_owned(),
@@ -518,6 +522,37 @@ mod tests {
                 decide(app, artifact, "stable", manifest, &install),
                 Decision::Reject { reason }
             );
+        }
+    }
+
+    #[test]
+    fn targets_larger_than_the_cap_reject_the_manifest() {
+        let manifest = |size: u64| {
+            serde_json::json!({
+                "schema": 1,
+                "app": "spaceman",
+                "artifact": "desktop",
+                "channel": "stable",
+                "sequence": 2,
+                "published_at": "2026-11-23T18:47:58Z",
+                "release": {
+                    "version": "1.2.3",
+                    "rollout_percent": 100,
+                    "targets": {
+                        "macos-arm64": { "url": "a.zip", "size": size, "sha256": "c".repeat(64) }
+                    },
+                    "distributions": [{ "kind": "direct" }]
+                }
+            })
+            .to_string()
+        };
+        let parsed = parse_manifest(&manifest(MAX_TARGET_SIZE)).unwrap();
+        assert_eq!(
+            parsed.release.target("macos-arm64").unwrap().size,
+            MAX_TARGET_SIZE
+        );
+        for size in [MAX_TARGET_SIZE + 1, 8 << 30, MAX_SAFE_INTEGER] {
+            assert_eq!(parse_manifest(&manifest(size)), None, "{size}");
         }
     }
 

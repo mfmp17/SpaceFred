@@ -70,7 +70,10 @@ impl Ui {
     /// app that has a rule gets the sheet, to say which windows this one is for.
     pub fn add_app(&mut self, bundle_id: &str, place: Place) {
         self.menu = None;
-        if ruled_apps(&self.doc).iter().any(|id| id == bundle_id) {
+        if ruled_apps(&self.doc)
+            .iter()
+            .any(|id| spaceman::config::same_bundle_id(id, bundle_id))
+        {
             self.open_filter(
                 FilterDraft {
                     bundle_id: bundle_id.to_owned(),

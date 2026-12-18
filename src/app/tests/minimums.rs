@@ -40,7 +40,11 @@ fn a_window_that_refuses_its_tile_width_gets_a_wider_tile_from_its_neighbor() {
     assert_eq!(frames[2].x, frames[1].x + frames[1].width);
     assert_eq!(frames[2].x + frames[2].width, output.width);
     assert_eq!(runtime.backend.frames[&middle], frames[1]);
-    assert!(!runtime.constrained[WorkspaceId::ONE.index()].contains_key(&middle));
+    assert!(
+        !runtime.frame_state[WorkspaceId::ONE.index()]
+            .constrained
+            .contains_key(&middle)
+    );
 }
 
 #[test]
@@ -130,7 +134,11 @@ fn several_minimums_are_fitted_together_from_the_tiles_with_room_to_spare() {
         .map(|frame| frame.width)
         .collect::<Vec<_>>();
     assert_eq!(widths, [450, 400, 150]);
-    assert!(runtime.constrained[WorkspaceId::ONE.index()].is_empty());
+    assert!(
+        runtime.frame_state[WorkspaceId::ONE.index()]
+            .constrained
+            .is_empty()
+    );
 }
 
 #[test]
@@ -181,7 +189,50 @@ fn a_sibling_minimum_revealed_by_refitting_is_fitted_too() {
     // Recompute from the requested [350, 450, 200] split with both
     // minimums known. The two donors contribute in proportion to their slack.
     assert_eq!(widths, [500, 412, 88]);
-    assert!(runtime.constrained[WorkspaceId::ONE.index()].is_empty());
+    assert!(
+        runtime.frame_state[WorkspaceId::ONE.index()]
+            .constrained
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_minimum_clamped_to_the_display_is_capped_to_the_layout_canvas() {
+    let lone = window(10);
+    let mut backend = FakeBackend::default();
+    backend.frames.insert(lone.clone(), frame(0));
+    // The app refuses anything narrower than the whole 1000-point display, as an
+    // app clamped by macOS reports, and no tile inside it can be that wide.
+    backend.minimum_widths.insert(lone.clone(), 1000);
+    let config = Config::parse("version = 1\n[settings.gaps]\ninner = 10\nouter = 20\n").unwrap();
+    let mut runtime = runtime_with_config(backend, config);
+    bind(&mut runtime, WorkspaceId::ONE, &lone);
+
+    runtime.layout_workspace(
+        WorkspaceId::ONE,
+        outputs().main().frame,
+        &AtomicBool::new(false),
+    );
+
+    // 1000 less 20 of padding each side is 960 usable; capping at usable (not canvas = 970)
+    // ensures slot_minimums (+ inner_gap = 970 <= canvas) actually fits on every pass.
+    assert_eq!(runtime.minimum_sizes[&lone], (960, 0));
+}
+
+#[test]
+fn a_display_change_forgets_learned_minimums() {
+    let lone = window(10);
+    let mut runtime = tiled(&[(lone.clone(), 0)]);
+    runtime.minimum_sizes.insert(lone.clone(), (900, 700));
+
+    // The same displays keep what the last layout learned.
+    runtime.note_outputs(&outputs());
+    assert_eq!(runtime.minimum_sizes[&lone], (900, 700));
+
+    // A new arrangement may give every window less room, so a minimum measured
+    // against the old canvas must not pin a tile above what it can now have.
+    runtime.note_outputs(&three_outputs());
+    assert!(runtime.minimum_sizes.is_empty());
 }
 
 #[test]
@@ -225,4 +276,28 @@ fn three_chat_windows_fit_the_laptop_without_changing_the_saved_split() {
     assert_eq!((b.x + b.width, c.x + c.width), (1728, 1728));
     assert!(a.width >= 660 && b.width >= 300 && c.width >= 800);
     assert_eq!(before, runtime.workspaces.state());
+}
+
+#[test]
+fn full_width_minimum_with_inner_gap_caps_at_usable_width() {
+    let w = window(10);
+    let output = crate::Rect {
+        x: 0,
+        y: 30,
+        width: 1440,
+        height: 870,
+    };
+    let mut backend = FakeBackend::default();
+    backend.frames.insert(w.clone(), output);
+    backend.minimum_widths.insert(w.clone(), 1500);
+    let config = Config::parse("version = 1\n[settings.gaps]\ninner = 12\n").unwrap();
+    let mut rt = runtime_with_config(backend, config);
+    bind(&mut rt, WorkspaceId::ONE, &w);
+    rt.layout_workspace(WorkspaceId::ONE, output, &AtomicBool::new(false));
+    let usable = rt.layout_settings(output).usable();
+    assert!(
+        rt.minimum_sizes
+            .get(&w)
+            .is_none_or(|&(mw, mh)| mw <= usable.width && mh <= usable.height)
+    );
 }

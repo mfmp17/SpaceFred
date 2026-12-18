@@ -619,11 +619,13 @@ fn leaving_native_fullscreen_re_parks_the_apps_windows_from_other_workspaces() {
     );
 }
 
-/// #489 control: with no Space change, a parked window its frontmost app
-/// brings back on screen was summoned and is still re-homed.
+/// #489 control: with no Space change, a parked window that actually takes
+/// focus back on screen (while focus follow is held back) is still re-homed.
 #[test]
 fn a_frontmost_apps_window_back_on_screen_without_a_slide_is_still_re_homed() {
     let (mut runtime, _, other) = fullscreen_exit_runtime(false);
+    runtime.backend.focused = Some(other.clone());
+    runtime.guard_departure(Some(other.clone()), Some(other.app.clone()));
     runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
 
     assert_eq!(

@@ -524,46 +524,14 @@ static BOOL settingsFrontmost(void) {
     return [front.bundleIdentifier isEqualToString:settingsBundleID];
 }
 
-static BOOL settingsHasWindow(void) {
+static BOOL settingsHasRealWindow(CGWindowListOption options) {
     NSArray<NSRunningApplication *> *apps =
         [NSRunningApplication runningApplicationsWithBundleIdentifier:settingsBundleID];
     if (apps.count == 0) {
         return NO;
     }
     pid_t pid = apps.firstObject.processIdentifier;
-    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-    for (NSDictionary *window in windows) {
-        if ([window[(id)kCGWindowOwnerPID] intValue] == pid &&
-            [window[(id)kCGWindowLayer] integerValue] == 0) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
-/// Bit 0: System Settings has an on-screen window.
-/// Bit 1: System Settings is the frontmost application.
-/// Bit 2: Spaceman is the active application.
-int spaceman_permission_settings_state(void) {
-    NSCAssert(NSThread.isMainThread, @"settings state must run on the main thread");
-    BOOL open = settingsHasWindow();
-    BOOL frontmost = settingsFrontmost();
-    BOOL active = NSApp.isActive;
-    return (open ? 1 : 0) | (frontmost ? 2 : 0) | (active ? 4 : 0);
-}
-
-/// Whether System Settings still has a real window anywhere, on another Space
-/// or minimized included, rather than having been closed.
-static BOOL settingsWindowExists(void) {
-    NSArray<NSRunningApplication *> *apps =
-        [NSRunningApplication runningApplicationsWithBundleIdentifier:settingsBundleID];
-    if (apps.count == 0) {
-        return NO;
-    }
-    pid_t pid = apps.firstObject.processIdentifier;
-    NSArray *windows = CFBridgingRelease(
-        CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID));
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(options, kCGNullWindowID));
     for (NSDictionary *window in windows) {
         if ([window[(id)kCGWindowOwnerPID] intValue] != pid ||
             [window[(id)kCGWindowLayer] integerValue] != 0) {
@@ -577,6 +545,26 @@ static BOOL settingsWindowExists(void) {
         }
     }
     return NO;
+}
+
+static BOOL settingsHasWindow(void) {
+    return settingsHasRealWindow(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements);
+}
+
+/// Bit 1: System Settings is the frontmost application.
+/// Bit 2: Spaceman is the active application.
+int spaceman_permission_settings_state(void) {
+    NSCAssert(NSThread.isMainThread, @"settings state must run on the main thread");
+    BOOL frontmost = settingsFrontmost();
+    BOOL active = NSApp.isActive;
+    return (frontmost ? 2 : 0) | (active ? 4 : 0);
+}
+
+/// Whether System Settings still has a real window anywhere, on another Space
+/// or minimized included, rather than having been closed.
+static BOOL settingsWindowExists(void) {
+    return settingsHasRealWindow(kCGWindowListOptionAll);
 }
 
 /// Opens System Settings at `url`. A System Settings that isn't running yet
