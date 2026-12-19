@@ -140,6 +140,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .filter(|focused| !self.stays_on_screen(focused))
                 .filter(|focused| !self.backend.confirms_set_aside(focused))
                 .filter(|focused| {
+                    // Parked windows sit off-screen on purpose. Focusing one
+                    // still reveals its workspace. Off-screen ignored chrome
+                    // and similar unmanaged windows do not.
+                    if self.parked.contains_key(focused) {
+                        return true;
+                    }
                     server_snapshot
                         .and_then(|frames| frames.get(&focused.window_id).copied())
                         .or_else(|| self.backend.frame(focused).ok())
