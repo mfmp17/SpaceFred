@@ -140,6 +140,12 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 .filter(|focused| !self.stays_on_screen(focused))
                 .filter(|focused| !self.backend.confirms_set_aside(focused))
                 .filter(|focused| {
+                    // Parked windows sit off-screen on purpose. Focusing one
+                    // still reveals its workspace. Off-screen ignored chrome
+                    // and similar unmanaged windows do not.
+                    if self.parked.contains_key(focused) {
+                        return true;
+                    }
                     server_snapshot
                         .and_then(|frames| frames.get(&focused.window_id).copied())
                         .or_else(|| self.backend.frame(focused).ok())
@@ -153,7 +159,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     self.workspaces.workspace_of_any(focused).or_else(|| {
                         // Dock and Cmd-Tab can focus a window this app just created
                         // while the windows it already owns live on another workspace.
+                        // An ignored or floating window already on screen is this
+                        // app being here, not a request to jump to a parked sibling.
+                        if self.focused_unowned_window_stays_here(focused, server_snapshot) {
+                            return None;
+                        }
                         let app = frontmost?;
+                        // ⌘H unhide brings the focused window back before
+                        // observation rebinds it. That is not a Dock activation.
+                        if self.app_recently_set_aside(app) {
+                            return None;
+                        }
                         self.unowned_activation_workspace(app, visible, |window| {
                             !self.stays_on_screen(window)
                                 && server_snapshot

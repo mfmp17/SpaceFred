@@ -27,6 +27,12 @@ scripts/check            # fmt, file-size, folder-shape, metadata, installer, cl
 scripts/check --no-web   # same checks without website/
 ```
 
+Pull requests run `.github/workflows/pr-tests.yml`. The Linux job covers the portable host suite
+(`cargo test --locked -p spaceman`), formatting, file-size, folder-shape, `cargo audit`, fixture
+replay and the example config. The macOS job runs the full package tests and clippy. That macOS job
+uses `macos-15-intel` so a scarce `macos-latest` (`macos-26-arm64`) runner cannot cancel the only
+PR test signal. `scripts/check` remains the local gate before merge.
+
 Focused non-window unit suites and read-only / dry-run probes:
 
 ```sh

@@ -132,25 +132,22 @@ fn a_popup_closing_with_no_focused_window_follows_the_pick_reported_later() {
     bind(&mut rt, WorkspaceId::ONE, &editor);
     bind(&mut rt, WorkspaceId::TWO, &personal);
     let cancelled = AtomicBool::new(false);
-    rt.guard_departure(Some(menu.clone()), Some(menu.app.clone()));
     retile(&mut rt, &cancelled);
-    assert_eq!(
-        rt.focus.shown_focus(),
-        Some(&(menu.clone(), WorkspaceId::ONE))
-    );
+    // SpaceFred follows Chrome to the workspace its parked window already lives
+    // on, instead of tiling that activation into the workspace on screen.
+    assert!(rt.is_visible(WorkspaceId::TWO, &outputs()));
+    assert!(!rt.parked.contains_key(&personal));
 
     rt.backend.server_frames.remove(&menu);
     rt.backend.focused = None;
-    rt.backend.calls.clear();
     for _ in 0..2 {
         retile(&mut rt, &cancelled);
-        assert!(rt.is_visible(WorkspaceId::ONE, &outputs()));
-        assert!(rt.parked.contains_key(&personal));
-        assert!(rt.backend.calls.is_empty());
+        assert!(rt.is_visible(WorkspaceId::TWO, &outputs()));
+        assert!(!rt.parked.contains_key(&personal));
     }
 
     rt.backend.focused = Some(personal.clone());
-    rt.backend.observation = Some(observe(Some(&personal), &windows));
+    rt.backend.observation = Some(observe(Some(&personal), &[(&personal, frame(50))]));
     retile(&mut rt, &cancelled);
     assert!(rt.is_visible(WorkspaceId::TWO, &outputs()));
     assert!(!rt.parked.contains_key(&personal));
