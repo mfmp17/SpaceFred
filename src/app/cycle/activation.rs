@@ -118,9 +118,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         }
     }
 
-    /// Whether rules ignore this focused window. Title rules need a probe when
-    /// observation has not listed the window yet.
-    pub(in crate::app) fn focused_unowned_window_is_ignored(
+    /// Whether this focused unowned window should keep the current workspace.
+    /// Ignored and floating windows already on screen are the app being here.
+    /// Title rules need a probe when observation has not listed the window yet.
+    pub(in crate::app) fn focused_unowned_window_stays_here(
         &mut self,
         window: &crate::PhysicalWindowId,
         server_snapshot: Option<&HashMap<u32, crate::Rect>>,
@@ -128,6 +129,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         let frame = server_snapshot
             .and_then(|frames| frames.get(&window.window_id).copied())
             .or_else(|| self.backend.frame(window).ok());
+        let stays = |patch: crate::config::DispositionPatch| patch.is_ignored() || patch.floats();
         if let Some(bundle_id) = self.bundle_id(&window.app).map(str::to_owned) {
             let title = self.memory.last_title(window).map(std::sync::Arc::from);
             let probe = crate::ObservedWindow {
@@ -142,7 +144,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                 title,
                 document: None,
             };
-            if self.config.patch(&bundle_id, &probe).is_ignored() {
+            if stays(self.config.patch(&bundle_id, &probe)) {
                 return true;
             }
         }
@@ -164,7 +166,7 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             title: probe.title,
             document: None,
         };
-        self.config.patch(&probe.bundle_id, &observed).is_ignored()
+        stays(self.config.patch(&probe.bundle_id, &observed))
     }
 
     fn app_has_visible_window(&self, app: &AppInstanceId, visible: &[ResolvedWorkspace]) -> bool {
