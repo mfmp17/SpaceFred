@@ -1,19 +1,24 @@
-//! Workspaces pane: display assignments for numbered and referenced named workspaces.
+//! Workspaces pane: display assignments and optional launch-on-switch apps for numbered and
+//! referenced named workspaces.
 
 mod displays;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use displays::{
-    ConnectedDisplay, THIRD_FIXTURE_ID, fixture_pair, fixture_quad, fixture_three,
+    ConnectedDisplay, THIRD_FIXTURE_ID, fixture_long_name, fixture_pair, fixture_quad,
+    fixture_three,
 };
 
-use rune::{El, Tx, col, row, text};
-use rune_kit::SegmentedControl;
-use spaceman::WorkspaceId;
+use rune::{El, Tx, row, text};
+use rune_kit::{Menu as KitMenu, MenuItem, Placement, SegmentedControl};
+use spaceman::{WorkspaceId, shortcuts::Shortcuts};
 
 use crate::{
-    Pane, Ui,
-    controls::{self, Paint},
-    rules::Doc,
+    Menu, Pane, Ui, apps,
+    controls::{self, METRICS, Paint},
+    panes::shortcuts::switch_keys,
+    rules::{Doc, Place},
     view::scroll_body,
 };
 
@@ -25,11 +30,15 @@ const DISPLAY_REFRESH_SECONDS: f64 = 1.0;
 /// The label of the extra segment a workspace gets when its saved display is unplugged.
 const UNPLUGGED: &str = "Not connected";
 
-/// Built-in default display for `workspace` when `config.toml` sets no explicit `monitor`.
-const fn default_monitor(workspace: WorkspaceId) -> &'static str {
-    match workspace.number() {
-        Some(n) if n >= 6 => SECONDARY,
-        _ => MAIN,
+const CHEVRON: f32 = 12.0;
+const MENU_W: f32 = 220.0;
+const APP_NAME_MAX_W: f32 = 132.0;
+
+/// Built-in default display for `workspace` from `spaceman::Workspaces::default_assignment`.
+fn default_monitor(workspace: WorkspaceId) -> &'static str {
+    match spaceman::Workspaces::default_assignment(workspace) {
+        spaceman::DisplaySelector::Secondary => SECONDARY,
+        spaceman::DisplaySelector::Main | spaceman::DisplaySelector::Preferred(_) => MAIN,
     }
 }
 
@@ -118,16 +127,119 @@ fn sections(doc: &Doc, choices: &[Choice], workspaces: Vec<WorkspaceId>) -> Vec<
     sections
 }
 
-pub fn pane(ui: &Ui, p: Paint) -> El {
+impl Ui {
+    pub fn open_launch_menu(&mut self, workspace: WorkspaceId) {
+        if self.menu == Some(Menu::Launch(workspace)) {
+            self.menu = None;
+            return;
+        }
+        self.running = if self.fixture {
+            apps::fixture_running()
+        } else {
+            apps::running()
+        };
+        for app in &self.running {
+            self.apps.get(&app.bundle_id);
+        }
+        self.menu = Some(Menu::Launch(workspace));
+    }
+
+    pub fn set_workspace_launch(&mut self, workspace: WorkspaceId, bundle_id: Option<&str>) {
+        self.menu = None;
+        let bundle_id = bundle_id.map(str::to_owned);
+        let target: Vec<String> = bundle_id.iter().cloned().collect();
+        if self.doc.launches(workspace) != target {
+            self.edit(move |doc| doc.set_launch(workspace, bundle_id.as_deref()));
+        }
+    }
+
+    /// Toggles `bundle_id` in `workspace`'s ordered launch list so selecting or unchecking an app
+    /// in a multi-app launch menu never silently drops the other configured apps.
+    pub fn toggle_workspace_launch(&mut self, workspace: WorkspaceId, bundle_id: &str) {
+        self.menu = None;
+        let mut next = self.doc.launches(workspace);
+        if let Some(pos) = next
+            .iter()
+            .position(|existing| existing.eq_ignore_ascii_case(bundle_id))
+        {
+            next.remove(pos);
+        } else {
+            next.push(bundle_id.to_owned());
+        }
+        if !next.is_empty()
+            && spaceman::config::WorkspaceLaunch::try_new(workspace, next.clone()).is_err()
+        {
+            return;
+        }
+        self.edit(move |doc| doc.set_launches(workspace, &next));
+    }
+}
+
+pub fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     let choices = displays::choices(&ui.displays);
-    let sections = sections(
-        &ui.doc,
-        &choices,
-        ui.doc.workspaces_with_referenced(WorkspaceId::numbered()),
+    let shortcuts = ui.doc.shortcuts();
+    let per_display = ui.doc.per_display_workspaces();
+    let mode_copy = if per_display {
+        "Each connected display gets its own 1–10"
+    } else {
+        "One shared set of workspaces 1–10 across displays"
+    };
+    let mode_toggle = controls::toggle_row(
+        p,
+        "per-display-workspaces",
+        "Separate workspaces per display",
+        Some((mode_copy.to_owned(), p.muted())),
+        per_display,
+        move |ui: &mut Ui| {
+            ui.edit(|doc| doc.set_per_display_workspaces(!per_display));
+        },
     );
-    let cards: Vec<El> = sections
-        .iter()
-        .map(|section| {
+    let mut cards = vec![controls::section(
+        p,
+        "workspace-mode",
+        "Multi-display",
+        vec![mode_toggle],
+    )];
+    if per_display {
+        cards.push(per_display_section(p, &choices));
+        let launch_rows: Vec<El> = WorkspaceId::numbered()
+            .map(|workspace| per_display_workspace_row(ui, p, &shortcuts, workspace, layer))
+            .collect();
+        cards.push(controls::section_with(
+            p,
+            "per-display-workspaces-list",
+            "Workspaces 1–10",
+            controls::caption(p, "Launch when closed"),
+            launch_rows,
+        ));
+        let named: Vec<WorkspaceId> = ui
+            .doc
+            .workspaces_with_referenced(std::iter::empty())
+            .into_iter()
+            .filter(|workspace| workspace.letter().is_some())
+            .collect();
+        if !named.is_empty() {
+            let rows: Vec<El> = named
+                .into_iter()
+                .map(|workspace| {
+                    let target = effective_monitor(&ui.doc, workspace);
+                    monitor_row(ui, p, &choices, &shortcuts, workspace, &target, layer)
+                })
+                .collect();
+            cards.push(controls::section_with(
+                p,
+                "named-workspaces",
+                "Named workspaces",
+                controls::caption(p, "Shared across displays"),
+                rows,
+            ));
+        }
+    } else {
+        for section in sections(
+            &ui.doc,
+            &choices,
+            ui.doc.workspaces_with_referenced(WorkspaceId::numbered()),
+        ) {
             let rows: Vec<El> = if section.workspaces.is_empty() {
                 vec![empty_display_row(p)]
             } else {
@@ -136,41 +248,88 @@ pub fn pane(ui: &Ui, p: Paint) -> El {
                     .iter()
                     .map(|workspace| {
                         let target = effective_monitor(&ui.doc, *workspace);
-                        monitor_row(p, &choices, *workspace, &target)
+                        monitor_row(ui, p, &choices, &shortcuts, *workspace, &target, layer)
                     })
                     .collect()
             };
-            col()
-                .key(section.key.clone())
-                .gap(8.0)
-                .child(controls::heading(
-                    p,
-                    "header",
-                    &section.title,
-                    Some(&section.caption),
-                ))
-                .child(controls::card(p, "card", rows))
-        })
+            cards.push(controls::section_with(
+                p,
+                &section.key,
+                &section.title,
+                controls::caption(p, &section.caption),
+                rows,
+            ));
+        }
+    }
+    scroll_body("workspaces-body", controls::page("sections", cards))
+}
+
+fn per_display_section(p: Paint, choices: &[Choice]) -> El {
+    let shown: Vec<&Choice> = {
+        let connected: Vec<&Choice> = choices.iter().filter(|choice| choice.connected).collect();
+        if connected.is_empty() {
+            choices.iter().collect()
+        } else {
+            connected
+        }
+    };
+    let rows = shown
+        .into_iter()
+        .enumerate()
+        .map(|(index, choice)| per_display_row(p, index, choice))
         .collect();
-    scroll_body(
-        "workspaces-body",
-        col().key("sections").gap(24.0).children(cards),
+    controls::section(p, "connected-displays", "Connected displays", rows)
+}
+
+fn per_display_row(p: Paint, index: usize, choice: &Choice) -> El {
+    let subtitle = choice
+        .name
+        .as_deref()
+        .filter(|name| !name.is_empty() && *name != choice.title)
+        .map(str::to_owned)
+        .or_else(|| {
+            (choice.selector != MAIN && choice.selector != SECONDARY)
+                .then(|| choice.caption.clone())
+        });
+    let range = text("Workspaces 1–10")
+        .key("range")
+        .font(p.label())
+        .color(p.muted());
+    controls::setting_row(
+        p,
+        &format!("per-display-{index}"),
+        &choice.title,
+        subtitle.map(|copy| (copy, p.muted())),
+        range,
+    )
+}
+
+fn per_display_workspace_row(
+    ui: &Ui,
+    p: Paint,
+    shortcuts: &Shortcuts,
+    workspace: WorkspaceId,
+    layer: &mut Vec<El>,
+) -> El {
+    let launches = ui.doc.launches(workspace);
+    let launch_el = launch_control(ui, p, workspace, &launches, false, layer);
+    let title = row_title(shortcuts, workspace);
+    controls::setting_row(
+        p,
+        &format!("workspace-{workspace}"),
+        &title,
+        None,
+        launch_el,
     )
 }
 
 fn empty_display_row(p: Paint) -> El {
-    row()
-        .key("empty")
-        .min_h(44.0)
-        .px(12.0)
-        .py(8.0)
-        .center_y()
-        .child(
-            text("No workspaces assigned")
-                .key("label")
-                .font(p.k.ty.ui)
-                .color(p.faint()),
-        )
+    controls::row_frame("empty", false).child(
+        text("No workspaces assigned")
+            .key("label")
+            .font(p.row_title())
+            .color(p.faint()),
+    )
 }
 
 /// The `config.toml` override picking `chosen` writes; `None` clears it, so picking a
@@ -179,22 +338,47 @@ fn override_for(workspace: WorkspaceId, chosen: &str) -> Option<String> {
     (chosen != default_monitor(workspace)).then(|| chosen.to_owned())
 }
 
-/// The row's muted caption: an unplugged preferred display always falls back to Main in
-/// `DisplayInventory::resolve`, even for workspaces 6–10 whose built-in default is Secondary.
-fn row_description(workspace: WorkspaceId, effective: &str, unplugged: bool) -> Option<String> {
-    if unplugged {
+/// The row's muted caption: the display the row differs from, named as its card and picker do,
+/// or the fallback note for an unplugged one. An unplugged preferred display always falls back to
+/// Main in `DisplayInventory::resolve`, even for workspaces 6–10 whose built-in default is
+/// Secondary.
+///
+/// `effective` is the row's saved `monitor` text, which may be a UUID or a name, so both it and
+/// the built-in default resolve to displays first: a workspace saved by the Secondary display's
+/// UUID picks that display, and needs no note about a default it already is.
+fn row_description(choices: &[Choice], workspace: WorkspaceId, effective: &str) -> Option<String> {
+    let Some(current) = displays::index_of(choices, effective) else {
         return Some("Not connected · uses Main until it returns".to_owned());
-    }
+    };
     let default = default_monitor(workspace);
-    if effective != default {
-        let default_label = if default == SECONDARY {
-            "Secondary"
-        } else {
-            "Main"
-        };
-        Some(format!("Default: {default_label}"))
-    } else {
-        None
+    let built_in = displays::index_of(choices, default);
+    if built_in == Some(current) {
+        return None;
+    }
+    let name = built_in.map_or_else(
+        || {
+            if default == SECONDARY {
+                "Secondary"
+            } else {
+                "Main"
+            }
+        },
+        |index| choices[index].note.as_str(),
+    );
+    Some(format!("Default: {name}"))
+}
+
+fn full_row_description(
+    choices: &[Choice],
+    workspace: WorkspaceId,
+    effective: &str,
+    compact_launch_name: Option<&str>,
+) -> Option<String> {
+    let display_note = row_description(choices, workspace, effective);
+    match (compact_launch_name, display_note) {
+        (Some(app), Some(note)) => Some(format!("Launches {app} · {note}")),
+        (Some(app), None) => Some(format!("Launches {app}")),
+        (None, note) => note,
     }
 }
 
@@ -209,7 +393,207 @@ fn picker(choices: &[Choice], effective: &str) -> (Vec<String>, usize) {
     (labels, selected)
 }
 
-fn monitor_row(p: Paint, choices: &[Choice], workspace: WorkspaceId, effective: &str) -> El {
+/// A row's title. Workspace 10 also names the keys that switch to it, because its key is `0`,
+/// not its number. They are read from `[shortcuts]`, so they follow the base modifier and a
+/// rebinding, and the title says nothing when no shortcut switches to it. Issue 350.
+fn row_title(shortcuts: &Shortcuts, workspace: WorkspaceId) -> String {
+    let keys = (workspace.number() == Some(10))
+        .then(|| switch_keys(shortcuts, workspace))
+        .flatten();
+    match keys {
+        Some(keys) => format!("Workspace {workspace} ({keys})"),
+        None => format!("Workspace {workspace}"),
+    }
+}
+
+fn app_display_name(ui: &Ui, bundle_id: &str) -> String {
+    ui.apps
+        .cached(bundle_id)
+        .map_or_else(|| apps::fallback_name(bundle_id), |app| app.name.clone())
+}
+
+/// Apps offered in `workspace`'s Launch menu: its current launch apps (if any), apps routed
+/// here by `[[rules]]`, and running apps, deduplicated.
+fn launch_candidates(ui: &Ui, workspace: WorkspaceId, current: &[String]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push = |bundle_id: &str, preferred_name: Option<&str>| {
+        if spaceman::config::validate_bundle_id(bundle_id).is_err()
+            || out
+                .iter()
+                .any(|(existing, _)| existing.eq_ignore_ascii_case(bundle_id))
+        {
+            return;
+        }
+        let name = preferred_name
+            .map(str::to_owned)
+            .unwrap_or_else(|| app_display_name(ui, bundle_id));
+        out.push((bundle_id.to_owned(), name));
+    };
+    for bundle_id in current {
+        push(bundle_id, None);
+    }
+    for rule in ui.doc.rules() {
+        if rule.place == Place::Workspace(workspace)
+            && let Some(bundle_id) = &rule.bundle_id
+        {
+            push(bundle_id, None);
+        }
+    }
+    for app in &ui.running {
+        push(&app.bundle_id, Some(&app.name));
+    }
+    out
+}
+
+fn launch_summary(ui: &Ui, current: &[String]) -> Option<(String, String)> {
+    let first = current.first()?;
+    let first_name = app_display_name(ui, first);
+    if current.len() == 1 {
+        return Some((first_name.clone(), first_name));
+    }
+    let all = current
+        .iter()
+        .map(|id| app_display_name(ui, id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some((format!("{first_name} +{}", current.len() - 1), all))
+}
+
+fn launch_control(
+    ui: &Ui,
+    p: Paint,
+    workspace: WorkspaceId,
+    current: &[String],
+    compact: bool,
+    layer: &mut Vec<El>,
+) -> El {
+    let c = &p.k.c;
+    let open = ui.menu == Some(Menu::Launch(workspace));
+    let trigger = match (current.first(), launch_summary(ui, current)) {
+        (Some(bundle_id), Some((chip_label, full_names))) => {
+            let app = ui.apps.cached(bundle_id);
+            let name = app_display_name(ui, bundle_id);
+            let mut chip = row()
+                .key("launch")
+                .role("button")
+                .label(format!("Launch on switch: {full_names}"))
+                .help(format!("Opens {full_names} when switching here if closed"))
+                .h(METRICS.row_h_compact)
+                .px(if compact { 6.0 } else { 8.0 })
+                .gap(if compact { 4.0 } else { 6.0 })
+                .center_y()
+                .radius(p.k.radius.md)
+                .fill(if open { c.hover } else { c.layer_02 })
+                .hover(c.hover)
+                .press(c.pressed)
+                .focusable(true)
+                .focus_ring(2.0, -2.0, c.border_focus)
+                .on_press(move |ui: &mut Ui| ui.open_launch_menu(workspace))
+                .child(controls::icon_or_initial(p, app, &name, METRICS.icon));
+            if !compact {
+                chip = chip.child(
+                    text(chip_label)
+                        .key("launch-name")
+                        .font(p.row_title())
+                        .color(p.text())
+                        .max_w(APP_NAME_MAX_W)
+                        .truncate(),
+                );
+            }
+            chip.child(rune::icon(p.k.glyph.chevron_down, CHEVRON).color(c.icon_muted))
+        }
+        _ if compact => {
+            let mut button = row()
+                .key("launch")
+                .role("button")
+                .label("Launch app on switch")
+                .help("Launch an app when switching here if closed")
+                .size(METRICS.row_h_compact, METRICS.row_h_compact)
+                .center()
+                .radius(p.k.radius.md)
+                .hover(c.hover)
+                .press(c.pressed)
+                .focusable(true)
+                .focus_ring(2.0, -2.0, c.border_focus)
+                .on_press(move |ui: &mut Ui| ui.open_launch_menu(workspace))
+                .child(rune::icon(&rune_theme_opencode::icons::PLUS, 14.0).color(c.icon_muted));
+            if open {
+                button = button.fill(c.hover);
+            }
+            button
+        }
+        _ => {
+            let mut button = row()
+                .key("launch")
+                .role("button")
+                .label("Launch app on switch")
+                .help("Launch an app when switching here if closed")
+                .h(METRICS.row_h_compact)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(p.k.radius.md)
+                .hover(c.hover)
+                .press(c.pressed)
+                .focusable(true)
+                .focus_ring(2.0, -2.0, c.border_focus)
+                .on_press(move |ui: &mut Ui| ui.open_launch_menu(workspace))
+                .child(
+                    text("Launch")
+                        .key("launch-placeholder")
+                        .font(p.description())
+                        .color(if open { p.text() } else { p.faint() }),
+                )
+                .child(rune::icon(p.k.glyph.chevron_down, CHEVRON).color(c.icon_muted));
+            if open {
+                button = button.fill(c.hover);
+            }
+            button
+        }
+    };
+    let mut menu = KitMenu::new(format!("launch-{workspace}-menu"))
+        .trigger(trigger)
+        .placement(Placement::BottomEnd)
+        .gutter(4.0)
+        .min_width(MENU_W)
+        .open(open)
+        .on_close(|ui: &mut Ui| ui.menu = None);
+    if open {
+        menu = menu.item(
+            MenuItem::new("None")
+                .checked(current.is_empty())
+                .on_select(move |ui: &mut Ui| ui.set_workspace_launch(workspace, None)),
+        );
+        let candidates = launch_candidates(ui, workspace, current);
+        menu = menu.separator().group_label("Launch when closed");
+        if candidates.is_empty() {
+            menu = menu.item(MenuItem::new("No apps are running").disabled(true));
+        }
+        for (bundle_id, name) in candidates {
+            let checked = current
+                .iter()
+                .any(|active| active.eq_ignore_ascii_case(&bundle_id));
+            let lead =
+                controls::icon_or_initial(p, ui.apps.cached(&bundle_id), &name, METRICS.icon);
+            menu = menu.item(MenuItem::new(name).lead(lead).checked(checked).on_select(
+                move |ui: &mut Ui| {
+                    ui.toggle_workspace_launch(workspace, &bundle_id);
+                },
+            ));
+        }
+    }
+    menu.build(p.k, layer)
+}
+
+fn monitor_row(
+    ui: &Ui,
+    p: Paint,
+    choices: &[Choice],
+    shortcuts: &Shortcuts,
+    workspace: WorkspaceId,
+    effective: &str,
+    layer: &mut Vec<El>,
+) -> El {
     let (labels, selected) = picker(choices, effective);
     let selectors: Vec<String> = choices
         .iter()
@@ -226,366 +610,25 @@ fn monitor_row(p: Paint, choices: &[Choice], workspace: WorkspaceId, effective: 
         })
         .build(p.k)
         .key("monitor");
-    let title = match workspace.number() {
-        Some(10) => "Workspace 10 (⌃0)".to_owned(),
-        Some(_) => format!("Workspace {workspace}"),
-        None => format!("Workspace {workspace} (named)"),
-    };
-    let description = row_description(workspace, effective, selected >= choices.len())
-        .map(|copy| (copy, p.faint()));
+    let launches = ui.doc.launches(workspace);
+    let compact = choices.len() > 2 || selected >= choices.len();
+    let compact_name = compact
+        .then(|| launch_summary(ui, &launches).map(|(_, full)| full))
+        .flatten();
+    let launch_el = launch_control(ui, p, workspace, &launches, compact, layer);
+    let title = row_title(shortcuts, workspace);
+    let description = full_row_description(choices, workspace, effective, compact_name.as_deref())
+        .map(|copy| (copy, p.muted()));
     controls::setting_row(
         p,
         &format!("workspace-{workspace}"),
         &title,
         description,
-        picker,
+        row()
+            .key("controls")
+            .gap(8.0)
+            .center_y()
+            .child(launch_el)
+            .child(picker),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use displays::{FOURTH_FIXTURE_ID, choices, index_of};
-
-    #[test]
-    fn workspace_monitor_defaults_split_main_and_secondary() {
-        let doc = Doc::parse("version = 1\n");
-        for number in 1..=5 {
-            let ws = WorkspaceId::new(number).unwrap();
-            assert_eq!(default_monitor(ws), MAIN);
-            assert_eq!(effective_monitor(&doc, ws), MAIN);
-        }
-        for number in 6..=10 {
-            let ws = WorkspaceId::new(number).unwrap();
-            assert_eq!(default_monitor(ws), SECONDARY);
-            assert_eq!(effective_monitor(&doc, ws), SECONDARY);
-        }
-        let named = WorkspaceId::named('M').unwrap();
-        assert_eq!(default_monitor(named), MAIN);
-        assert_eq!(effective_monitor(&doc, named), MAIN);
-
-        let mut overridden = doc;
-        overridden.set_monitor(WorkspaceId::new(2).unwrap(), Some(SECONDARY));
-        overridden.set_monitor(WorkspaceId::new(7).unwrap(), Some(MAIN));
-        assert_eq!(
-            effective_monitor(&overridden, WorkspaceId::new(2).unwrap()),
-            SECONDARY
-        );
-        assert_eq!(
-            effective_monitor(&overridden, WorkspaceId::new(7).unwrap()),
-            MAIN
-        );
-    }
-
-    #[test]
-    fn two_displays_keep_the_crisp_main_and_secondary_picker() {
-        let choices = choices(&fixture_pair());
-        assert_eq!(
-            choices
-                .iter()
-                .map(|choice| choice.selector.as_str())
-                .collect::<Vec<_>>(),
-            [MAIN, SECONDARY]
-        );
-        assert_eq!(
-            picker(&choices, MAIN).0,
-            ["Main".to_owned(), "Secondary".to_owned()]
-        );
-        assert_eq!(picker(&choices, SECONDARY).1, 1);
-        // The section captions name the actual displays.
-        assert_eq!(
-            choices[0].caption,
-            "Built-in Retina Display · Default for 1–5"
-        );
-        assert_eq!(choices[1].caption, "Studio Display · Default for 6–10");
-    }
-
-    #[test]
-    fn three_displays_offer_every_display_and_pick_the_third_by_uuid() {
-        let choices = choices(&fixture_three());
-        assert_eq!(
-            choices
-                .iter()
-                .map(|choice| choice.selector.as_str())
-                .collect::<Vec<_>>(),
-            [MAIN, SECONDARY, THIRD_FIXTURE_ID]
-        );
-        // Two identically named external monitors are told apart.
-        assert_eq!(
-            picker(&choices, THIRD_FIXTURE_ID).0,
-            [
-                "Main".to_owned(),
-                "Secondary".to_owned(),
-                "Studio Display 2".to_owned()
-            ]
-        );
-        assert_eq!(picker(&choices, THIRD_FIXTURE_ID).1, 2);
-        assert_eq!(choices[2].title, "Studio Display 2");
-        assert_eq!(choices[2].caption, "Display 3");
-
-        // Selecting the third display writes its UUID, exactly as Option+Shift+Tab does.
-        let mut doc = Doc::parse("version = 1\n");
-        let chosen = choose(&choices, 2, WorkspaceId::new(9).unwrap());
-        doc.set_monitor(WorkspaceId::new(9).unwrap(), chosen.as_deref());
-        assert_eq!(
-            doc.monitor(WorkspaceId::new(9).unwrap()).as_deref(),
-            Some(THIRD_FIXTURE_ID)
-        );
-        // Rendering that saved UUID resolves it back to the display's friendly name.
-        let saved = effective_monitor(&doc, WorkspaceId::new(9).unwrap());
-        assert_eq!(saved, THIRD_FIXTURE_ID);
-        assert_eq!(index_of(&choices, &saved), Some(2));
-        assert_eq!(picker(&choices, &saved).0[2], "Studio Display 2");
-    }
-
-    #[test]
-    fn four_displays_number_the_picker_and_keep_names_in_the_headings() {
-        let choices = choices(&fixture_quad());
-        assert_eq!(
-            choices
-                .iter()
-                .map(|choice| choice.label.as_str())
-                .collect::<Vec<_>>(),
-            ["Main", "Secondary", "Display 3", "Display 4"]
-        );
-        assert_eq!(
-            choices
-                .iter()
-                .map(|choice| choice.title.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "Main display",
-                "Secondary display",
-                "Studio Display 2",
-                "LG UltraFine 5K"
-            ]
-        );
-        assert_eq!(
-            choose(&choices, 3, WorkspaceId::new(9).unwrap()).as_deref(),
-            Some(FOURTH_FIXTURE_ID)
-        );
-    }
-
-    #[test]
-    fn a_saved_uuid_for_the_main_display_resolves_to_main() {
-        let choices = choices(&fixture_pair());
-        let main_id = choices[0].id.clone().unwrap();
-        assert_eq!(index_of(&choices, &main_id), Some(0));
-        let secondary_id = choices[1].id.clone().unwrap();
-        assert_eq!(index_of(&choices, &secondary_id), Some(1));
-    }
-
-    #[test]
-    fn unplugged_display_keeps_its_assignment_and_offers_not_connected() {
-        // A UUID that no connected display answers to, as after unplugging the third monitor.
-        let choices = choices(&fixture_pair());
-        let saved = THIRD_FIXTURE_ID;
-        assert_eq!(index_of(&choices, saved), None);
-        let (labels, selected) = picker(&choices, saved);
-        assert_eq!(selected, choices.len());
-        assert_eq!(labels.last().map(String::as_str), Some(UNPLUGGED));
-
-        let mut doc = Doc::parse("version = 1\n");
-        doc.set_monitor(WorkspaceId::new(7).unwrap(), Some(saved));
-        assert_eq!(
-            effective_monitor(&doc, WorkspaceId::new(7).unwrap()),
-            saved,
-            "rendering keeps the config.toml entry"
-        );
-    }
-
-    #[test]
-    fn picking_a_built_in_default_clears_the_override() {
-        let choices = choices(&fixture_three());
-        let seven = WorkspaceId::new(7).unwrap();
-        assert_eq!(choose(&choices, 0, seven).as_deref(), Some(MAIN));
-        assert_eq!(choose(&choices, 1, seven), None);
-        let three = WorkspaceId::new(3).unwrap();
-        assert_eq!(choose(&choices, 0, three), None);
-        assert_eq!(choose(&choices, 1, three).as_deref(), Some(SECONDARY));
-        // The extra segment is not a choice: picking it leaves the saved assignment alone.
-        assert_eq!(choose(&choices, choices.len(), seven), None);
-    }
-
-    #[test]
-    fn secondary_is_offered_even_when_only_one_display_is_connected() {
-        let single = vec![fixture_pair()[0].clone()];
-        let choices = choices(&single);
-        assert_eq!(
-            choices
-                .iter()
-                .map(|choice| choice.selector.as_str())
-                .collect::<Vec<_>>(),
-            [MAIN, SECONDARY]
-        );
-        assert!(!choices[1].connected);
-        assert_eq!(choices[1].caption, "Default for 6–10 · main when unplugged");
-        assert_eq!(
-            picker(&choices, SECONDARY).0,
-            ["Main".to_owned(), "Secondary".to_owned()]
-        );
-    }
-
-    /// The `monitor` override the picker writes for `index`; `None` clears it.
-    fn choose(choices: &[Choice], index: usize, workspace: WorkspaceId) -> Option<String> {
-        override_for(workspace, &choices.get(index)?.selector)
-    }
-
-    /// The pane's cards for `doc`: workspace 9 assigned in every case here.
-    fn cards(doc: &Doc, displays: Vec<displays::ConnectedDisplay>) -> Vec<Section> {
-        let choices = choices(&displays);
-        sections(
-            doc,
-            &choices,
-            doc.workspaces_with_referenced(WorkspaceId::numbered()),
-        )
-    }
-
-    fn assigned(display: &str) -> Doc {
-        let mut doc = Doc::parse("version = 1\n");
-        doc.set_monitor(WorkspaceId::new(9).unwrap(), Some(display));
-        doc
-    }
-
-    #[test]
-    fn every_connected_display_gets_its_own_card() {
-        let sections = cards(&assigned(THIRD_FIXTURE_ID), fixture_three());
-        let titles: Vec<&str> = sections
-            .iter()
-            .map(|section| section.title.as_str())
-            .collect();
-        assert_eq!(
-            titles,
-            ["Main display", "Secondary display", "Studio Display 2"]
-        );
-        assert_eq!(sections[0].workspaces.len(), 5);
-        assert_eq!(sections[1].workspaces.len(), 4);
-        assert_eq!(
-            sections[2].workspaces,
-            [WorkspaceId::new(9).unwrap()],
-            "workspace 9 sits on the third display"
-        );
-        assert_eq!(sections[2].caption, "Display 3");
-    }
-
-    #[test]
-    fn an_unplugged_display_keeps_its_own_card_and_assignment() {
-        let doc = assigned(THIRD_FIXTURE_ID);
-        let sections = cards(&doc, fixture_pair());
-        let titles: Vec<&str> = sections
-            .iter()
-            .map(|section| section.title.as_str())
-            .collect();
-        assert_eq!(
-            titles,
-            ["Main display", "Secondary display", "Disconnected displays"]
-        );
-        assert_eq!(sections[2].workspaces, [WorkspaceId::new(9).unwrap()]);
-        assert_eq!(sections[2].caption, "Saved in config.toml");
-        assert_eq!(
-            doc.monitor(WorkspaceId::new(9).unwrap()).as_deref(),
-            Some(THIRD_FIXTURE_ID),
-            "the assignment survives rendering"
-        );
-    }
-
-    #[test]
-    fn disconnected_workspace_6_to_10_names_main_as_fallback_and_restores_on_reconnect() {
-        let seven = WorkspaceId::new(7).unwrap();
-        let mut doc = Doc::parse("version = 1\n");
-        doc.set_monitor(seven, Some(THIRD_FIXTURE_ID));
-
-        // Third display unplugged while Main and Secondary remain connected.
-        let pair_choices = choices(&fixture_pair());
-        let saved = effective_monitor(&doc, seven);
-        let (_, selected) = picker(&pair_choices, &saved);
-        assert_eq!(selected, pair_choices.len());
-        assert_eq!(
-            row_description(seven, &saved, selected >= pair_choices.len()).as_deref(),
-            Some("Not connected · uses Main until it returns")
-        );
-        assert_eq!(doc.monitor(seven).as_deref(), Some(THIRD_FIXTURE_ID));
-
-        // Reconnecting the third display resumes showing it without losing the assignment.
-        let three_choices = choices(&fixture_three());
-        let (_, reconnected) = picker(&three_choices, &saved);
-        assert_eq!(reconnected, 2);
-        assert_eq!(
-            row_description(seven, &saved, reconnected >= three_choices.len()).as_deref(),
-            Some("Default: Secondary")
-        );
-
-        // An ordinary workspace 7 on Secondary still shows Secondary with no override note.
-        let default_doc = Doc::parse("version = 1\n");
-        let default_effective = effective_monitor(&default_doc, seven);
-        let (_, default_selected) = picker(&pair_choices, &default_effective);
-        assert_eq!(default_selected, 1);
-        assert_eq!(
-            row_description(
-                seven,
-                &default_effective,
-                default_selected >= pair_choices.len()
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn every_connected_display_has_a_card_by_default() {
-        let doc = Doc::parse("version = 1\n");
-        let titles = |displays| -> Vec<String> {
-            cards(&doc, displays).into_iter().map(|s| s.title).collect()
-        };
-        let labels: Vec<String> = choices(&fixture_quad())
-            .into_iter()
-            .map(|c| c.label)
-            .collect();
-        assert_eq!(
-            titles(fixture_three()),
-            ["Main display", "Secondary display", "Studio Display 2"]
-        );
-        assert_eq!(
-            titles(fixture_quad()),
-            [
-                "Main display",
-                "Secondary display",
-                "Studio Display 2",
-                "LG UltraFine 5K"
-            ]
-        );
-        assert_eq!(labels, ["Main", "Secondary", "Display 3", "Display 4"]);
-
-        let three_sections = cards(&doc, fixture_three());
-        assert!(three_sections[2].workspaces.is_empty());
-        assert_eq!(three_sections[2].caption, "Display 3");
-
-        // Assigning workspace 9 to the third display and moving it back leaves the card in place.
-        let nine = WorkspaceId::new(9).unwrap();
-        let mut moved = Doc::parse("version = 1\n");
-        moved.set_monitor(nine, Some(THIRD_FIXTURE_ID));
-        assert_eq!(cards(&moved, fixture_three())[2].workspaces, [nine]);
-        moved.set_monitor(nine, None);
-        let after_move = cards(&moved, fixture_three());
-        assert_eq!(
-            after_move
-                .iter()
-                .map(|s| s.title.as_str())
-                .collect::<Vec<_>>(),
-            ["Main display", "Secondary display", "Studio Display 2"]
-        );
-        assert!(after_move[2].workspaces.is_empty());
-
-        // Control: a disconnected third display with no saved workspaces gets no card.
-        assert_eq!(
-            titles(fixture_pair()),
-            ["Main display", "Secondary display"]
-        );
-
-        // Rendering the pane with an empty connected display card succeeds cleanly.
-        let mut ui = crate::playground::blank_fixture();
-        ui.doc = doc;
-        ui.displays = fixture_three();
-        let p = crate::controls::Paint::new(true, 2.0);
-        let _ = pane(&ui, p);
-    }
 }

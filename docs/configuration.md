@@ -7,123 +7,203 @@ file changes on disk:
 ~/Library/Application Support/Spaceman/config.toml
 ```
 
-Set `SPACEMAN_CONFIG` in the agent's environment to replace that path. A missing file means default
-configuration. Invalid configuration at startup is reported to stderr for terminal launches and to
-`~/Library/Application Support/Spaceman/agent.log` for app-bundle launches; Spaceman falls back to
-defaults and ignores workspace state so it can prioritize restoring parked windows. If an edit saved
-while running fails validation, the running agent logs the error and keeps the previous valid
-configuration.
+Set `SPACEMAN_CONFIG` in the agent's environment to override that path. A missing file uses
+defaults. Invalid configuration at startup is logged to stderr (terminal launches) or
+`~/Library/Application Support/Spaceman/agent.log` (app-bundle launches); Spaceman falls back to
+defaults and ignores workspace state so parked windows restore first. If an edit saved while running
+fails validation, the agent logs the error and keeps the last valid configuration.
 
-Validate a file before replacing or restarting the app:
+The complete annotated template is [config.example.toml](../config.example.toml). Validate or edit
+`config.toml` from Terminal or Settings:
 
 ```sh
 spaceman config-check "$HOME/Library/Application Support/Spaceman/config.toml"
+spaceman config <path|show|get|set|reset|check> [--json]
+spaceman rules <list|add|remove> ... [--json]
+spaceman workspaces <list|assign|launch|clear> ... [--json]
 ```
 
-The complete example is [config.example.toml](../config.example.toml).
+Settings and the `spaceman config`, `rules`, and `workspaces` subcommands edit `config.toml`
+atomically in place: returning a key to its default removes that key (and any table it empties),
+keeping other comments, key order, and formatting. A comment directly above a removed key or entry
+is removed with it, while a comment separated by a blank line stays. No-op commands leave the file
+untouched.
 
 ## Current Schema
 
-The parser rejects unknown fields. The root must contain `version = 1` and may contain an optional
-`[settings]` table, an optional `[shortcuts]` table (see [Shortcuts](#shortcuts)), an optional
-`[labs]` table (see [Labs](#labs)), plus repeated `[[rules]]` and `[[workspaces]]` tables.
+The parser rejects unknown fields. The root must set `version = 1` and may include `[settings]`,
+`[settings.gaps]`, `[shortcuts]` (see [Shortcuts](#shortcuts)), `[labs]` (see [Labs](#labs)), and
+repeated `[[rules]]` and `[[workspaces]]` tables.
 
 ```toml
 version = 1
 
 [settings]
-hud = true                            # optional (default: true); non-activating Workspace HUD
-hud_style = "icons"                   # optional (default: "icons"); or "layouts"
-hud_position = "bottom"               # optional (default: "bottom"); or "top"
-update_channel = "stable"             # optional (default: "stable"); or "dev", a build of every merge
-mouse_follows_focus = "off"           # optional (default: "off"); or "display", "window"
-single_window_max_width = 0           # optional (default: 0, off); or 320 through 16384 points
-workspace_order = []                  # optional (default: []); workspaces listed first, in this order
+hud = true                            # default: true; non-activating Workspace HUD
+hud_style = "icons"                   # default: "icons"; or "layouts"
+hud_position = "bottom"               # default: "bottom"; or "top"
+layout = "dwindle"                    # default: "dwindle"; or "columns"
+update_channel = "stable"             # default: "stable"; or "dev" (every merge to dev)
+mouse_follows_focus = "off"           # default: "off"; or "display", "window"
+trackpad_swipe = true                 # default: true; horizontal swipe switches workspaces
+trackpad_swipe_fingers = 3            # default: 3; 3 or 4 fingers
+trackpad_swipe_threshold = 15         # default: 15; 3 through 40 (% of trackpad width)
+trackpad_swipe_suppress_scroll = true # default: true; suppress app scroll during swipes
+menu_bar_icon = "full"                # default: "full"; or "compact", "off"
+pause_on_builtin_display = false      # default: false; auto-pause on laptop screen alone
+per_display_workspaces = false        # default: false; independent 1-10 per display
+float_new_windows = false             # default: false; open unrecognized new windows floating
+single_window_max_width = 0           # default: 0 (off); or 320 through 16384 points
+single_window_max_height = 0          # default: 0 (off); or 320 through 16384 points
+workspace_order = []                  # default: []; workspaces listed first, in order
 
-[settings.gaps]                       # optional; every key defaults to 0
+[settings.gaps]                       # every key defaults to 0
 inner = 0                             # points between tiled windows, 0 through 48
-outer = 0                             # padding at every screen edge left out below, 0 through 128
-top = 0                               # one edge's own padding in place of outer, 0 through 128
+outer = 0                             # fallback screen-edge padding, 0 through 128
+top = 0                               # per-edge override in place of outer, 0 through 128
 bottom = 0
 left = 0
 right = 0
 
 [[rules]]
-bundle_id = "com.example.Application" # optional exact match
+bundle_id = "com.example.Application" # optional ASCII case-insensitive match
 title = "Preferences"                 # optional exact match
-action = "float"                      # required: "float", "tile", "route", or "ignore"
+action = "float"                      # required: "float", "pin", "tile", "route", or "ignore"
 
 [[rules]]
-bundle_id = "com.tinyspeck.slackmacgap"
+bundle_id = "com.apple.Safari"
+title_contains = "Work —"             # optional non-empty case-insensitive substring
 action = "route"
-workspace = 2                         # required for route; forbidden for float, tile, and ignore
+workspace = 2                         # required for route; forbidden on other actions
+windows = "first"                     # optional, route only: "first" (default) or "all"
 
 [[rules]]
-bundle_id = "ai.opencode.desktop"
-action = "route"
-workspace = "D"                       # named workspace A through Z
+bundle_id = "com.apple.Stickies"
+action = "tile"                       # tiles an app Spaceman floats by default
 
 [[workspaces]]
 workspace = 9                         # 1 through 10 or "A" through "Z"; unique
-monitor = "main"                      # non-empty selector
+monitor = "main"                      # optional when launch is set
+launch = "com.tinyspeck.slackmacgap"  # optional when monitor is set; bundle ID or ["a.b", "c.d"]
 ```
 
-A rule needs at least one of `bundle_id` or `title`. If both are present, both must match exactly.
-Rules run in file order and the first matching rule wins. An unmatched window is managed normally.
+Each rule requires at least one of `bundle_id`, `title`, or `title_contains`, and every matcher
+present must match. Rules run in file order and the first match wins. Unmatched windows use
+Spaceman's built-in defaults: a static list of utilities (`FLOATING_BUNDLES` in `src/defaults.rs`:
+Stickies, Calculator, Dictionary, Clock, Weather, System Settings, Passwords, Photo Booth, Voice
+Memos, Digital Color Meter, Archive Utility, Keychain Access, 1Password 7 and 8, Bitwarden, Raycast,
+Alfred, CleanShot X, and Hex) floats at native size, as do dialogs, settings windows, secondary
+pop-up windows (such as Little Ardia or Arc's Little Arc), Chromium popup and extension pop-out
+windows, and movable non-resizable windows (see [Compatibility](compatibility.md)); all other
+eligible windows tile.
 
-- `float` excludes the window from tiling and resizing, preserves its native frame, and keeps it with
-  its logical workspace (a remembered workspace during recall, or the active workspace where it was
-  first observed).
-- `tile` tiles the window even when Spaceman would float it as a dialog, settings window, or
-  non-resizable window (see [Compatibility](compatibility.md)), like an unmatched resizable window.
-  A window that refuses its tile size keeps its own size inside the tile. Toggle Float still floats
-  it until toggled back.
-- `route` assigns a newly inserted resizable logical window to workspace 1 through 10 or a configured
-  named workspace A through Z. A bundle-level `route` rule (without `title`) applies to the
-  application's initial window while secondary windows opened later stay on the active workspace; a
-  `title`-matched `route` rule routes every matching window. Movable
-  non-resizable windows remain floating on the workspace where first observed. A rule does not
-  repeatedly route existing slots, including a Ghostty native-tab physical replacement.
-- `ignore` leaves the window entirely alone: never tiled, never owned by a workspace, never moved or
-  parked. Use it for applications that insist on positioning their own windows. A previously managed
-  window is released the next time it is observed on screen.
+- `float`: keeps the window's native size on its workspace (parking and restoring with switches)
+  without tiling or resizing it.
+- `pin`: floats the window and keeps it visible across every workspace on its display. Switching
+  workspaces never parks it and focusing it never switches workspaces, while pause, quit, and
+  restart still restore it. `spaceman ctl pin` toggles a manual pin that survives restarts.
+- `tile`: tiles the window even if Spaceman would otherwise float it as a dialog, settings window,
+  secondary pop-up window (such as Little Ardia or Arc's Little Arc), Chromium popup or extension
+  pop-out window, non-resizable window, or built-in floating utility (see
+  [Compatibility](compatibility.md)). A window that refuses or resets its tile size moves to its
+  tile's origin and keeps its own size there; `Option+Shift+Space` still floats it temporarily.
+- `route`: assigns a newly opened window to workspace `1`–`10` or named workspace `A`–`Z`. By
+  default (`windows = "first"`), a bundle-only `route` rule routes the app's first tiled window (a
+  startup splash that floats from the start does not consume it, while manually or rule-floating an
+  already-routed tile still counts) and leaves secondary windows on the active workspace. Title
+  matchers (`title` / `title_contains`) and `windows = "all"` (`spaceman rules add --app <id>
+  --workspace <ws> --windows all`) route every matching new window. Dialogs, popups, and
+  non-resizable windows stay floating on the routed workspace (parked if hidden). Existing slots are
+  never re-routed on native-tab replacement; a tab candidate appearing at an app's existing tile
+  waits up to 1 second for a tab switch to settle before `route` treats a detached tab (`Move Tab to
+  New Window`) as a new window.
+- `ignore`: opts matching windows out of management completely (never tiled, owned, moved, or
+  parked). Previously managed windows are released when next observed on screen, including after
+  `Pause` restores them.
 
-During startup recovery, after a qualifying mid-session relaunch, or for an application marked to
-return, a window not matched by a `route` or `ignore` rule (including one matched by a `float` rule)
-may return to a remembered workspace; see [Remembered Placements](#remembered-placements). Matching
-`route` and `ignore` rules always win over memory.
+In Settings › Rules, drag app icons between workspace cards and `Floating`, click `+` / `Add app`
+(adding a second rule for an app opens `Title contains…` without pre-filling live window titles and
+inserts it ahead of the app-wide rule), or right-click a rule to edit `Title contains…`, switch to
+`Float` or `Pin on all workspaces`, or remove it. `Floating by default` lists running built-in
+utility floats so you can override them with `Tile` or `Pin on all workspaces`.
 
-Title matching occurs only in memory. Titles are not serialized into persisted state, snapshots,
-`ctl debug`, or the HUD.
+Title matching runs live in memory; only your filter string is saved in `config.toml` (see
+[Security and Privacy](security-and-privacy.md)). Windows not matched by `route` or `ignore` may
+recall a remembered workspace on startup or relaunch; see
+[Remembered Placements](#remembered-placements).
 
 ## Workspace HUD
 
-`settings.hud` turns the non-activating Workspace HUD capsule on (the default) or off, and
-`settings.hud_style` picks `"icons"` (each workspace's number and its apps' icons, the default) or
-`"layouts"`. `settings.hud_position` puts the capsule on each display's `"bottom"` edge (the
-default, just above the Dock) or its `"top"` edge (just below the menu bar); a top capsule slides
-down into place and back up, and a bottom one rises and settles back down. A file without the key
-keeps the bottom position.
+`settings.hud` enables (default `true`) or hides the non-activating Workspace HUD capsule.
+`settings.hud_style` selects `"icons"` (workspace labels and app icons, default) or `"layouts"`
+(miniature tile geometry with app icons), and `settings.hud_position` places the capsule at the
+`"bottom"` (above the Dock, default) or `"top"` (below the menu bar) of each display. Settings ›
+General › Workspace HUD switches `Off`, `Icons`, and `Layouts`, with `Customize…` for `Position`.
 
-```sh
-spaceman config set settings.hud_position top
-spaceman config get settings.hud_position
-spaceman config reset settings.hud_position
-```
+## Mouse Follows Focus
 
-Settings › General shows **Position** under **Workspace HUD** while the HUD is not **Off**, and
-`spaceman config reset` removes any settings key, back to its default.
+`settings.mouse_follows_focus` controls pointer warping on explicit keyboard or `spaceman ctl`
+commands (`switch`, `back-and-forth`, `move-workspace`, `focus`, `move` onto a visible workspace,
+`move-tab --follow`, and cross-display `move-direction`):
+
+- `"off"` (default): never moves the pointer.
+- `"display"`: warps to the center of the newly focused window (or empty target display) only when
+  the pointer is on another display.
+- `"window"`: warps whenever the pointer is outside the newly focused window's accepted frame (or
+  empty target display).
+
+Spaceman never warps the pointer on passive observation cycles, external app activations, `⌘Tab`,
+clicks, swipes, drags, or while a mouse button is held.
+
+## Trackpad Swipe
+
+- `settings.trackpad_swipe` (default `true`): enables horizontal trackpad workspace swipes; `false`
+  leaves the gesture to macOS.
+- `settings.trackpad_swipe_fingers` (default `3`, or `4`): chooses the finger count, leaving the
+  other count to macOS (`4` leaves three-finger gestures such as Accessibility's "Three Finger Drag"
+  to macOS). Legacy `[labs] four_finger_swipe = true` resolves to `4` when
+  `trackpad_swipe_fingers` is unset.
+- `settings.trackpad_swipe_threshold` (`3`–`40`, default `15`): horizontal travel across the
+  trackpad width required to switch. Settings › Shortcuts › Switch & move offers `Short` (`6%`),
+  `Normal` (`15%`), and `Long` (`25%`), showing custom TOML values until a preset is picked.
+- `settings.trackpad_swipe_suppress_scroll` (default `true`): drops app `ScrollWheel` and post-swipe
+  momentum events during recognized workspace swipes while tiling; two-finger scrolling, mouse
+  wheels, vertical swipes, and drags pass through untouched.
+
+All four swipe settings reload live. Because macOS Spaces gestures sit above session event taps, set
+"Swipe between full-screen applications" to the other finger count or off in System Settings ›
+Trackpad when you want only Spaceman to switch.
+
+## Built-in Display Auto-Pause
+
+`settings.pause_on_builtin_display` (default `false`, Settings › General › `Pause on built-in
+display`) automatically pauses tiling and restores windows when only a built-in laptop display is
+connected, and resumes tiling when an external display reconnects (if Accessibility is trusted).
+Transitions show a brief HUD toast (`Tiling paused — built-in display` / `Tiling resumed — external
+display`) even when `hud = false`. Manual pause while an external display is connected is never
+overridden on reconnect, manual resume on the built-in display holds until connected displays change
+again, and desktop Macs without a built-in display never auto-pause.
+
+## New-Window Layout
+
+`settings.layout` (Settings › Layout › `New windows`) chooses how newly opened windows split the
+workspace and applies immediately to future windows without rearranging existing layouts:
+
+- `"dwindle"` (default): binary space partition. The first window fills the display, and each new
+  window splits the focused (or most recently added) tile along its longer side. When a tile closes,
+  moves, or floats, auto-chosen splits inside the expanded area re-orient outermost first to match
+  their new longer side while preserving order and weights; splits set manually (`Option+/`, pointer
+  drops, or perpendicular moves) keep their axis across closes and restarts.
+- `"columns"`: each new window joins the focused tile's split as an equal sibling.
+
+`settings.float_new_windows` (default `false`, TOML/CLI: `spaceman config set float_new_windows true`) opens unrecognized new windows floating at their native size without resizing existing tiles. Precedence is explicit `[[rules]]` first, then saved workspace/relaunch placement, then `float_new_windows`. Already-tiled windows, native-tab switches, and windows returning from native fullscreen stay tiled; press `Option+Shift+Space` to tile any floating window into the chosen `layout` (`dwindle` or `columns`).
 
 ## Gaps, Screen Edges, and Single-Window Width
 
-`[settings.gaps]` spaces tiles out. `inner` is the distance between neighboring tiles, in every split
-and at every nesting level; `top`, `bottom`, `left`, and `right` pad the tiled area away from each
-screen edge (for example, room for a custom menu bar on top). Outer padding gives way before the
-tiled area would get smaller than 320 × 240 points. Equal weights still give equal windows with gaps.
-
-`outer` is shorthand for the four edges: it pads every edge without a key of its own. An edge that
-has one uses it instead, even at `0`. This leaves 6 points between windows, 8 at the left, right,
-and bottom, and none at the top:
+`[settings.gaps]` sets `inner` (`0`–`48` pt between neighboring tiles at every split depth) and
+screen-edge padding (`0`–`128` pt, yielding before the tiled area shrinks below `320 × 240` pt).
+`outer` pads every edge without its own key; `top`, `bottom`, `left`, and `right` override `outer`
+for their edge, including an explicit `0`:
 
 ```toml
 [settings.gaps]
@@ -132,224 +212,197 @@ outer = 8
 top = 0
 ```
 
-`single_window_max_width` caps the width of a window that is alone on its display, either the only
-tiled window of a workspace or any window in Fullscreen Layout. The window is centered at that width
-inside the padded area; on a display that is narrower, it fills the area as before. It suits wide and
-ultrawide displays, where one full-width window is hard to read.
+`single_window_max_width` and `single_window_max_height` (`0` for off, or `320`–`16384` pt) center a
+lone tiled window or any Fullscreen Layout stack inside the padded work area on wide displays. Each
+axis cap works independently (`Settings › Layout › Wide displays`).
 
-Out-of-range values are rejected with a message naming the key and its range, like any other invalid
-configuration. Every key defaults to `0` (an edge to `outer`, itself `0`), so a file without them
-tiles exactly as before.
-
-Settings › Layout edits the same keys over a live miniature of the result. One **Window gaps**
-slider sets `inner` and all four edges together; **Customize separately** (open on its own when the
-file's gaps differ) sets between windows, all screen edges, and each edge on its own. It shows the
-padding each edge resolves to and leaves `outer` as the file has it: an edge you move there gets its
-own key, and the rest keep following `outer`.
-
-`spaceman config` reads and writes them by dotted key:
-
-```sh
-spaceman config set gaps.inner 8
-spaceman config set gaps.outer 8
-spaceman config set gaps.top 32
-spaceman config set single_window_max_width 1680
-spaceman config get gaps.inner
-```
-
-`get gaps.outer` prints `outer` itself (`0` while it is unset), `get` on an edge and `config show` the
-resolved padding. Setting `gaps.outer` leaves every edge that has its own key alone. Setting a key to
-`0` removes it from the file, except for an edge while `outer` is set: that edge keeps an explicit
-`0`. To make an edge follow `outer` again, run `spaceman config reset gaps.<edge>` or delete its key
-from the file.
+Settings › Layout edits gaps with one `Window gaps` slider, or per-channel under `Customize
+separately` (`Between windows`, `Screen edges`, and each edge). Via CLI (`spaceman config
+set|get|reset`), `gaps.outer` reads or writes `outer` itself while `gaps.<edge>` and `config show`
+report resolved edge padding; setting an edge to `0` while `outer` is non-zero keeps an explicit `0`
+until `spaceman config reset gaps.<edge>` restores inheritance from `outer`.
 
 ## Shortcuts
 
-`[shortcuts]` rebinds Spaceman's global shortcuts. Each entry in `[shortcuts.bindings]` maps a chord
-to a command in `spaceman ctl` syntax:
+`[shortcuts]` configures Spaceman's global hotkeys and reloads live without a restart:
 
 ```toml
 [shortcuts]
-defaults = true                       # optional (default: true); false registers only these bindings
-modifier = "alt"                      # optional (default: "alt"); every built-in shortcut holds it
+defaults = true                       # default: true; false registers only [shortcuts.bindings]
+modifier = "alt"                      # default: "alt"; base modifier for built-in shortcuts
+option_click_keep_visible = true      # default: true; Option-click won't hide the previous app
 
 [shortcuts.bindings]
-"alt+left" = "move-direction left"     # replaces macOS's Option+arrow word jump everywhere
 "alt+shift+ctrl+left" = "focus left"
 "alt+v" = "float"
-"alt+j" = "layout"                    # replaces the built-in Option+J (focus down)
+"alt+j" = "layout"                    # replaces built-in Option+J (focus down)
 "alt+shift+b" = "balance"
 "ctrl+alt+w" = "resize width 1200"
-"alt+h" = "none"                      # unbinds the built-in Option+H
+"alt+h" = "none"                      # unbinds built-in Option+H
 ```
 
-`modifier` moves every built-in shortcut at once, except Switch to space 1–10 while it is `"alt"`
-(the default): those stay `Control+1` through `Control+0`, so Option+number can still type a
-character (`@` is Option+2 on a Portuguese layout). `"ctrl+alt"` makes Switch to space 3
-`Control+Option+3` and Move to workspace 3 `Control+Option+Shift+3`. It takes the same modifier names
-as a chord, needs `alt`, `cmd`, or `ctrl`, and can't include `shift`, which the built-in Move
-shortcuts add. Bindings are exact chords and don't follow it. Settings › Shortcuts › Switching
-records each Switch to space shortcut on its own (any chord, or none) and can reset those ten to
-the built-in chords above. Spaceman does not change Mission Control's shortcuts; an enabled system
-shortcut on the same chord is left for macOS, and the row says so.
+- **Chords:** one or more modifiers (`alt`/`opt`/`option`, `cmd`/`command`, `ctrl`/`control`,
+  `shift`; at least one of `alt`, `cmd`, or `ctrl` is required) plus one key, joined by `+` (`alt++`
+  binds `+`). Single characters follow the active keyboard layout; `1`–`9` and `0` (workspace 10)
+  use the physical ANSI number row; named keys are `left`, `right`, `up`, `down`, `return`
+  (`enter`), `tab`, `space`, `escape` (`esc`), `backspace` (`delete`), `forwarddelete`, `home`,
+  `end`, `pageup`, `pagedown`, and `f1`–`f12`. Global chords intercept keys in every app (`alt+left`
+  replaces Option+arrow word jump in text fields).
+- **Commands:** `"none"` (unbinds a built-in chord) or `switch WORKSPACE`, `switch next|prev`,
+  `move WORKSPACE [--follow]`, `move next|prev [--follow]`, `move-tab WORKSPACE [--follow]`,
+  `back-and-forth`, `move-workspace [next|prev|DISPLAY]`, `focus left|down|up|right|next|prev|recent`,
+  `move-direction left|down|up|right`, `layout`, `fullscreen`, `float`, `pin`, `resize shrink|grow`,
+  `resize width|height POINTS`, `balance`, and `retile` (see [Controls › CLI](controls.md#cli)).
+  Bindings claim chords ahead of built-ins; with `defaults = false`, at least one command must be
+  bound. Duplicate chords or unknown keys/commands are config errors; bindings for disabled
+  workspaces or untypeable keys are skipped and logged in `agent.log`.
+- **Base modifier and non-US layouts:** `modifier` moves every built-in shortcut at once (`Shift` is
+  reserved for built-in Move chords; explicit `bindings` keep their exact chords). Built-in plain
+  `alt`/`alt+shift` shortcuts never claim a key that is the active layout's only way to type
+  `@ [ ] { } | \ ~` (such as German QWERTZ `Option+L` and `Option+5`–`9`), logging skipped chords to
+  `agent.log`. Brand-new installs with no existing config or state on such layouts seed `modifier =
+  "ctrl+alt"` automatically; existing installs keep `"alt"`.
+- **Secure Input:** While any app holds macOS Secure Input (password fields, Secure Keyboard Entry),
+  macOS withholds shortcuts without `ctrl` or `cmd`. Pressing `Option` shows a HUD toast naming the
+  holding app, and holds past 1.5 seconds surface `Shortcuts paused by <App> (Secure Input)` and
+  `Change Shortcut Modifier…` in the menu bar. Modifiers containing `ctrl` or `cmd` (`"ctrl+alt"`,
+  `"cmd+alt"`, `"ctrl+alt+cmd"`) continue working through Secure Input.
+- **`option_click_keep_visible`:** When `true` (default), strips `Option` from cross-app normal and
+  floating window clicks while tiling so macOS does not hide the current app on `Option`-click (or
+  all other apps on `Option+Command`-click), leaving in-app clicks, menus, the Dock, Control Center,
+  and desktop clicks untouched.
+- **Settings › Shortcuts:** Click any shortcut tray to record a new chord (`esc` cancels, `⌫`/`Delete`
+  clears to `none`, keypad keys and chords without `⌥`/`⌃`/`⌘` or already in use are refused, and
+  shifted equivalents like `alt+shift+=` / `alt++` match). `Base modifier` picks `⌥`, `⌃⌥`, or
+  `⌃⌥⌘`, and `Reset to defaults` clears `defaults`, `modifier`, and `bindings`. If a new table fails
+  registration, the previous shortcuts keep running and differing rows note `Previous shortcuts
+  still run`.
+- **SpaceFred Switch to space:** while `modifier` is `"alt"` (the default), Switch to space 1–10 stay `Control+1` through `Control+0`, so Option+number can still type a character (`@` is Option+2 on a Portuguese layout). `"ctrl+alt"` makes Switch to space 3 `Control+Option+3`. Settings › Shortcuts › Switching records each of those ten on its own. SpaceFred does not change Mission Control shortcuts; an enabled system shortcut on the same chord is left for macOS.
 
-A chord is one or more modifiers and one key, joined by `+`, in any order and case:
+## Menu Bar Icon
 
-- modifiers: `alt` (also `opt`, `option`), `cmd` (`command`), `ctrl` (`control`), and `shift`.
-  Every chord needs `alt`, `cmd`, or `ctrl`.
-- keys: a single character such as `j`, `/`, `-`, `=`, or `` ` `` (found on whatever key types it in
-  the active keyboard layout, like the built-in shortcuts); `1` through `9` and `0` (the physical
-  number row, so `0` is workspace 10); `left`, `right`, `up`, `down`, `return` (`enter`), `tab`,
-  `space`, `escape` (`esc`), `backspace` (`delete`), `forwarddelete`, `home`, `end`, `pageup`,
-  `pagedown`, and `f1` through `f12`. `alt++` is the `+` key.
-
-Commands:
-
-| Command | Action |
-| --- | --- |
-| `switch WORKSPACE` | Switch to workspace 1 through 10 or an enabled named workspace A through Z |
-| `move WORKSPACE` | Move the focused window there without switching |
-| `back-and-forth` | Return to the previous workspace |
-| `move-workspace [next\|prev\|DISPLAY]` | Move the focused workspace to another display |
-| `focus left\|down\|up\|right` | Focus the nearest tile in that direction |
-| `focus next` | Focus the next window in the workspace: tiles in stable order, then floating windows |
-| `focus prev` | Focus the previous window in that same order |
-| `move-direction left\|down\|up\|right` | Move the focused tile in that direction |
-| `layout` | Toggle the active layout's root split axis |
-| `fullscreen` | Toggle Fullscreen Layout |
-| `float` | Float the focused window, or tile it again |
-| `resize shrink\|grow` | Shrink or grow the focused tile |
-| `resize width\|height POINTS` | Resize the focused window to that width or height (1 to 16384 points) |
-| `balance` | Equalize the focused tile's immediate split |
-| `retile` | Retile now |
-| `none` | Unbind the chord: no built-in shortcut claims it |
-
-`resize width POINTS` resizes the focused window to that width (its own frame, gaps excluded) by
-moving its boundary at the nearest split that lays tiles out side by side; `resize height POINTS`
-does the same at the nearest split that stacks them. The split's other tiles give or take the
-difference in proportion to their sizes, and no tile goes below 50 points (nested splits keep room
-for each of their tiles), so a size that does not fit is clamped. A tile with no such split (a lone tile, which `settings.single_window_max_width` sizes,
-or the height of a tile in a single row) is left alone. Like `resize shrink|grow` and `balance`, it
-asks you to leave Fullscreen Layout first. Neither `resize width|height` nor `balance` has a
-built-in chord; bind them here.
-
-A global shortcut fires in every app, so a chord that types something takes that key everywhere:
-`alt+left` replaces macOS's Option+arrow word jump in text fields. Prefer `ctrl` or `alt+shift` for
-rebinds that must not disturb typing.
-
-Bindings claim their chords before the built-in shortcuts, so a binding on a built-in chord replaces
-it and the other built-ins stay. With `defaults = false` only the listed bindings register, and the
-table must bind at least one command (tiling needs at least one shortcut to start). Two spellings of
-the same chord, an unknown modifier, key, or command, or a chord without `alt`, `cmd`, or `ctrl` is a
-config error. A binding whose workspace is not enabled, or that the keyboard layout cannot type, is
-skipped and logged in `agent.log` while the other shortcuts register.
-
-Shortcut changes apply live: saving `config.toml` registers the new chords within a couple of
-seconds, without a restart. If the new table can't be registered, the previous shortcuts keep working
-and Settings shows `Shortcuts not applied` with the reason. Workspaces enabled by a config edit still
-get their shortcuts on the next start. The menu-bar workspace list keeps showing the built-in
-hints next to each workspace: Control+number, and Option+letter for a named workspace.
-
-Settings › Shortcuts edits the same table. Click a shortcut's keys and press a new chord: it is saved
-to `[shortcuts.bindings]` and registered at once, and the built-in chord it replaces gets `none`.
-While Settings records, every global shortcut is held off so the chord reaches it (for at most a
-minute). `esc` cancels, `⌫` or `Delete` on its own clears the shortcut (`none`), a chord without
-`⌥`, `⌃`, or `⌘` is refused, and so is a chord another shortcut uses, naming it. Base modifier
-sets `modifier`, and Reset to Defaults removes the `[shortcuts]` table. Comments and other bindings
-in the file are kept.
+`settings.menu_bar_icon` (reloads live; Settings › General › `Menu bar icon`) selects `"full"`
+(default: a layout glyph and workspace label per display), `"compact"` (the last-focused display's
+glyph and label; the menu still lists every display), or `"off"` (no menu-bar item; reopen
+`SpaceFred.app` or run `spaceman ctl open-settings` to open Settings).
 
 ## Labs
 
-`[labs]` turns on experimental features one by one. Every switch is off by default, and with all of
-them off Spaceman behaves exactly as if Labs did not exist: no extra shortcuts register and no
-command changes behavior. Unknown keys are config errors.
+`[labs]` gates experimental features, all `false` by default. With all switches off, no extra
+shortcuts register and behavior is unchanged. Unknown keys are config errors, though retired Lab
+booleans from earlier releases remain accepted on read so upgrades never break existing files.
+Settings › Labs groups the eight switches under `Focus`, `Window tools`, `Switching`, and `Diagnostics`, and
+`spaceman config set|get|reset labs.<key>` edits them from Terminal:
 
 ```toml
 [labs]
-scratchpad = false                    # optional (default: false); the i3/sway-style Scratchpad
+scratchpad = false          # i3/sway-style Scratchpad (⌥\ and ⌥⇧\)
+activity = false            # Settings › Activity live arrangement log and diagnostics
+focus_follows_mouse = false # focus the tile the pointer comes to rest on
+window_overlay = false      # hold modifier+Shift for an action card on the pointed window
+command_tab = false         # cross-workspace ⌘Tab Desk Switcher with crash watchdog
+swipe_scrub = false         # finger-tracked Workspace HUD swipe picker
+focus_border = false        # highlight ring around the focused window
+dim_inactive_displays = false # subtle dark wash over inactive displays
 ```
 
-`scratchpad = true` enables the Scratchpad (see [Controls › Scratchpad](controls.md#scratchpad-lab)) and
-registers its two shortcuts, `Option+\` and `Option+Shift+\`, live without a restart (or on the next
-hotkey registration if tiling is paused); a `[shortcuts]` binding on either chord takes it instead. The
-`spaceman ctl scratchpad` commands follow the switch live. Turning the switch off while windows are
-hidden in the scratchpad brings them back on screen, where they tile again.
+- `scratchpad`: enables `Option+\` / `Option+Shift+\` and `spaceman ctl scratchpad` live (see
+  [Controls › Scratchpad](controls.md#scratchpad-lab)). Turning it off restores hidden scratchpad
+  windows onto the tiles.
+- `activity`: shows Settings › Activity (24-hour journal health, arrangement log, process vitals,
+  and `Save snapshot`; see [Recovery › Diagnosing Odd Arrangements](recovery.md#diagnosing-odd-arrangements)).
+  `spaceman doctor` and `journal.jsonl` stay active even when `activity = false`.
+- `focus_follows_mouse`: focuses a visible tile after the pointer moves onto it and rests for ~150
+  ms without a click, so passing across tiles toward the menu bar or leaving a stationary pointer
+  after a keyboard switch never steals focus. Floats, the Scratchpad, unmanaged windows, open menus,
+  held mouse buttons, Space slides, Mission Control / App Exposé / Show Desktop, the menu bar, the
+  Dock, the Workspace HUD, Settings, and warps performed by `settings.mouse_follows_focus` do not
+  trigger hover focus (until the pointer moves again).
+- `window_overlay`: holding `[shortcuts] modifier` + `Shift` (`Option+Shift` by default) dims the
+  window under the pointer and opens a non-activating action card on it (see
+  [Controls › Window Overlay](controls.md#window-overlay-lab)).
+- `command_tab`: hands `⌘Tab` and `⌘⇧Tab` to Spaceman's cross-workspace Desk Switcher while tiling
+  runs, guarded by a pipe-EOF watchdog and `spaceman ctl restore-command-tab` so native Dock `⌘Tab`
+  returns immediately on pause, quit, or crash (see [Controls › ⌘Tab Switcher](controls.md#tab-switcher-lab)).
+- `focus_border`: draws a subtle click-through highlight ring around the focused window.
+- `dim_inactive_displays`: dims inactive displays when multiple displays are connected.
+- `swipe_scrub`: turns horizontal trackpad workspace swipes into a finger-tracked Workspace HUD
+  picker that previews across workspaces and commits one switch on release (see
+  [Controls](controls.md)).
 
 ## Remembered Placements
 
-Window identity in workspace state is tied to a running process, so it cannot survive a reboot or an
-application relaunch. Spaceman therefore also remembers, per application bundle identifier, which
-workspace each managed window lived on, whether it floated, and its last on-screen frame. It never
-records window titles.
+Process-scoped `workspace-state.json` slots cannot outlive a reboot or app relaunch, so Spaceman
+also records per-bundle placements in mode-`0600` `window-memory.json` (up to 32 windows across 128
+apps, updated after an arrangement holds steady for 10 seconds so quitting windows one by one never
+erases saved layouts). Multi-window apps store bounded window titles and `AXDocument` paths locally
+solely for recall matching; titles never enter other state files, logs, `doctor`, `ctl debug`, or UI.
 
-A new application process that owns no windows yet may claim its remembered placements in three
-cases:
+A new process with no managed windows claims remembered placements during a 60-second recall window
+in four cases:
 
-- **Startup recovery:** during the first 60 seconds after Spaceman starts, when an application
-  bundle is seen for the first time in the session (such as after a reboot or a Spaceman start
-  without valid workspace state).
-- **Mid-session relaunch:** after the startup window, when another process of the same application
-  quit within the last 30 seconds or still owns windows (for example, an in-app update or restart
-  that launches the new process before the old one exits).
-- **Returning applications:** when you move a newly opened window to another workspace by hand
-  within 120 seconds of it opening on the active workspace, Spaceman marks that application to
-  return so later launches recall its remembered placements as well.
+- **Startup recovery:** within 60 seconds of Spaceman starting, the first time a bundle is seen.
+- **Mid-session relaunch:** within 30 seconds of another process of the same bundle quitting (or
+  while the old process still owns windows during an in-app restart).
+- **Restored arrangements:** whenever an app's saved memory spans two or more workspaces and the new
+  process opens two or more windows together (a single-window fresh launch still opens on the active
+  workspace).
+- **Returning applications:** apps you manually moved to another workspace within 120 seconds of
+  opening on the active workspace.
 
-Matching `route` and `ignore` rules always take precedence over memory (an application with a
-bundle-level `route` rule does not open a recall, and per-window `route` and `ignore` rules skip
-recall). An ordinary later launch without a qualifying relaunch or returning mark opens on the
-active workspace instead of recalling historical placements.
+`ignore` rules skip recall, and `route` rules always pick the workspace (while still restoring saved
+split neighbors/weights or floating frames on that workspace). Eligible windows match remembered
+entries by exact `AXDocument` path, exact or fuzzy normalized title, frame within 8 px, size within
+8 px, and finally creation order. Apps that reopen windows at Spaceman's 1-pixel corner parking spot
+have those windows cascaded back onto the display first so recall and tiling can adopt them.
 
-During a 60-second recall window, eligible windows claim remembered placements: first a window whose
-frame matches a remembered frame within 8 pixels, then the remaining windows in creation order. A
-claimed window joins its remembered workspace (hidden if that workspace is not visible, and floating
-again if it was saved floating). Windows beyond the remembered count, windows opened after the
-recall window closes, and placements on workspaces that are no longer enabled or managed are adopted
-on the active workspace. Multi-window applications that restore windows with identical frames are
-matched by creation order, which is a best guess.
+## Display Assignments and Launch on Switch
 
-A changed arrangement replaces an application's memory only after it holds for 10 seconds while the
-application keeps running, so the windows closing one by one as an application quits do not erase
-the arrangement it should return to. Closing every window leaves the previous memory in place.
-Memory is advisory: an unreadable or invalid file is logged and ignored. It holds up to 32 windows for
-each of 128 applications, evicting the least recently changed application.
+By default, workspaces `1`–`5` use `main` and `6`–`10` use `secondary`. Setting
+`settings.per_display_workspaces = true` (Settings › Workspaces › `Separate workspaces per display`)
+gives each connected display its own independent workspaces `1`–`10`: shortcuts, `route` rules, and
+`ctl switch`/`switch-target` target `1`–`10` on the focused display (ignoring any
+`[[workspaces]] monitor` setting on `1`–`10`, while named workspaces `A`–`Z` keep their `monitor`
+assignments), `Option+Shift+Tab` moves a workspace's windows to the matching number on the next
+display, and unplugging an external display rehomes its windows onto the main display's `1`–`10`.
+`ctl switch-target N --window ID` (or `--slot ID`) shows workspace `N` of whichever display holds
+that window.
 
-## Display Assignments
+When `per_display_workspaces = false` (and for named workspaces `A`–`Z`), `[[workspaces]] monitor`
+accepts `"main"`, `"secondary"` (first non-main display), or an exact display UUID or name from
+`spaceman displays` (prefer UUIDs when two displays share a name). Missing displays fall back to
+`main` and reclaim their workspace lane on reconnect; Settings › Workspaces preserves unplugged UUID
+assignments under `Disconnected displays`.
 
-Defaults assign workspaces 1-5 to `main` and 6-10 to `secondary`. `monitor` accepts:
-
-- `main`, the display macOS marks as main;
-- `secondary`, the first attached non-main display;
-- an exact display UUID from `spaceman displays`;
-- an exact display name from `spaceman displays`.
+`[[workspaces]] launch` takes either a single macOS bundle ID (`launch = "com.tinyspeck.slackmacgap"`)
+or an ordered, duplicate-free array of bundle IDs
+(`launch = ["com.mitchellh.ghostty", "com.apple.Notes", "com.brave.Browser"]`; `monitor` is optional):
 
 ```sh
-spaceman displays
+spaceman workspaces launch 2 com.tinyspeck.slackmacgap
+spaceman workspaces launch 3 com.mitchellh.ghostty com.apple.Notes com.brave.Browser
+spaceman workspaces launch 2 --clear
 ```
 
-A missing `secondary`, UUID, or name falls back to the main display. Spaceman retains the preferred
-assignment as its own active lane; reconnecting that display makes its assigned active workspace
-visible again.
+Switching to that workspace focuses any configured app already live there (repeating cycles tiles),
+and for each configured app with no live windows on any workspace or in the Scratchpad launches it
+via `open -b` (debounced per app for 1.5 s) and routes its initial window onto that workspace (ahead
+of any bundle-level `route` rule, for up to 15 s). While tiled launch apps are starting up, Spaceman
+reserves their exact target slots in memory and draws non-activating, click-through **Ghost Slots**
+(showing only the app icon, display name, and `Launching…` — never window titles or paths) on the
+visible workspace: fast apps land straight into their final frames without reflowing when slower
+siblings arrive (even out of order), floating apps leave no empty tile holes, and unlaunched slots
+expire cleanly after 15 s without ever writing placeholders to `workspace-state.json` or
+`parked-windows.json`.
 
-Settings › Workspaces offers every connected display: `Main`, `Secondary`, then each further
-display, whose assignment it writes as that display's UUID (the same selector
-`Option+Shift+Tab` persists). A saved UUID renders back as its display's name, and a saved display
-that is unplugged keeps a `Disconnected displays` card so its assignment is never lost.
+Named workspaces `A`–`Z` are opt-in (enabled when referenced by a `route` rule or `[[workspaces]]`
+entry, defaulting to `main`, and retained while persisted state still references them). Enabled
+letters register `Option+<letter>` and `Option+Shift+<letter>`, taking precedence over overlapping
+built-in letter chords.
 
-Named workspaces are opt-in: reference a letter in a route or `[[workspaces]]` entry to enable it.
-They default to `main`. An enabled letter registers `Option+letter` to switch and
-`Option+Shift+letter` to move the focused window there. The named workspace shortcut takes
-precedence over a built-in letter shortcut when they overlap. A named workspace still referenced by
-persisted active/previous history, tiled or floating windows, or Fullscreen Layout remains enabled
-across config edits until that state no longer refers to it.
-
-`settings.workspace_order` sets the order a display's workspaces appear in the Workspace HUD, the
-menu bar menu, and three-finger swipes. Listed workspaces come first, in the order given; every other
-workspace follows in the default order (1 through 10, then A through Z), so a partial list is fine
-and an empty or missing list changes nothing. Entries are workspaces `1` through `10` or `"A"`
-through `"Z"`, as numbers or strings; an unknown or repeated entry is rejected. The order only
-changes where workspaces are listed: listing a letter does not enable it, and shortcuts, routes and
-saved state are unaffected. For the top keyboard row:
+`settings.workspace_order` (edited directly in `config.toml`) sets the listing order for the
+Workspace HUD, menu-bar menu, and trackpad swipes; unlisted workspaces follow in `1`–`10`, `A`–`Z`
+order, and listing a letter never enables it:
 
 ```toml
 [settings]
@@ -358,31 +411,15 @@ workspace_order = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, "Q", "W", "E", "R", "T", "Y", 
 
 ## Process Scope
 
-`SPACEMAN_MANAGED_DISPLAY` is an internal process-scope override used by isolated tests. It accepts
-`main`, `secondary`, or `both` (the default). It is not a TOML field, and the installed app does not
-provide a UI for setting it. A scoped process registers only workspace hotkeys assigned to its managed
-main/secondary selectors; normal users should leave it unset.
-
-`SPACEMAN_APPLICATION_SUPPORT` is another internal test override. It replaces the Application Support
-directory for the default config path, state, logs, and control files so live harnesses cannot touch
-normal recovery data.
+`SPACEMAN_APPLICATION_SUPPORT` overrides the Application Support directory for config, state, logs,
+and `control.sock` in isolated tests, and `SPACEMAN_MANAGED_DISPLAY` (`main`, `secondary`, or
+`both`) scopes test processes to a subset of displays. Leave both unset in normal use.
 
 ## Applying Changes
 
-Edits saved in Spaceman Settings or in an external editor take effect automatically: rule changes,
-workspace display assignments, `settings.hud`, `settings.hud_style`,
-`settings.hud_position`, `settings.mouse_follows_focus`, `settings.workspace_order`, `settings.gaps`, and
-`settings.single_window_max_width` reload without restarting (Settings › Layout retiles at once; an
-external edit applies on the next retile);
-`settings.update_channel` applies at the next update check. Global shortcuts for a
-newly added named workspace letter (`Option+A` ... `Option+Z`) register on the next app start:
-
-```sh
-spaceman ctl pause
-spaceman ctl status
-spaceman ctl quit
-open "/Applications/SpaceFred.app"
-```
-
-`spaceman ctl restart` safely restores parked windows and exits, but currently does not relaunch the
-app by itself. The source installer uses it before replacing the bundle, then opens the new bundle.
+Rule, workspace, shortcut, gap, swipe, HUD, menu-bar, layout, and Lab edits reload automatically
+(Settings › Layout retiles immediately; external file edits apply on the next retile; `update_channel`
+applies on the next update check). Newly enabled named workspace letters (`A`–`Z`) register their
+built-in shortcuts on the next app start (`spaceman ctl pause`, confirm `paused`, `spaceman ctl
+quit`, then `open /Applications/SpaceFred.app`; `spaceman ctl restart` restores windows and exits
+without relaunching by itself).

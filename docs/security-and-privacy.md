@@ -2,84 +2,95 @@
 
 ## Accessibility Scope
 
-Spaceman needs macOS Accessibility permission to enumerate eligible application windows, read their
-role, state, title, position, and size, determine focus, and focus, move, or resize them. It also reads
-the on-screen Core Graphics window list, display topology, keyboard input source, pointer position,
-and mouse-button state needed for tiling and gestures. Two listen-only event taps watch three-finger
-trackpad swipes and Option key presses. The key tap reads only the virtual key code and modifier flags
-of presses with Option held, never characters, to notice a Spaceman shortcut macOS did not deliver;
-other presses are ignored and nothing is stored.
+Spaceman uses macOS Accessibility permission to enumerate eligible windows, read their role, state,
+title, `AXDocument` path, position, and size, inspect focus, and focus, move, or resize them,
+alongside Core Graphics window lists, display topology, input-source tables, and pointer state.
 
-The permission is broad because macOS grants Accessibility at application scope. Spaceman limits its
-own writes to eligible standard, non-minimized, non-fullscreen windows whose position is settable.
-Resizable windows may be moved and resized; movable non-resizable windows may be parked off-screen
-and restored without changing their size. It does not require disabling System Integrity Protection.
+While tiling runs, the following session event taps are active (and removed while paused):
+
+- **Trackpad swipe taps:** watch 3- and 4-finger horizontal swipes through a listen-only tap on
+  gesture and pointer events (so Touch Bar touches pass untouched), plus a separate active tap on
+  `ScrollWheel` alone that suppresses matching app scroll / momentum events unless
+  `trackpad_swipe_suppress_scroll = false` or `trackpad_swipe = false`.
+- **Option key tap (listen-only):** reads only virtual key codes and modifier flags when `Option` is
+  pressed (never typed characters, nothing stored) to detect undelivered shortcuts and check
+  `IsSecureEventInputEnabled()` / IORegistry console-user PID so Spaceman can name an app holding
+  Secure Input (Spaceman never enables Secure Input itself). The setup tour's `Try it` step uses the
+  same tap while open and holds global hotkeys while focused so practice presses move only its
+  miniature desktop.
+
+With `[labs] command_tab = true`, the Option tap also observes `Command` release, and an active
+`kCGHIDEventTap` turns on strictly while the `⌘Tab` Desk Switcher is visible (never during ordinary
+typing), reading virtual key codes and modifiers to swallow only the switcher's own `⌘` chords and
+sending `NSRunningApplication` quit/hide on `Q` / `⇧H`.
+
+Spaceman restricts tiling writes to eligible normal-level, non-minimized, non-fullscreen windows
+with settable positions (parking movable non-resizable windows without resizing them), and rescues
+(and keeps focus on) off-screen modal dialogs on layers 0, 3 (`NSFloatingWindowLevel`), and 8
+(`NSModalPanelWindowLevel`) when their app's workspace restores or receives focus. Its sole action
+inside another app's UI is `spaceman ctl move-tab`, which inspects trailing menu-bar item
+identifiers and titles in memory to press `Move Tab to New Window`. Disabling System Integrity
+Protection is never required.
 
 ## Data Handling
 
-Spaceman has no telemetry or analytics. Release builds check Anomaly's release service for updates:
-10 seconds after launch, then hourly (every 15 minutes on the dev channel) and on
-`Check for Updates...`, they request `https://anoma.ly/release/spaceman/desktop/<channel>.json` over
-HTTPS with the system's TLS and trusted roots and no redirects. The only thing a request says about
-the install is `User-Agent: spaceman/<channel>/<version>` (the channel and version the build was
-released as), plus `If-None-Match` with the manifest's last ETag and `Range` to resume an
-interrupted download. A newer release's zip is downloaded only
-from `https://anoma.ly/release/spaceman/files/`, and is used only once its size and SHA-256 match the
-manifest and the `Spaceman.app` inside it is `anomaly.spaceman`, passes
-`codesign --verify --deep --strict` against Anomaly's notarized Developer ID requirement
-(`app/update-requirement.txt`), and carries team `5NZ4Q7NXJ4`. Automatic installation is off: the
-update waits for `Install & Restart` or a quit, either of which restores every parked window before
-the bundle is swapped (`renamex_np`); only `Install & Restart` relaunches. Downloads, the install's
-rollout bucket (a random 0–99 that never leaves the Mac) and `installed.json` (which release the
-updater last installed) live in `~/Library/Application Support/Spaceman/updates/`. Builds from
-source never check. An install in a location the user can't write to checks, but only offers the
-zip, which `Download` opens in the browser. `SPACEMAN_DISABLE_UPDATES=1` turns checks off for a
-launch.
-Other runtime data stays on the Mac unless the user shares CLI output or files.
+Spaceman collects no telemetry or analytics. Source builds make no network requests, and
+`SPACEMAN_DISABLE_UPDATES=1` disables update checks per launch. Release builds poll
+`https://anoma.ly/release/spaceman/desktop/<channel>.json` over HTTPS (system TLS roots, no
+redirects, sending only `User-Agent: spaceman/<channel>/<version>`, `If-None-Match`, and `Range`)
+and download archives solely from `https://anoma.ly/release/spaceman/files/`. Downloaded archives
+are capped at 256 MiB, verified by SHA-256 against the manifest, and checked with
+`codesign --verify --deep --strict` against `app/update-requirement.txt` (`anomaly.spaceman`, team
+`5NZ4Q7NXJ4`, notarized) before `Info.plist` is read; updates install only on `Install & restart` or
+quit after parked windows restore (see [Releasing](releasing.md)).
 
-The optional `Launch at Login` menu action registers or unregisters the signed main app through
-macOS Service Management. Registration is stored and enforced by macOS; Spaceman does not install a
-separate helper, daemon, or launch-agent plist.
+`Launch at Login` uses macOS `SMAppService` with no helper daemon or LaunchAgent. Setup Tour's
+suggested arrangement runs locally from bundle IDs, `LSApplicationCategoryType`, window sizes, and
+display widths without reading window titles, and touches `com.apple.WindowManager` preferences
+(`GloballyEnabled`, `EnableTilingByEdgeDrag`) only when you click `Turn off`.
 
-Spaceman can read a window title for exact config-rule matching. Titles remain in memory and are
-explicitly excluded from serialized observations, persisted state, the arrangement journal,
-`spaceman ctl debug`, `spaceman doctor`, and `spaceman hud` output.
+Window titles and `AXDocument` paths are read in memory for rule matching and multi-window relaunch
+recall. They are stored only in mode-`0600` `window-memory.json` (only for apps remembering two or
+more windows) and are excluded from `workspace-state.json`, `parked-windows.json`, `journal.jsonl`,
+`agent.log`, `spaceman ctl debug`, `spaceman doctor`, `spaceman hud`, snapshots, fixtures, the
+Workspace HUD, Window Overlay, and the `⌘Tab` switcher.
 
-The Workspace HUD shows each workspace's app icons. The runtime sends the agent each window's bundle
-identifier and its layout rectangle, never a title, and the agent reads the icons from the installed
-apps on the Mac. Nothing about the HUD is written to disk or logged.
+Local files live under mode-`0700` `~/Library/Application Support/Spaceman/` (JSON state files use
+atomic replacement; review before sharing):
 
-Local files live under `~/Library/Application Support/Spaceman/`:
-
-- `config.toml`: user-authored configuration;
-- `workspace-state.json`: active workspace selectors, previous-workspace history, logical slots,
-  last-focused tile intent, Fullscreen Layout state, floating-window ownership, and layout trees;
-- `parked-windows.json`: physical process/window identifiers and original frames needed for recovery;
-- `window-memory.json`: per-application bundle identifiers with each remembered window's workspace,
-  floating state, and last frame, used to restore placements after relaunches and reboots;
-- `agent.log`: timestamped diagnostic events (switches, parking, restoration, ownership changes) with
-  process/window identifiers and frames, never window titles. Focus-follow switches also record
-  how long ago a key, click, or modifier change happened and whether Command was held, never which
-  keys were pressed; mode `0600`, moved to `agent.log.prev`
-  (replacing any previous generation) past 5 MB at the next launch. Terminal launches keep
-  diagnostics on stderr instead;
-- `journal.jsonl` and `journal.jsonl.1`: the arrangement journal summarized by `spaceman doctor`.
-  It records process IDs, window-server IDs, bundle identifiers, frames, workspace ownership, parked
-  state, and debounced model/screen disagreements, never window titles; mode `0600`, rotated past
-  4 MiB with one previous generation kept. App-bundle and terminal launches both write it;
-- `control.sock`: local Unix control socket, mode `0600`;
-- `control.lock`: single-agent lock, mode `0600`.
-
-State files contain application process/window identity, bundle identifiers, and geometry, but no
-window titles. The code uses atomic replacement for the JSON state files and restricts the Application Support directory to
-mode `0700`; do not sync or publish recovery state without reviewing it.
+- `config.toml`: user configuration
+- `workspace-state.json`: active/previous workspaces, display-UUID lanes, logical slots, focus
+  intent, Fullscreen Layout, floating/pinned ownership, and split trees (no titles)
+- `parked-windows.json`: physical process/window IDs and original recovery frames (no titles)
+- `window-memory.json` (`0600`): per-bundle remembered workspace, float state, frame, split
+  neighbors/weights, and (for multi-window apps only) local title and `AXDocument` path
+- `agent.log` and `agent.log.prev` (`0600`, rotated past 5 MB; stderr on terminal launches):
+  timestamped runtime events, PIDs/window IDs, frames, input-age metadata, and once-per-incarnation
+  title-free `AXRole`/`AXSubrole`/`AXError` observation diagnostics, never titles or keys
+- `journal.jsonl` and `journal.jsonl.1` (`0600`, rotated past 4 MiB): arrangement snapshots, diffs,
+  debounced anomalies, and Secure Input holds (`>= 1.5 s` or blocking `Option`) for `spaceman doctor`
+- `onboarding-step`, `onboarding-complete`, and `paused-after-skip` (`0600`): setup-tour progress
+  and deferred-start pause marker (written on early tour dismissal or `Undo & restore`)
+- `updates/`: staged update downloads, local rollout bucket, and `installed.json`
+- `command-tab.json` (`0600`): agent and watchdog PIDs while the `⌘Tab` Lab holds Dock `⌘Tab` off
+- `control.sock` and `control.lock` (`0600`): local Unix control socket and single-agent lock
 
 ## Native Interfaces
 
-Most integration uses macOS Accessibility, AppKit, Carbon hotkeys, Core Foundation, and Core Graphics.
-Spaceman dynamically resolves the private `_AXUIElementGetWindow` function to associate an
-Accessibility element with a Core Graphics window ID. If that symbol disappears or changes, window
-discovery can fail. This private API prevents Mac App Store distribution and is a compatibility and
-review risk for any public release.
+Alongside public Accessibility, AppKit, Carbon, Core Foundation, and Core Graphics APIs, Spaceman
+dynamically resolves:
 
-See [SECURITY.md](../SECURITY.md) for vulnerability reporting.
+- `_AXUIElementGetWindow` to map `AXUIElement` handles to Core Graphics window IDs.
+- HIServices' `GetProcessForPID` and SkyLight's `_SLPSSetFrontProcessWithOptions` /
+  `SLPSPostEventRecordTo` to focus a single window without raising sibling windows on other
+  displays, falling back to `AXFrontmost` and AppKit activation if unavailable.
+- SkyLight's `CGSSetSymbolicHotKeyEnabled` / `CGSIsSymbolicHotKeyEnabled` when `[labs] command_tab =
+  true` to disable Dock `⌘Tab`/`⌘⇧Tab` (symbolic hotkeys `1` and `2`) strictly after arming a child
+  `spaceman-agent --symbolic-hotkey-watchdog` process over an anonymous pipe. If the agent exits,
+  crashes, or receives `kill -9`, pipe EOF causes the watchdog to re-enable Dock `⌘Tab` within
+  milliseconds (leaving it off if another app had already disabled it before Spaceman); pause,
+  shortcut recording, setup-tour practice, startup recovery of `command-tab.json`, and
+  `spaceman ctl restore-command-tab` also restore it.
+
+These private symbols prevent Mac App Store distribution and carry macOS upgrade compatibility risk,
+but none require disabling SIP. See [SECURITY.md](../SECURITY.md) for vulnerability reporting.

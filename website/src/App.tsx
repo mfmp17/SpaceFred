@@ -6,6 +6,8 @@ import { usePlatform } from "./platform";
 import { CHECKSUM_URL, INSTALL, RELEASE_VERSION } from "./release";
 import { Show } from "./Show";
 
+const BASE = import.meta.env.BASE_URL;
+
 export function App() {
   return (
     <main className="bg-[#0a0b0d] text-[#f3f4f6] antialiased">
@@ -21,8 +23,8 @@ function Header() {
     <header className="relative isolate flex h-16 items-center justify-between px-5 sm:h-[72px] sm:px-7">
       {/* keeps the links legible over the lit window in the still */}
       <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-[170%] bg-[linear-gradient(to_bottom,rgb(8_8_10/0.72),rgb(8_8_10/0.4)_45%,rgb(8_8_10/0.12)_75%,transparent)]" />
-      <a href="./" aria-label="Spaceman" className="flex items-center gap-3 rounded-md focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white/60">
-        <img src="icon-192.png" alt="" width={28} height={28} className="size-7 rounded-[23%] shadow-[0_2px_8px_rgb(0_0_0/0.45)] ring-1 ring-white/15" />
+      <a href={BASE} aria-label="Spaceman" className="flex items-center gap-3 rounded-md focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-white/60">
+        <img src={`${BASE}icon-192.png`} alt="" width={28} height={28} className="size-7 rounded-[23%] shadow-[0_2px_8px_rgb(0_0_0/0.45)] ring-1 ring-white/15" />
         <span className="text-[15px] font-semibold tracking-[-0.015em] text-[#f5f5f7] [text-shadow:0_1px_8px_rgb(0_0_0/0.5)]">Spaceman</span>
       </a>
       <nav aria-label="Site" className="flex items-center gap-6 text-[13px] text-[#dfe1e5] [text-shadow:0_1px_8px_rgb(0_0_0/0.6)]">
@@ -93,7 +95,7 @@ function Product() {
             Each new window takes a share of the screen and the others make room. Drag a window onto another to swap them, or drag an edge to resize the split.
           </Feature>
           <Feature title="Ten workspaces on the keyboard" demo={<WorkspacesDemo />}>
-            <Kbd>⌥1</Kbd> to <Kbd>⌥0</Kbd> switch workspaces. Add <Kbd>⇧</Kbd> to send the focused window to one without following it. A small bar shows each workspace's number and apps as you go.
+            <Kbd>⌥1</Kbd> to <Kbd>⌥0</Kbd> switch workspaces. Add <Kbd>⇧</Kbd> to send the focused window to one and stay where you are; if that workspace is already showing on another display, the window lands there and focus follows it. A small bar shows each workspace's number and apps as you go.
           </Feature>
           <Feature title="Rules for where apps go" demo={<RulesStill />}>
             Send an app to a workspace when it opens, or leave a window alone by its title. Rules are checked in order and the first match wins.
@@ -105,7 +107,7 @@ function Product() {
             Pausing, quitting or updating Spaceman brings every hidden window back where it was. It remembers where each one goes before it moves it.
           </Feature>
           <Feature title="Accessibility, and nothing else" demo={<AccessStill />}>
-            System Integrity Protection stays on. Window titles stay in memory: Spaceman never saves, logs or sends them, and nothing reports home.
+            System Integrity Protection stays on. Window titles are kept only on your Mac (in owner-only window-memory.json for multi-window relaunch matching), never logged or shown in diagnostics, and nothing reports home.
           </Feature>
         </div>
       </section>
@@ -128,7 +130,7 @@ function Product() {
       <section id="download" aria-labelledby="download-title" className="flex scroll-mt-8 flex-col gap-8 rounded-[28px] bg-white/[0.03] p-6 shadow-[inset_0_0_0_1px_rgba(255,255,255,.06)] sm:p-10">
         <div className="flex flex-col gap-8 md:flex-row md:items-end md:justify-between">
           <div className="flex max-w-[30rem] flex-col gap-4">
-            <img src="icon-192.png" alt="" width={64} height={64} className="size-16" />
+            <img src={`${BASE}icon-192.png`} alt="" width={64} height={64} className="size-16" />
             <h2 id="download-title" className="text-[clamp(28px,3.6vw,40px)] leading-[1.1] font-semibold tracking-[-0.03em]">Get Spaceman.</h2>
             <p className="text-[15px] leading-[1.6] text-pretty text-[#9a9ca3]">
               Free, signed and notarized. It's a preview, so turn off any other window manager first; the setup tour asks for Accessibility access.
@@ -141,6 +143,7 @@ function Product() {
           <p className="text-[13px] leading-5 text-[#6b6e76]">
             Later updates arrive inside the app. Check the download against its{" "}
             <a href={CHECKSUM_URL} className="text-[#9a9ca3] underline decoration-white/20 underline-offset-4 transition-colors hover:text-[#f3f4f6]">SHA-256</a>.
+            {" "}On Homebrew, use <code className="font-mono text-[12px] text-[#9a9ca3]">brew install --cask anomalyco/tap/spaceman</code>; bare <code className="font-mono text-[12px] text-[#9a9ca3]">brew install spaceman</code> installs a different app with the same name.
           </p>
         </div>
       </section>
@@ -153,7 +156,7 @@ function Footer() {
     <footer className="mx-auto flex max-w-[1080px] flex-col gap-10 border-t border-white/[0.07] px-5 pt-8 pb-16 text-[13px] text-[#6b6e76] sm:px-10">
       <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
         <p className="flex items-center gap-2.5">
-          <img src="icon-192.png" alt="" width={20} height={20} className="size-5 rounded-[23%] ring-1 ring-white/10" />
+          <img src={`${BASE}icon-192.png`} alt="" width={20} height={20} className="size-5 rounded-[23%] ring-1 ring-white/10" />
           <span className="text-[#c4c6cc]">Spaceman {RELEASE_VERSION}</span>
           <span aria-hidden="true">·</span>
           <span>
@@ -165,9 +168,13 @@ function Footer() {
         </p>
         <nav aria-label="Documentation" className="flex flex-wrap gap-x-6 gap-y-2">
           <a href="https://github.com/anomalyco/spaceman" className="transition-colors hover:text-[#f3f4f6]">GitHub</a>
-          <a href="llms-full.txt" className="transition-colors hover:text-[#f3f4f6]">Documentation</a>
-          <a href="skill.md" className="transition-colors hover:text-[#f3f4f6]">Setup skill for agents</a>
-          <a href="llms.txt" className="transition-colors hover:text-[#f3f4f6]">llms.txt</a>
+          <a href={`${BASE}changelog`} className="transition-colors hover:text-[#f3f4f6]">Changelog</a>
+          <a href={`${BASE}llms-full.txt`} className="transition-colors hover:text-[#f3f4f6]">Documentation</a>
+          <a href={`${BASE}skill.md`} className="transition-colors hover:text-[#f3f4f6]">Setup skill for agents</a>
+          <a href={`${BASE}llms.txt`} className="transition-colors hover:text-[#f3f4f6]">llms.txt</a>
+          {COMPARE_LINKS.map(([slug, name]) => (
+            <a key={slug} href={`${BASE}${slug}`} className="transition-colors hover:text-[#f3f4f6]">vs {name}</a>
+          ))}
         </nav>
       </div>
       <div className="flex justify-center py-6">
@@ -192,6 +199,13 @@ function Footer() {
     </footer>
   );
 }
+
+// the comparison pages (src/compare.ts), kept out of the page's bundle
+const COMPARE_LINKS = [
+  ["vs-rectangle-pro", "Rectangle Pro"],
+  ["vs-magnet", "Magnet"],
+  ["vs-moom", "Moom"],
+] as const;
 
 function Install() {
   const [copied, setCopied] = useState(false);
@@ -429,7 +443,7 @@ function RestoreDemo() {
 // the one permission Spaceman asks for, as System Settings shows it
 function AccessStill() {
   const rows = [
-    { name: "Spaceman", on: true, icon: <img src="icon-192.png" alt="" className="size-full" /> },
+    { name: "Spaceman", on: true, icon: <img src={`${BASE}icon-192.png`} alt="" className="size-full" /> },
     { name: "Terminal", on: false, icon: <span className="block size-full rounded-[5px] bg-[#2a2c31]" /> },
     { name: "Script Editor", on: false, icon: <span className="block size-full rounded-[5px] bg-[#c9ccd2]" /> },
   ];

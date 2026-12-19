@@ -1,13 +1,18 @@
+#[allow(unsafe_code)]
+pub mod agent_log;
 #[cfg(target_os = "macos")]
 pub mod app;
 pub mod config;
 #[cfg(target_os = "macos")]
 pub mod control;
 pub mod deep_link;
+pub mod defaults;
 pub mod geometry;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod hotkeys;
+#[cfg(target_os = "macos")]
+mod input_supervisor;
 pub mod journal;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -22,9 +27,12 @@ mod login_item;
 #[allow(unsafe_code)]
 pub mod macos;
 pub mod model;
+#[cfg(feature = "motion")]
 pub mod motion;
 pub mod navigation;
 pub mod observation;
+pub mod onboarding_plan;
+pub mod option_click;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub mod permission_guide;
@@ -40,16 +48,25 @@ pub mod state_file;
 #[allow(unsafe_code)]
 mod status_item;
 pub mod swipe;
+pub mod switcher;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod termination;
 #[cfg(target_os = "macos")]
 mod updater;
+#[cfg(target_os = "macos")]
 pub use updater::build_version;
+
+/// Cargo's package version. The release stamp is compiled into the macOS updater.
+#[cfg(not(target_os = "macos"))]
+pub fn build_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod url_handler;
-pub mod window_memory;
+pub mod window;
+pub use window::{memory as window_memory, mru as window_mru, overlay as window_overlay};
 pub mod workspace;
 
 pub use geometry::{Axis, Rect};
@@ -60,7 +77,7 @@ pub use reconcile::{
     Decision, Placement, Reconciliation, ReconciliationEvidence, Settings, reconcile,
 };
 pub use runtime::{CycleTicket, Engine, StaleCycle};
-pub use workspace::{DisplaySelector, DisplayTarget, WorkspaceId, Workspaces};
+pub use workspace::{DisplaySelector, DisplayTarget, WorkspaceId, WorkspaceStep, Workspaces};
 
 /// Characters the active keyboard layout types, including Option combinations, so Settings
 /// can warn when a shortcut collides with one. Empty when the layout can't be read.

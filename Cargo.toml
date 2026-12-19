@@ -1,6 +1,6 @@
 [package]
 name = "spaceman"
-version = "0.3.3"
+version = "0.3.11"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -9,6 +9,11 @@ repository = "https://github.com/anomalyco/spaceman"
 publish = false
 default-run = "spaceman"
 
+[features]
+default = []
+# Unwired interactive motion foundation (motion, display_link, presenter).
+motion = []
+
 [build-dependencies]
 cc = "1"
 
@@ -16,6 +21,8 @@ cc = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
+# Edits config.toml in place so its comments and order survive (cli/merge.rs, config/write.rs).
+toml_edit = "0.23"
 ctrlc = { version = "3", features = ["termination"] }
 libc = "0.2"
 
@@ -56,6 +63,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSTextAttachment",
   "NSTouch",
   "NSView",
+  "NSWindow",
   "NSWorkspace",
 ] }
 objc2-application-services = { version = "0.3.2", default-features = false, features = [
@@ -101,6 +109,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "NSSet",
   "NSValue",
   "NSString",
+  "NSUserDefaults",
 ] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
   "std",
@@ -141,9 +150,11 @@ workspace = true
 # builds it to apply them: a dependency's [patch] does not reach the workspace that depends on it.
 # Keep the rev in step with the rune crates in agent/Cargo.toml.
 [patch.crates-io]
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "1de0710548e53bb4aa6ef05cd4ca2c69b8fa8323" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "1de0710548e53bb4aa6ef05cd4ca2c69b8fa8323" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "1de0710548e53bb4aa6ef05cd4ca2c69b8fa8323" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "1de0710548e53bb4aa6ef05cd4ca2c69b8fa8323" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "1de0710548e53bb4aa6ef05cd4ca2c69b8fa8323" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "1de0710548e53bb4aa6ef05cd4ca2c69b8fa8323" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "bb2342cda0d0faa8460d80d8beca6ba72fbebdee" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "bb2342cda0d0faa8460d80d8beca6ba72fbebdee" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "bb2342cda0d0faa8460d80d8beca6ba72fbebdee" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "bb2342cda0d0faa8460d80d8beca6ba72fbebdee" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "bb2342cda0d0faa8460d80d8beca6ba72fbebdee" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "bb2342cda0d0faa8460d80d8beca6ba72fbebdee" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "bb2342cda0d0faa8460d80d8beca6ba72fbebdee" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "bb2342cda0d0faa8460d80d8beca6ba72fbebdee" }

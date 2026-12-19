@@ -15,6 +15,7 @@ use crate::app::Action;
 enum Gate {
     Idle(Sender<Action>),
     Pending(Sender<Action>),
+    /// Termination was allowed or has been answered: every later request terminates now.
     Allowed,
 }
 
@@ -82,6 +83,14 @@ pub(crate) fn allow_next() {
     });
 }
 
+/// Answers a pending `applicationShouldTerminate:` with `true`. Teardown may ask again; with
+/// termination already granted, that request terminates now instead of waiting for a reply
+/// nothing will send.
+pub(crate) fn finish() {
+    allow_next();
+    reply(true);
+}
+
 pub(crate) fn reply(should_terminate: bool) {
     let Some(marker) = MainThreadMarker::new() else {
         return;
@@ -109,20 +118,75 @@ unsafe extern "C-unwind" fn application_should_terminate(
     _selector: objc2::runtime::Sel,
     _application: *mut NSApplication,
 ) -> NSApplicationTerminateReply {
-    GATE.with(|gate| {
-        let mut gate = gate.borrow_mut();
-        match &*gate {
-            Some(Gate::Allowed) => {
-                *gate = None;
-                NSApplicationTerminateReply::TerminateNow
-            }
-            Some(Gate::Idle(actions)) => {
-                let actions = actions.clone();
-                drop(actions.send(Action::Terminate));
-                *gate = Some(Gate::Pending(actions));
-                NSApplicationTerminateReply::TerminateLater
-            }
-            Some(Gate::Pending(_)) | None => NSApplicationTerminateReply::TerminateLater,
+    GATE.with(|gate| decide(&mut gate.borrow_mut()))
+}
+
+/// The reply to one `applicationShouldTerminate:`. Only an idle gate asks the app loop to
+/// restore first (`TerminateLater`); once termination is allowed it stays allowed, so a
+/// second request during teardown never waits on a reply that was already sent. With no gate
+/// at all nothing could ever reply, so termination proceeds.
+fn decide(gate: &mut Option<Gate>) -> NSApplicationTerminateReply {
+    match &*gate {
+        Some(Gate::Allowed) | None => NSApplicationTerminateReply::TerminateNow,
+        Some(Gate::Idle(actions)) => {
+            let actions = actions.clone();
+            drop(actions.send(Action::Terminate));
+            *gate = Some(Gate::Pending(actions));
+            NSApplicationTerminateReply::TerminateLater
         }
-    })
+        Some(Gate::Pending(_)) => NSApplicationTerminateReply::TerminateLater,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn an_idle_gate_asks_the_app_loop_once_and_waits() {
+        let (tx, rx) = mpsc::channel();
+        let mut gate = Some(Gate::Idle(tx));
+        assert_eq!(
+            decide(&mut gate),
+            NSApplicationTerminateReply::TerminateLater
+        );
+        assert_eq!(rx.try_recv(), Ok(Action::Terminate));
+        assert!(matches!(gate, Some(Gate::Pending(_))));
+        // A repeat while restoring still waits, and asks nothing more.
+        assert_eq!(
+            decide(&mut gate),
+            NSApplicationTerminateReply::TerminateLater
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn once_allowed_every_later_request_terminates_now() {
+        let (tx, rx) = mpsc::channel::<Action>();
+        let mut gate = Some(Gate::Allowed);
+        for _ in 0..3 {
+            assert_eq!(decide(&mut gate), NSApplicationTerminateReply::TerminateNow);
+            assert!(matches!(gate, Some(Gate::Allowed)));
+        }
+        // No gate means nothing would ever reply to `TerminateLater`.
+        let mut none = None;
+        assert_eq!(decide(&mut none), NSApplicationTerminateReply::TerminateNow);
+        drop(tx);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_pending_request_that_finished_lets_teardown_terminate_now() {
+        let (tx, _rx) = mpsc::channel();
+        let mut gate = Some(Gate::Idle(tx));
+        assert_eq!(
+            decide(&mut gate),
+            NSApplicationTerminateReply::TerminateLater
+        );
+        // What `finish` does before replying `true`.
+        gate = Some(Gate::Allowed);
+        assert_eq!(decide(&mut gate), NSApplicationTerminateReply::TerminateNow);
+    }
 }

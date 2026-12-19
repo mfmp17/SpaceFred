@@ -1,8 +1,14 @@
 use std::sync::{Arc, Mutex, mpsc::Sender};
 
-use crate::{Axis, Rect, WorkspaceId, login_item};
+use crate::{
+    Axis, Rect, WorkspaceId, login_item,
+    onboarding_plan::{Arrangement, Inventory},
+};
 
-use super::{Action, WorkerAction};
+use super::{
+    Action, UiSwitcherDrop, UiSwitcherSelection, UiSwitcherSnapshot, UiSwitcherState,
+    UiWindowOverlay, WindowOverlayCommand, WorkerAction,
+};
 
 /// Normalized preview coordinate space for HUD split rectangles.
 pub const HUD_PREVIEW_RECT: Rect = Rect {
@@ -12,12 +18,40 @@ pub const HUD_PREVIEW_RECT: Rect = Rect {
     height: 1100,
 };
 
+/// [`HUD_PREVIEW_RECT`] turned on its side, for a portrait display's previews.
+pub const HUD_PORTRAIT_PREVIEW_RECT: Rect = Rect {
+    x: 0,
+    y: 0,
+    width: HUD_PREVIEW_RECT.height,
+    height: HUD_PREVIEW_RECT.width,
+};
+
+/// The preview space for a display: [`HUD_PORTRAIT_PREVIEW_RECT`] when `portrait`.
+#[must_use]
+pub const fn hud_preview_rect(portrait: bool) -> Rect {
+    if portrait {
+        HUD_PORTRAIT_PREVIEW_RECT
+    } else {
+        HUD_PREVIEW_RECT
+    }
+}
+
 /// Actions the in-process Rune window or HUD overlay can send to the agent loop.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UiAction {
     ToggleAutomatic,
     /// The first-run setup tour finished: automatic tiling may start.
     FinishSetup,
+    /// The first-run setup tour ended without starting: windows stay where they are, paused.
+    SkipSetup,
+    /// The setup tour asks which windows are open, to suggest an arrangement.
+    PlanSetup,
+    /// Start tiling with the open windows arranged as the setup tour's plan says.
+    Arrange(Arrangement),
+    /// Pause tiling and put every window back where it was before the arrangement.
+    UndoArrangement,
+    /// Restore every window, then quit.
+    Quit,
     OpenSettings,
     OpenAccessibility,
     CheckForUpdates,
@@ -28,30 +62,36 @@ pub enum UiAction {
     /// Open the release's download, for a copy that can't update itself.
     DownloadUpdate,
     ToggleLaunchAtLogin,
+    SetLaunchAtLogin(bool),
     SetHud(bool),
+    SetSwipeMode(Option<crate::swipe::Fingers>),
+    SetSwipeThreshold(crate::swipe::SwipeThreshold),
+    SetPauseOnBuiltinDisplay(bool),
+    SetFocusLab(crate::config::LabFeature, bool),
     SwitchWorkspace(WorkspaceId),
     Retile,
     MarkWrong,
+    /// A Window overlay card's button.
+    WindowOverlay(WindowOverlayCommand),
+    /// Pointer hovered a target inside the Desk Switcher overlay.
+    SwitcherHover(UiSwitcherSelection),
+    /// Pointer clicked a target inside the Desk Switcher overlay.
+    SwitcherCommit(UiSwitcherSelection),
+    SwitcherCancel,
+    /// Pointer dropped a window on a workspace or its float shelf inside the Desk Switcher.
+    SwitcherDrop(UiSwitcherDrop),
 }
 
 impl From<UiAction> for Action {
     fn from(action: UiAction) -> Self {
         match action {
-            UiAction::ToggleAutomatic => Self::ToggleAutomatic,
-            UiAction::FinishSetup => Self::FinishSetup,
-            UiAction::OpenSettings => Self::OpenSettings,
-            UiAction::OpenAccessibility => Self::OpenAccessibility,
-            UiAction::CheckForUpdates => Self::CheckForUpdates,
-            UiAction::InstallUpdate => Self::InstallUpdate,
-            UiAction::ConfirmUpdateSwitch => Self::ConfirmUpdateSwitch,
-            UiAction::DownloadUpdate => Self::DownloadUpdate,
-            UiAction::ToggleLaunchAtLogin => Self::ToggleLaunchAtLogin,
-            UiAction::SetHud(enabled) => Self::SetHud(enabled),
             UiAction::SwitchWorkspace(workspace) => {
                 Self::Worker(WorkerAction::SelectWorkspace(workspace))
             }
             UiAction::Retile => Self::Worker(WorkerAction::Retile),
-            UiAction::MarkWrong => Self::Worker(WorkerAction::MarkWrong),
+            UiAction::MarkWrong => Self::Worker(WorkerAction::MarkWrong(None)),
+            UiAction::WindowOverlay(command) => Self::Worker(WorkerAction::WindowOverlay(command)),
+            other => Self::Ui(other),
         }
     }
 }
@@ -77,8 +117,35 @@ pub const HUD_MAX_TILES: usize = 16;
 /// The most floating apps one HUD workspace carries.
 pub const HUD_MAX_FLOATING: usize = 8;
 
-/// Title-free Workspace HUD event emitted on explicit user actions: every display's row of
-/// workspaces, with their layouts and the bundle IDs of the apps in them.
+/// Transient, title-free status toast shown in the non-activating HUD overlay, even when
+/// the Workspace HUD is turned off.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UiHudToast {
+    pub message: String,
+    pub paused: bool,
+}
+
+impl UiHudToast {
+    #[must_use]
+    pub fn paused(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            paused: true,
+        }
+    }
+
+    #[must_use]
+    pub fn resumed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            paused: false,
+        }
+    }
+}
+
+/// Title-free Workspace HUD event emitted on explicit user actions and when a
+/// tiled window joins a visible Fullscreen Layout workspace: every display's
+/// row of workspaces, with their layouts and the bundle IDs of the apps in them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UiHudEvent {
     /// The workspace the action was on: switched to, moved to, or relaid.
@@ -99,24 +166,41 @@ pub struct UiHudDisplay {
     /// Every workspace in listing order (`settings.workspace_order`, then 1-10 and A-Z), so the
     /// HUD can place a workspace this row leaves out; empty means that default order.
     pub order: Vec<WorkspaceId>,
+    /// A portrait display: its previews are in [`HUD_PORTRAIT_PREVIEW_RECT`] space and
+    /// the Layouts style draws them tall.
+    pub portrait: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UiHudWorkspace {
     pub workspace: WorkspaceId,
-    /// Fullscreen Layout: the first tile is the window in front.
+    /// Fullscreen Layout: tiles are stacked instead of tiled side by side.
     pub fullscreen: bool,
-    /// Tiles in layout order.
+    /// In Fullscreen Layout, the slot key (`UiHudTile::key`) of the window in front.
+    /// `None` outside Fullscreen Layout or when the workspace has no tiles.
+    pub front_tile: Option<u64>,
+    /// Tiles in stable layout order (never reordered for focus).
     pub tiles: Vec<UiHudTile>,
     /// Bundle IDs of the floating windows the workspace owns, once each.
     pub floating: Vec<String>,
+}
+
+impl UiHudWorkspace {
+    /// The tile in front of a Fullscreen Layout stack, falling back to the first tile
+    /// if `front_tile` is unset or absent.
+    #[must_use]
+    pub fn front(&self) -> Option<&UiHudTile> {
+        self.front_tile
+            .and_then(|key| self.tiles.iter().find(|tile| tile.key == key))
+            .or_else(|| self.tiles.first())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UiHudTile {
     /// The tile's slot, stable while the window keeps its place.
     pub key: u64,
-    /// In [`HUD_PREVIEW_RECT`] space.
+    /// In [`HUD_PREVIEW_RECT`] space, or [`HUD_PORTRAIT_PREVIEW_RECT`] on a portrait row.
     pub rect: Rect,
     pub bundle: Option<String>,
 }
@@ -175,7 +259,7 @@ pub enum UiUpdateStatus {
     Checking,
     UpToDate,
     Downloading,
-    /// A verified update waits for Install & Restart.
+    /// A verified update waits for Install & restart.
     Ready {
         version: String,
     },
@@ -192,6 +276,10 @@ pub enum UiUpdateStatus {
     },
     /// Windows are restored and the update is swapped in; Spaceman relaunches.
     Installing,
+    /// The update is swapped in, but relaunching failed; the user must quit and reopen Spaceman.
+    NeedsReopen {
+        version: String,
+    },
     Failed,
 }
 
@@ -208,6 +296,7 @@ impl UiUpdateStatus {
             Self::Switch { .. } => "switch-available",
             Self::Download { .. } => "download-available",
             Self::Installing => "installing",
+            Self::NeedsReopen { .. } => "needs-reopen",
             Self::Failed => "failed",
         }
     }
@@ -236,6 +325,18 @@ impl UiUpdateStatus {
     }
 }
 
+/// Active Secure Event Input hold, published once it outlasts a routine blip (or swallows an
+/// Option press) and cleared as soon as Secure Input ends.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UiSecureInput {
+    /// macOS attributed Secure Input to a specific app (such as `"1Password"`).
+    App(String),
+    /// macOS named an unreliable session fallback (`"loginwindow"` or `"Finder"`).
+    Reported(String),
+    /// Secure Input is active without a reported process name.
+    Unknown,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UiAgentSnapshot {
     pub accessibility: bool,
@@ -245,6 +346,18 @@ pub struct UiAgentSnapshot {
     pub update: UiUpdateStatus,
     pub active_workspaces: Vec<WorkspaceId>,
     pub last_error: Option<String>,
+    /// Live Secure Input hold while another process holds it; `None` when off.
+    pub secure_input: Option<UiSecureInput>,
+    /// The previous `[shortcuts]` table while it is still registered because the saved one was
+    /// rejected; `None` otherwise, including once tiling stops and no shortcut is registered.
+    pub running_shortcuts: Option<crate::shortcuts::Shortcuts>,
+    /// The named workspaces this session registers shortcuts for, fixed when it started; `None`
+    /// when unknown. A workspace enabled by a later config edit gets its shortcuts on next start.
+    pub shortcut_workspaces: Option<Vec<WorkspaceId>>,
+    /// Monotonic count of `UiAction::UndoArrangement` actions processed by `MainThreadAgent`.
+    /// Lets the setup tour drop strictly pre-Undo `automatic: true` snapshots without losing
+    /// acknowledgements to `UiBridge` snapshot deduplication or coalescing.
+    pub undo_ack: u64,
 }
 
 impl UiAgentSnapshot {
@@ -263,10 +376,100 @@ impl UiAgentSnapshot {
     }
 }
 
+/// Interactive finger-tracked HUD scrub update (`[labs] swipe_scrub`, #831).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiHudScrub {
+    /// Fingers are gliding horizontally across `row`'s workspaces at continuous `position`
+    /// (in workspace index units, softly rubber-banded past ends); `selected` is the
+    /// workspace that will commit on release.
+    Active {
+        row: UiHudDisplay,
+        position: f32,
+        selected: WorkspaceId,
+    },
+    /// Fingers lifted and committed `target`: snap the marker onto `target` while the
+    /// worker performs the single switch.
+    Commit {
+        display_id: String,
+        target: WorkspaceId,
+    },
+    /// Fingers returned to the starting workspace or the gesture cancelled: snap back to
+    /// the active workspace and resume auto-dismiss.
+    Cancel { display_id: String },
+}
+
+/// The Window overlay Lab's chord was held long enough (with what it shows), or let go.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UiWindowOverlayNews {
+    Show(UiWindowOverlay),
+    Hide,
+}
+
+/// Title-free drop-slot outline shown in the non-activating drag overlay while
+/// previewing a tile drag, in global screen coordinates paired with its display.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UiDragOutline {
+    pub display_id: String,
+    pub screen: Rect,
+    pub frame: Rect,
+}
+
+/// One title-free Ghost Slot reserved in a visible display's layout while an app launch is in flight.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UiGhostSlot {
+    pub key: u64,
+    pub bundle_id: String,
+    pub frame: Rect,
+    pub single: bool,
+}
+
+/// Active title-free Ghost Slots on one visible display, paired with the display's global bounds.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UiGhostDisplay {
+    pub display_id: String,
+    pub screen: Rect,
+    pub workspace: Option<WorkspaceId>,
+    pub slots: Vec<UiGhostSlot>,
+}
+
+/// Active-window highlight ring geometry for `[labs] focus_border` (#886).
+/// Contains only display ID and screen/window bounds (never window titles).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UiFocusBorder {
+    pub display_id: String,
+    pub screen: Rect,
+    pub frame: Rect,
+}
+
+/// Live visual focus cues for `[labs] focus_border` and `[labs] dim_inactive_displays` (#886).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UiFocusCues {
+    /// Highlight ring around the focused window, when `focus_border` is enabled.
+    pub border: Option<UiFocusBorder>,
+    /// Display IDs of inactive displays to dim, when `dim_inactive_displays` is enabled.
+    pub dimmed_displays: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UiNews {
     pub snapshot: Option<UiAgentSnapshot>,
     pub hud: Option<UiHudEvent>,
+    pub hud_scrub: Option<UiHudScrub>,
+    pub toast: Option<UiHudToast>,
+    pub window_overlay: Option<UiWindowOverlayNews>,
+    /// Drag drop-zone outline update: `Some(Some(outline))` shows or moves it,
+    /// `Some(None)` hides it, and `None` means unchanged since the last poll.
+    pub drag_outline: Option<Option<UiDragOutline>>,
+    /// Ghost Slot launch reservations update; `None` means unchanged since the last poll.
+    pub ghost_displays: Option<Vec<UiGhostDisplay>>,
+    /// Focus border / inactive-display dim update; `None` means unchanged since the last poll.
+    pub focus_cues: Option<UiFocusCues>,
+    /// The `⌘Tab` switcher opened, moved or closed.
+    pub switcher: Option<UiSwitcherState>,
+    /// The open windows the setup tour asked for, title-free.
+    pub inventory: Option<Inventory>,
+    /// Windows whose original size Undo couldn't restore.
+    pub undo_kept: Option<usize>,
     pub config_changed: bool,
 }
 
@@ -275,6 +478,17 @@ struct SharedState {
     last: Option<UiAgentSnapshot>,
     pending_snapshot: Option<UiAgentSnapshot>,
     pending_hud: Option<UiHudEvent>,
+    pending_hud_scrub: Option<UiHudScrub>,
+    pending_toast: Option<UiHudToast>,
+    pending_window_overlay: Option<UiWindowOverlayNews>,
+    pending_drag_outline: Option<Option<UiDragOutline>>,
+    pending_ghost_displays: Option<Vec<UiGhostDisplay>>,
+    pending_focus_cues: Option<UiFocusCues>,
+    pending_switcher: Option<UiSwitcherState>,
+    pending_inventory: Option<Inventory>,
+    pending_undo_kept: Option<usize>,
+    /// The Desk Switcher's latest view; read on demand, so publishing it wakes nothing.
+    switcher: Option<UiSwitcherSnapshot>,
     config_changed: bool,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -304,6 +518,15 @@ impl UiBridge {
         }
         let has_news = shared.pending_snapshot.is_some()
             || shared.pending_hud.is_some()
+            || shared.pending_hud_scrub.is_some()
+            || shared.pending_toast.is_some()
+            || shared.pending_window_overlay.is_some()
+            || shared.pending_drag_outline.is_some()
+            || shared.pending_ghost_displays.is_some()
+            || shared.pending_focus_cues.is_some()
+            || shared.pending_switcher.is_some()
+            || shared.pending_inventory.is_some()
+            || shared.pending_undo_kept.is_some()
             || shared.config_changed;
         shared.waker = Some(Arc::clone(&waker));
         drop(shared);
@@ -321,8 +544,72 @@ impl UiBridge {
         UiNews {
             snapshot: shared.pending_snapshot.take(),
             hud: shared.pending_hud.take(),
+            hud_scrub: shared.pending_hud_scrub.take(),
+            toast: shared.pending_toast.take(),
+            window_overlay: shared.pending_window_overlay.take(),
+            drag_outline: shared.pending_drag_outline.take(),
+            ghost_displays: shared.pending_ghost_displays.take(),
+            focus_cues: shared.pending_focus_cues.take(),
+            switcher: shared.pending_switcher.take(),
+            inventory: shared.pending_inventory.take(),
+            undo_kept: shared.pending_undo_kept.take(),
             config_changed: std::mem::take(&mut shared.config_changed),
         }
+    }
+
+    /// The Desk Switcher's view as of the worker's last command, without asking the worker.
+    #[must_use]
+    pub fn switcher(&self) -> Option<UiSwitcherSnapshot> {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .switcher
+            .clone()
+    }
+
+    /// The `⌘Tab` switcher's state changed: wakes the UI to draw it.
+    pub(super) fn publish_switcher_state(&self, state: UiSwitcherState) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_switcher = Some(state);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    /// Publishes `snapshot` when a consumer Lab (`command_tab` or `swipe_scrub`)
+    /// is enabled, returning `true` if a snapshot was published. Clears any
+    /// cached snapshot when neither Lab is enabled so an in-flight worker result
+    /// can never repopulate stale state after both Labs turn off.
+    pub(super) fn sync_switcher_result(
+        &self,
+        needed: bool,
+        snapshot: Option<UiSwitcherSnapshot>,
+    ) -> bool {
+        if !needed {
+            self.clear_switcher();
+            return false;
+        }
+        let Some(snapshot) = snapshot else {
+            return false;
+        };
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .switcher = Some(snapshot);
+        true
+    }
+
+    pub(super) fn clear_switcher(&self) {
+        self.shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .switcher = None;
     }
 
     pub fn send(&self, action: UiAction) {
@@ -336,6 +623,118 @@ impl UiBridge {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             shared.pending_hud = Some(event);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub(super) fn publish_hud_scrub(&self, scrub: UiHudScrub) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_hud_scrub = Some(scrub);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub(super) fn publish_toast(&self, toast: UiHudToast) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_toast = Some(toast);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub(super) fn publish_window_overlay(&self, news: UiWindowOverlayNews) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_window_overlay = Some(news);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub(super) fn publish_drag_outline(&self, outline: Option<UiDragOutline>) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_drag_outline = Some(outline);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub(super) fn publish_ghost_displays(&self, displays: Vec<UiGhostDisplay>) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_ghost_displays = Some(displays);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub(super) fn publish_focus_cues(&self, cues: UiFocusCues) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_focus_cues = Some(cues);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub(super) fn publish_inventory(&self, inventory: Inventory) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_inventory = Some(inventory);
+            shared.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub(super) fn publish_undo_kept(&self, kept: usize) {
+        let waker = {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            shared.pending_undo_kept = Some(kept);
             shared.waker.clone()
         };
         if let Some(waker) = waker {
@@ -357,6 +756,7 @@ impl UiBridge {
                 shared.last = Some(snapshot.clone());
                 shared.pending_snapshot = Some(snapshot);
             }
+
             shared.config_changed |= config_changed;
             shared.waker.clone()
         };
@@ -376,6 +776,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn switcher_cache_clears_when_both_labs_off_and_rejects_stale_in_flight_results() {
+        let sample = |workspace| UiSwitcherSnapshot {
+            focused_visible_workspace: Some(workspace),
+            ..UiSwitcherSnapshot::default()
+        };
+        let (tx, _rx) = channel();
+        let bridge = UiBridge::new(tx);
+
+        // Lab enabled: publishes snapshot.
+        assert!(bridge.sync_switcher_result(true, Some(sample(WorkspaceId::ONE))));
+        assert_eq!(
+            bridge.switcher().and_then(|s| s.focused_visible_workspace),
+            Some(WorkspaceId::ONE)
+        );
+
+        // Drag preview (None) while Lab still enabled keeps the cached snapshot intact.
+        assert!(!bridge.sync_switcher_result(true, None));
+        assert_eq!(
+            bridge.switcher().and_then(|s| s.focused_visible_workspace),
+            Some(WorkspaceId::ONE)
+        );
+
+        // Both Labs turn off: clear_switcher drops the cache, and a late in-flight
+        // WorkerResult::Status carrying Some(old_snapshot) must NOT repopulate it.
+        bridge.clear_switcher();
+        assert!(bridge.switcher().is_none());
+        assert!(!bridge.sync_switcher_result(false, Some(sample(WorkspaceId::TWO))));
+        assert!(bridge.switcher().is_none());
+    }
+
+    #[test]
     fn deduplicates_identical_snapshots_and_wakes_late_subscriber() {
         let (sender, receiver) = channel();
         let bridge = UiBridge::new(sender);
@@ -389,6 +820,10 @@ mod tests {
             update: UiUpdateStatus::Idle,
             active_workspaces: vec![WorkspaceId::ONE],
             last_error: None,
+            secure_input: None,
+            running_shortcuts: None,
+            shortcut_workspaces: None,
+            undo_ack: 0,
         };
         bridge.publish(initial.clone(), false);
 
@@ -402,6 +837,15 @@ mod tests {
             UiNews {
                 snapshot: Some(initial.clone()),
                 hud: None,
+                hud_scrub: None,
+                toast: None,
+                window_overlay: None,
+                drag_outline: None,
+                ghost_displays: None,
+                focus_cues: None,
+                switcher: None,
+                inventory: None,
+                undo_kept: None,
                 config_changed: false,
             }
         );
@@ -418,6 +862,15 @@ mod tests {
             UiNews {
                 snapshot: None,
                 hud: None,
+                hud_scrub: None,
+                toast: None,
+                window_overlay: None,
+                drag_outline: None,
+                ghost_displays: None,
+                focus_cues: None,
+                switcher: None,
+                inventory: None,
+                undo_kept: None,
                 config_changed: true,
             }
         );
@@ -434,14 +887,54 @@ mod tests {
             UiNews {
                 snapshot: None,
                 hud: Some(hud_event),
+                hud_scrub: None,
+                toast: None,
+                window_overlay: None,
+                drag_outline: None,
+                ghost_displays: None,
+                focus_cues: None,
+                switcher: None,
+                inventory: None,
+                undo_kept: None,
+                config_changed: false,
+            }
+        );
+        let toast = UiHudToast::paused("Tiling paused — built-in display");
+        bridge.publish_toast(toast.clone());
+        assert_eq!(wakes.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            bridge.take_news(),
+            UiNews {
+                snapshot: None,
+                hud: None,
+                hud_scrub: None,
+                toast: Some(toast),
+                window_overlay: None,
+                drag_outline: None,
+                ghost_displays: None,
+                focus_cues: None,
+                switcher: None,
+                inventory: None,
+                undo_kept: None,
                 config_changed: false,
             }
         );
 
         bridge.send(UiAction::ToggleAutomatic);
-        assert_eq!(receiver.try_recv().ok(), Some(Action::ToggleAutomatic));
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::Ui(UiAction::ToggleAutomatic))
+        );
+        bridge.send(UiAction::SetLaunchAtLogin(true));
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::Ui(UiAction::SetLaunchAtLogin(true)))
+        );
         bridge.send(UiAction::OpenSettings);
-        assert_eq!(receiver.try_recv().ok(), Some(Action::OpenSettings));
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::Ui(UiAction::OpenSettings))
+        );
         bridge.send(UiAction::SwitchWorkspace(WorkspaceId::THREE));
         assert_eq!(
             receiver.try_recv().ok(),
@@ -454,6 +947,73 @@ mod tests {
             receiver.try_recv().ok(),
             Some(Action::Worker(WorkerAction::Retile))
         );
+
+        // The setup tour's plan crosses as its own actions, and its inventory comes back.
+        bridge.send(UiAction::PlanSetup);
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::Ui(UiAction::PlanSetup))
+        );
+        bridge.send(UiAction::SkipSetup);
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::Ui(UiAction::SkipSetup))
+        );
+        bridge.send(UiAction::Arrange(Arrangement::default()));
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::Ui(UiAction::Arrange(Arrangement::default())))
+        );
+        bridge.send(UiAction::UndoArrangement);
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::Ui(UiAction::UndoArrangement))
+        );
+        bridge.send(UiAction::Quit);
+        assert_eq!(receiver.try_recv().ok(), Some(Action::Ui(UiAction::Quit)));
+        bridge.publish_inventory(Inventory::default());
+        assert_eq!(wakes.load(Ordering::SeqCst), 5);
+        assert_eq!(bridge.take_news().inventory, Some(Inventory::default()));
+        assert_eq!(bridge.take_news().inventory, None);
+
+        // The window overlay's buttons reach the worker, and its news comes back once.
+        let command = WindowOverlayCommand::Snapshot;
+        bridge.send(UiAction::WindowOverlay(command.clone()));
+        assert_eq!(
+            receiver.try_recv().ok(),
+            Some(Action::Worker(WorkerAction::WindowOverlay(command)))
+        );
+        bridge.publish_window_overlay(UiWindowOverlayNews::Hide);
+        assert_eq!(wakes.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            bridge.take_news().window_overlay,
+            Some(UiWindowOverlayNews::Hide)
+        );
+        assert_eq!(bridge.take_news().window_overlay, None);
+
+        let outline = UiDragOutline {
+            display_id: "main".into(),
+            screen: Rect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            frame: Rect {
+                x: 1280,
+                y: 30,
+                width: 1280,
+                height: 1410,
+            },
+        };
+        bridge.publish_drag_outline(Some(outline.clone()));
+        assert_eq!(wakes.load(Ordering::SeqCst), 7);
+        assert_eq!(bridge.take_news().drag_outline, Some(Some(outline)));
+        assert_eq!(bridge.take_news().drag_outline, None);
+        bridge.publish_drag_outline(None);
+        assert_eq!(wakes.load(Ordering::SeqCst), 8);
+        assert_eq!(bridge.take_news().drag_outline, Some(None));
+        assert_eq!(bridge.take_news().drag_outline, None);
     }
 
     #[test]
@@ -466,6 +1026,10 @@ mod tests {
             update: UiUpdateStatus::Checking,
             active_workspaces: vec![WorkspaceId::THREE, WorkspaceId::named('M').unwrap()],
             last_error: Some("Hotkeys unavailable".into()),
+            secure_input: None,
+            running_shortcuts: None,
+            shortcut_workspaces: None,
+            undo_ack: 0,
         };
         let value = snapshot.to_settings_json();
         assert_eq!(value["accessibility"], true);

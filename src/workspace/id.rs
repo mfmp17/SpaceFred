@@ -8,6 +8,10 @@ pub struct WorkspaceId(u8);
 impl WorkspaceId {
     pub const NUMBERED_COUNT: usize = 10;
     pub const COUNT: usize = Self::NUMBERED_COUNT + 26;
+    /// Extra per-display numbered workspace pools (for up to 8 displays total).
+    pub(crate) const EXTRA_DISPLAY_POOLS: usize = 7;
+    pub(crate) const TOTAL_SLOTS: usize =
+        Self::COUNT + Self::EXTRA_DISPLAY_POOLS * Self::NUMBERED_COUNT;
     pub const ONE: Self = Self(1);
     pub const TWO: Self = Self(2);
     pub const THREE: Self = Self(3);
@@ -45,6 +49,8 @@ impl WorkspaceId {
     pub const fn number(self) -> Option<u8> {
         if self.0 <= Self::NUMBERED_COUNT as u8 {
             Some(self.0)
+        } else if self.0 > Self::COUNT as u8 {
+            Some(1 + (self.0 - 1 - Self::COUNT as u8) % (Self::NUMBERED_COUNT as u8))
         } else {
             None
         }
@@ -52,15 +58,68 @@ impl WorkspaceId {
 
     #[must_use]
     pub const fn letter(self) -> Option<char> {
-        if self.0 > Self::NUMBERED_COUNT as u8 {
+        if self.0 > Self::NUMBERED_COUNT as u8 && self.0 <= Self::COUNT as u8 {
             Some((b'A' + self.0 - 11) as char)
         } else {
             None
         }
     }
 
+    /// Maps any display pool's numbered workspace `1..=10` to its canonical `WorkspaceId(1..=10)`.
+    /// Named workspaces `A..=Z` are returned unchanged.
+    #[must_use]
+    pub const fn canonical(self) -> Self {
+        match self.number() {
+            Some(number) => Self(number),
+            None => self,
+        }
+    }
+
+    /// Which display pool owns this numbered workspace (`0` for main/shared, `1..=7` for extra
+    /// displays under `settings.per_display_workspaces`), or `None` for named workspaces `A..=Z`.
+    #[must_use]
+    pub(crate) const fn pool(self) -> Option<usize> {
+        if self.0 <= Self::NUMBERED_COUNT as u8 {
+            Some(0)
+        } else if self.0 > Self::COUNT as u8 {
+            Some(1 + ((self.0 - 1 - Self::COUNT as u8) / (Self::NUMBERED_COUNT as u8)) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Numbered workspace `number` (`1..=10`) in display `pool` (`0..=EXTRA_DISPLAY_POOLS`).
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn for_pool(pool: usize, number: u8) -> Option<Self> {
+        if number < 1 || number > Self::NUMBERED_COUNT as u8 || pool > Self::EXTRA_DISPLAY_POOLS {
+            return None;
+        }
+        if pool == 0 {
+            Some(Self(number))
+        } else {
+            Some(Self(
+                Self::COUNT as u8 + (pool - 1) as u8 * (Self::NUMBERED_COUNT as u8) + number,
+            ))
+        }
+    }
+
+    /// Numbered workspace `number` (`1..=10`) in the same display pool as `self` (or pool `0` if
+    /// `self` is a named workspace).
+    #[must_use]
+    pub(crate) const fn with_number(self, number: u8) -> Option<Self> {
+        match self.pool() {
+            Some(pool) => Self::for_pool(pool, number),
+            None => Self::for_pool(0, number),
+        }
+    }
+
     pub fn all() -> impl Iterator<Item = Self> {
         (0..Self::COUNT).map(Self::from_index)
+    }
+
+    pub(crate) fn all_slots() -> impl Iterator<Item = Self> {
+        (0..Self::TOTAL_SLOTS).map(Self::from_index)
     }
 
     pub fn numbered() -> impl Iterator<Item = Self> {
@@ -70,9 +129,16 @@ impl WorkspaceId {
     pub(crate) fn from_index(index: usize) -> Self {
         Self(
             u8::try_from(index.saturating_add(1))
-                .unwrap_or(Self::COUNT as u8)
-                .clamp(1, Self::COUNT as u8),
+                .unwrap_or(Self::TOTAL_SLOTS as u8)
+                .clamp(1, Self::TOTAL_SLOTS as u8),
         )
+    }
+
+    /// Distinct numeric key across every display pool and named workspace (`1..=106`), for UI
+    /// element keys that must stay unique when multiple displays show workspaces `"1"`..`"10"`.
+    #[must_use]
+    pub const fn unique_key(self) -> u8 {
+        self.0
     }
 
     #[must_use]

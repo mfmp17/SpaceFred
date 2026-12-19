@@ -1,18 +1,22 @@
-mod delivery;
+mod command_tab;
+mod table;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     ptr,
-    sync::mpsc::Sender,
+    sync::{Arc, mpsc::Sender},
 };
 
-pub(crate) use delivery::DeliveryWatch;
+pub(crate) use command_tab::CommandTabKeys;
+pub(crate) use table::HotkeyTable;
 
 use crate::{
     Direction, DisplayTarget, ResizeDirection, WorkspaceId,
     app::{Action, WorkerAction},
-    keyboard_layout::{LayoutFingerprint, LayoutSnapshot, LogicalKey, SemanticKey},
+    keyboard_layout::{
+        LayoutFingerprint, LayoutSnapshot, LogicalKey, OPTION_LAYER_PUNCTUATION, SemanticKey,
+    },
     scratchpad::ScratchpadCommand,
     shortcuts::{self, Binding, Command, Shortcuts},
 };
@@ -23,7 +27,15 @@ pub(crate) const COMMAND_KEY: u32 = 1 << 8;
 pub(crate) const SHIFT_KEY: u32 = 1 << 9;
 pub(crate) const OPTION_KEY: u32 = 1 << 11;
 pub(crate) const CONTROL_KEY: u32 = 1 << 12;
+
+/// Whether Secure Event Input stops a hotkey with these Carbon modifiers: WindowServer skips
+/// every chord without ⌘ or ⌃ while any process holds it, and the key reaches the focused app.
+pub(crate) const fn pauses_under_secure_input(modifiers: u32) -> bool {
+    modifiers & (COMMAND_KEY | CONTROL_KEY) == 0
+}
 const SIGNATURE: u32 = u32::from_be_bytes(*b"SPMN");
+/// Carbon's `eventNotHandledErr`: the next handler on the target gets the event.
+const EVENT_NOT_HANDLED: i32 = -9874;
 
 #[repr(C)]
 struct EventTypeSpec {
@@ -50,7 +62,7 @@ unsafe extern "C" {
         handler_ref: *mut *mut c_void,
     ) -> i32;
     fn RemoveEventHandler(handler_ref: *mut c_void) -> i32;
-    fn GetApplicationEventTarget() -> *mut c_void;
+    fn GetEventDispatcherTarget() -> *mut c_void;
     fn RegisterEventHotKey(
         key_code: u32,
         modifiers: u32,
@@ -75,16 +87,25 @@ pub struct Hotkeys {
     registrations: Vec<*mut c_void>,
     handler: *mut c_void,
     context: Option<Box<HandlerContext>>,
-    layout_fingerprint: LayoutFingerprint,
-    /// A hotkey's ID is its index here.
-    bindings: Vec<Registration>,
-    /// Shortcuts the plan or Carbon skipped while the rest registered, for the log.
-    skipped: Vec<String>,
+    table: HotkeyTable,
 }
+
+/// Signals the main run loop to drain queued hotkey actions immediately instead of waiting for
+/// the periodic `NSTimer` tick.
+pub(crate) type HotkeyWake = Arc<dyn Fn() + Send + Sync>;
 
 /// Read by the Carbon handler.
 struct HandlerContext {
     sender: Sender<Action>,
+    wake: HotkeyWake,
+}
+
+impl HandlerContext {
+    fn dispatch(&self, hotkey_id: u32) {
+        if self.sender.send(Action::Hotkey(hotkey_id)).is_ok() {
+            (self.wake)();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -137,7 +158,26 @@ impl HotkeyPlan {
         );
         // `[shortcuts]` bindings claim their chords first, so a built-in shortcut on the same
         // chord quietly gives way instead of colliding.
+        let named = enabled
+            .iter()
+            .copied()
+            .filter(|workspace| workspace.letter().is_some())
+            .collect::<Vec<_>>();
         for binding in &shortcuts.bindings {
+            // `none` on a built-in chord unbinds that built-in shortcut by name. Reserving the
+            // physical key instead would also silence a different built-in on a layout that
+            // types the character with Shift: Nordic and German `ctrl+alt+/` is Control+Option
+            // +Shift+7, Move to workspace 7's chord (#974).
+            if binding.command.is_none()
+                && shortcuts.defaults
+                && shortcuts::is_built_in_chord(binding.chord, shortcuts.modifier, &named)
+            {
+                plan.unbound.push((
+                    logical_key(binding.chord.key),
+                    carbon_modifiers(binding.chord.modifiers),
+                ));
+                continue;
+            }
             plan.push_binding(binding, enabled);
         }
         if shortcuts.defaults {
@@ -160,22 +200,9 @@ impl HotkeyPlan {
         })
     }
 
-    pub(crate) fn matches(&self, hotkeys: &Hotkeys) -> bool {
-        self.layout_fingerprint == hotkeys.layout_fingerprint
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_registration(
-        &self,
-        key_code: u32,
-        modifiers: u32,
-        action: &WorkerAction,
-    ) -> bool {
-        self.registrations.iter().any(|registration| {
-            registration.key_code == key_code
-                && registration.modifiers == modifiers
-                && registration.action == *action
-        })
+    /// The keyboard layout this plan was made for.
+    pub(crate) const fn fingerprint(&self) -> &LayoutFingerprint {
+        &self.layout_fingerprint
     }
 }
 
@@ -328,15 +355,34 @@ fn worker_action(command: &Command) -> WorkerAction {
         Command::Switch(workspace) => WorkerAction::SwitchWorkspace(*workspace),
         Command::Move(workspace) => WorkerAction::MoveFocused(*workspace),
         Command::MoveFollow(workspace) => WorkerAction::MoveFocusedFollow(*workspace),
+        Command::SwitchStep(step) => WorkerAction::StepWorkspace(*step),
+        Command::MoveStep(step) => WorkerAction::MoveFocusedStep {
+            step: *step,
+            follow: false,
+        },
+        Command::MoveStepFollow(step) => WorkerAction::MoveFocusedStep {
+            step: *step,
+            follow: true,
+        },
+        Command::MoveTab(workspace) => WorkerAction::MoveTab {
+            target: *workspace,
+            follow: false,
+        },
+        Command::MoveTabFollow(workspace) => WorkerAction::MoveTab {
+            target: *workspace,
+            follow: true,
+        },
         Command::BackAndForth => WorkerAction::WorkspaceBackAndForth,
         Command::MoveWorkspace(target) => WorkerAction::MoveWorkspaceToDisplay(target.clone()),
         Command::Focus(direction) => WorkerAction::Focus(*direction),
         Command::FocusNext => WorkerAction::CycleFocus,
         Command::FocusPrev => WorkerAction::CycleFocusPrevious,
+        Command::FocusRecent => WorkerAction::FocusRecent,
         Command::MoveDirection(direction) => WorkerAction::Reorder(*direction),
         Command::Layout => WorkerAction::ToggleLayout,
         Command::Fullscreen => WorkerAction::ToggleFullscreenLayout,
         Command::Float => WorkerAction::ToggleFloat,
+        Command::Pin => WorkerAction::TogglePin,
         Command::Resize(direction) => WorkerAction::Resize(*direction),
         Command::ResizeTo(axis, points) => WorkerAction::ResizeTo(*axis, *points),
         Command::Balance => WorkerAction::Balance,
@@ -344,10 +390,30 @@ fn worker_action(command: &Command) -> WorkerAction {
     }
 }
 
+/// The virtual key and Carbon modifiers `chord` is pressed as on the active keyboard layout: the
+/// key a shortcut with nothing else on it registers. `None` when the layout has no key for it.
+pub(crate) fn key_press(chord: shortcuts::Chord) -> Option<(u32, u32)> {
+    key_press_on(&LayoutSnapshot::current().ok()?, chord)
+}
+
+fn key_press_on(layout: &LayoutSnapshot, chord: shortcuts::Chord) -> Option<(u32, u32)> {
+    let key = layout
+        .candidates(logical_key(chord.key))
+        .ok()?
+        .into_iter()
+        .next()?;
+    let shift = if key.shift { SHIFT_KEY } else { 0 };
+    Some((key.key_code, carbon_modifiers(chord.modifiers) | shift))
+}
+
 fn logical_key(key: shortcuts::Key) -> LogicalKey {
     match key {
         shortcuts::Key::Character(character) => LogicalKey::Character(character),
         shortcuts::Key::Number(number) => LogicalKey::Semantic(SemanticKey::Workspace(number)),
+        // Tab and Space are the built-in shortcuts' own semantic keys (same virtual key codes),
+        // so a binding spelled `alt+tab` names the same key the built-in shortcut does.
+        shortcuts::Key::Code(0x30) => LogicalKey::Semantic(SemanticKey::Tab),
+        shortcuts::Key::Code(0x31) => LogicalKey::Semantic(SemanticKey::Space),
         shortcuts::Key::Code(code) => LogicalKey::Semantic(SemanticKey::KeyCode(code)),
     }
 }
@@ -376,6 +442,9 @@ struct PlanBuilder<'a> {
     occupied: BTreeMap<(u32, u32), String>,
     /// Chords a `[shortcuts]` binding claimed (or unbound); built-in shortcuts skip them quietly.
     user_chords: BTreeSet<(u32, u32)>,
+    /// Built-in shortcuts a `none` binding unbinds, as their key and Carbon modifiers before
+    /// the layout adds Shift.
+    unbound: Vec<(LogicalKey, u32)>,
     /// Shortcuts this layout could not map, kept for diagnosis instead of pausing the agent.
     warnings: Vec<String>,
 }
@@ -397,6 +466,7 @@ impl<'a> PlanBuilder<'a> {
             system,
             occupied: BTreeMap::new(),
             user_chords: BTreeSet::new(),
+            unbound: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -469,6 +539,9 @@ impl<'a> PlanBuilder<'a> {
         action: WorkerAction,
         description: impl Into<String>,
     ) {
+        if self.unbound.contains(&(key, modifiers)) {
+            return;
+        }
         let description = description.into();
         let candidates = match self.layout.candidates(key) {
             Ok(candidates) => candidates,
@@ -479,6 +552,7 @@ impl<'a> PlanBuilder<'a> {
             }
         };
         let mut left_for_macos = None;
+        let mut types = None;
         for candidate in candidates {
             let modifiers = modifiers | if candidate.shift { SHIFT_KEY } else { 0 };
             let chord = (candidate.key_code, modifiers);
@@ -491,6 +565,10 @@ impl<'a> PlanBuilder<'a> {
                 continue;
             }
             if self.occupied.contains_key(&chord) {
+                continue;
+            }
+            if let Some(character) = self.option_layer_punctuation(chord) {
+                types.get_or_insert((chord, character));
                 continue;
             }
             self.occupied.insert(chord, description.clone());
@@ -508,15 +586,60 @@ impl<'a> PlanBuilder<'a> {
             ));
             return;
         }
+        if let Some((chord, character)) = types {
+            self.warnings.push(format!(
+                "skipped {description}: {} is how this keyboard layout types {character:?}; bind \
+                 that chord in [shortcuts.bindings] to take it anyway, or set [shortcuts] \
+                 modifier = \"ctrl+alt\" to move the built-in shortcuts off plain Option",
+                self.chord_label(chord)
+            ));
+            return;
+        }
         self.warnings.push(format!(
             "skipped {description}: every key it can use is already taken"
         ));
     }
+
+    /// The punctuation `chord` types when it is plain Option (with or without Shift) and the
+    /// layout has no other way to type it. Only built-in shortcuts ask; a binding is the
+    /// user's choice.
+    fn option_layer_punctuation(&self, (key_code, modifiers): (u32, u32)) -> Option<char> {
+        if modifiers & OPTION_KEY == 0 || modifiers & (COMMAND_KEY | CONTROL_KEY) != 0 {
+            return None;
+        }
+        self.layout
+            .option_only_character(key_code, modifiers & SHIFT_KEY != 0)
+            .filter(|character| OPTION_LAYER_PUNCTUATION.contains(character))
+    }
+
+    /// `Option+Shift+7`: a chord as the keycaps of this layout name it.
+    fn chord_label(&self, (key_code, modifiers): (u32, u32)) -> String {
+        let mut label = String::new();
+        for (bit, name) in [
+            (CONTROL_KEY, "Control+"),
+            (OPTION_KEY, "Option+"),
+            (SHIFT_KEY, "Shift+"),
+            (COMMAND_KEY, "Command+"),
+        ] {
+            if modifiers & bit != 0 {
+                label.push_str(name);
+            }
+        }
+        match self.layout.base_character(key_code) {
+            Some(character) => label.extend(character.to_uppercase()),
+            None => label = format!("{label}key {key_code}"),
+        }
+        label
+    }
 }
 
 impl Hotkeys {
-    pub fn install(sender: Sender<Action>, plan: HotkeyPlan) -> Result<Self, String> {
-        let context = Box::new(HandlerContext { sender });
+    pub fn install(
+        sender: Sender<Action>,
+        wake: HotkeyWake,
+        plan: HotkeyPlan,
+    ) -> Result<Self, String> {
+        let context = Box::new(HandlerContext { sender, wake });
         let context_pointer = (&raw const *context).cast_mut();
         let event_type = EventTypeSpec {
             event_class: EVENT_CLASS_KEYBOARD,
@@ -527,7 +650,7 @@ impl Hotkeys {
         // (or is leaked if removal fails), and `handler` is a valid out-pointer.
         let status = unsafe {
             InstallEventHandler(
-                GetApplicationEventTarget(),
+                GetEventDispatcherTarget(),
                 hotkey_handler,
                 1,
                 &raw const event_type,
@@ -548,66 +671,34 @@ impl Hotkeys {
             registrations: Vec::with_capacity(registrations.len()),
             handler,
             context: Some(context),
-            layout_fingerprint,
-            bindings: Vec::new(),
-            skipped: Vec::new(),
+            table: HotkeyTable::new(layout_fingerprint),
         };
         // Shortcuts the layout already skipped are the first reasons a plan can be thin.
         let mut failures = warnings;
         for registration in registrations {
             // A chord another app already owns (or macOS refuses) costs only that shortcut.
-            let id = u32::try_from(hotkeys.bindings.len())
+            let id = u32::try_from(hotkeys.table.len())
                 .map_err(|_| "too many hotkeys to register".to_owned())?;
             match hotkeys.register(registration.key_code, registration.modifiers, id) {
-                Ok(()) => hotkeys.bindings.push(registration),
+                Ok(()) => hotkeys.table.push(registration),
                 Err(error) => {
                     failures.push(format!("skipped {}: {error}", registration.description))
                 }
             }
         }
-        if hotkeys.bindings.is_empty() {
+        if hotkeys.table.is_empty() {
             return Err(match failures.first() {
                 Some(failure) => failure.clone(),
                 None => "no shortcut could be registered".into(),
             });
         }
-        hotkeys.skipped = failures;
+        hotkeys.table.set_skipped(failures);
         Ok(hotkeys)
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.bindings.len()
-    }
-
-    /// Why each skipped shortcut was skipped, such as a `[shortcuts]` binding this keyboard
-    /// layout cannot type or a chord another app already owns.
-    pub(crate) fn skipped(&self) -> &[String] {
-        &self.skipped
-    }
-
-    /// The action and description of the hotkey Carbon delivered as `id`.
-    pub(crate) fn binding(&self, id: u32) -> Option<(&WorkerAction, &str)> {
-        let registration = self.bindings.get(usize::try_from(id).ok()?)?;
-        Some((&registration.action, &registration.description))
-    }
-
-    /// The hotkey registered for this key and these Carbon modifiers.
-    pub(crate) fn id_for(&self, key_code: u32, modifiers: u32) -> Option<u32> {
-        let index = self.bindings.iter().position(|registration| {
-            registration.key_code == key_code && registration.modifiers == modifiers
-        })?;
-        u32::try_from(index).ok()
-    }
-
-    pub fn matches_current_layout(&self) -> Result<bool, String> {
-        LayoutSnapshot::current_fingerprint()
-            .map(|fingerprint| self.layout_fingerprint == fingerprint)
-            .map_err(|error| error.to_string())
     }
 
     fn register(&mut self, key_code: u32, modifiers: u32, id: u32) -> Result<(), String> {
         let mut registration = ptr::null_mut();
-        // SAFETY: Carbon's application event target is valid on the main thread and `registration`
+        // SAFETY: Carbon's event dispatcher target is valid on the main thread and `registration`
         // is a valid out-pointer.
         let status = unsafe {
             RegisterEventHotKey(
@@ -617,7 +708,7 @@ impl Hotkeys {
                     signature: SIGNATURE,
                     id,
                 },
-                GetApplicationEventTarget(),
+                GetEventDispatcherTarget(),
                 0,
                 &raw mut registration,
             )
@@ -627,6 +718,12 @@ impl Hotkeys {
         }
         self.registrations.push(registration);
         Ok(())
+    }
+}
+
+impl AsRef<HotkeyTable> for Hotkeys {
+    fn as_ref(&self) -> &HotkeyTable {
+        &self.table
     }
 }
 
@@ -671,9 +768,11 @@ unsafe extern "C" fn hotkey_handler(
             (&raw mut hotkey_id).cast(),
         )
     };
-    if status == 0 && hotkey_id.signature == SIGNATURE {
-        drop(context.sender.send(Action::Hotkey(hotkey_id.id)));
+    if status != 0 || hotkey_id.signature != SIGNATURE {
+        // Another registration's (the ⌘Tab switcher's): its own handler takes it.
+        return EVENT_NOT_HANDLED;
     }
+    context.dispatch(hotkey_id.id);
     0
 }
 
@@ -703,6 +802,19 @@ mod tests {
             .iter()
             .find(|registration| registration.description == description)
             .map(|registration| &registration.action)
+    }
+
+    #[test]
+    fn pin_shortcut_runs_the_same_action_as_ctl_pin() {
+        assert_eq!(worker_action(&Command::Pin), WorkerAction::TogglePin);
+    }
+
+    #[test]
+    fn last_used_window_shortcut_runs_the_same_action_as_ctl_focus_recent() {
+        assert_eq!(
+            worker_action(&Command::FocusRecent),
+            WorkerAction::FocusRecent
+        );
     }
 
     #[test]
@@ -1063,6 +1175,16 @@ mod tests {
     }
 
     #[test]
+    fn workspace_step_bindings_register_by_default() {
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let next = WorkerAction::StepWorkspace(crate::WorkspaceStep::Next);
+        let bindings = shortcuts(true, r#""ctrl+alt+h" = "switch next""#);
+        let plan = HotkeyPlan::from_layout(&enabled, &bindings, &layout()).unwrap();
+        assert_eq!(registration(&plan, &next).len(), 1);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[test]
     fn configured_binding_replaces_the_built_in_shortcut_on_its_chord() {
         let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
         let shortcuts = shortcuts(true, r#""alt+j" = "layout""#);
@@ -1126,6 +1248,43 @@ mod tests {
     }
 
     #[test]
+    fn move_tab_bindings_queue_move_tab_with_and_without_follow() {
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let shortcuts = shortcuts(
+            true,
+            r#"
+            "ctrl+alt+shift+2" = "move-tab 2"
+            "ctrl+alt+shift+3" = "move-tab 3 --follow"
+            "#,
+        );
+        let plan = HotkeyPlan::from_layout(&enabled, &shortcuts, &layout()).unwrap();
+        let send = registration(
+            &plan,
+            &WorkerAction::MoveTab {
+                target: WorkspaceId::TWO,
+                follow: false,
+            },
+        );
+        assert_eq!(send.len(), 1);
+        assert_eq!(send[0].modifiers, OPTION_KEY | SHIFT_KEY | CONTROL_KEY);
+        assert_eq!(send[0].description, "move tab to workspace 2");
+        let follow = registration(
+            &plan,
+            &WorkerAction::MoveTab {
+                target: WorkspaceId::THREE,
+                follow: true,
+            },
+        );
+        assert_eq!(follow.len(), 1);
+        // The built-in Move shortcut on Option+Shift+2 is untouched.
+        assert_eq!(
+            action(&plan, "move window to workspace 2"),
+            Some(&WorkerAction::MoveFocused(WorkspaceId::TWO))
+        );
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[test]
     fn none_unbinds_a_built_in_shortcut_without_registering_anything() {
         let shortcuts = shortcuts(true, r#""alt+h" = "none""#);
         let plan = HotkeyPlan::from_layout(&[], &shortcuts, &layout()).unwrap();
@@ -1134,6 +1293,74 @@ mod tests {
             |registration| registration.key_code == 60 && registration.modifiers == OPTION_KEY
         ));
         assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn unbinding_a_shifted_punctuation_shortcut_keeps_the_workspace_move_on_its_key() {
+        // German and Nordic type `/` with Shift+7 and `=` with Shift+0, so `ctrl+alt+/` and
+        // `ctrl+alt+=` press the same keys as Move to workspace 7 and 10 (#974).
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let shortcuts = crate::config::Config::parse(
+            r#"version = 1
+[shortcuts]
+modifier = "ctrl+alt"
+[shortcuts.bindings]
+"ctrl+alt+/" = "none"
+"ctrl+alt+=" = "none"
+"#,
+        )
+        .unwrap()
+        .shortcuts()
+        .clone();
+        let plan = HotkeyPlan::from_layout(&enabled, &shortcuts, &german()).unwrap();
+        let moved = CONTROL_KEY | OPTION_KEY | SHIFT_KEY;
+        assert_eq!(chords(&plan, "move window to workspace 7"), [(26, moved)]);
+        assert_eq!(chords(&plan, "move window to workspace 10"), [(29, moved)]);
+        assert!(chords(&plan, "toggle layout").is_empty());
+        assert!(chords(&plan, "grow layout").is_empty());
+    }
+
+    #[test]
+    fn none_still_unbinds_the_tab_and_space_built_ins() {
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let shortcuts = shortcuts(
+            true,
+            r#"
+            "alt+tab" = "none"
+            "alt+shift+tab" = "none"
+            "alt+shift+space" = "none"
+            "#,
+        );
+        let plan = HotkeyPlan::from_layout(&enabled, &shortcuts, &layout()).unwrap();
+        for description in [
+            "workspace back-and-forth",
+            "move workspace to next display",
+            "toggle floating window",
+        ] {
+            assert!(chords(&plan, description).is_empty(), "{description}");
+        }
+        for chord in [
+            (0x30, OPTION_KEY),
+            (0x30, OPTION_KEY | SHIFT_KEY),
+            (0x31, OPTION_KEY | SHIFT_KEY),
+        ] {
+            assert!(
+                !plan
+                    .registrations
+                    .iter()
+                    .any(|registration| (registration.key_code, registration.modifiers) == chord),
+                "{chord:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn none_on_a_built_in_letter_chord_still_removes_the_built_in() {
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let shortcuts = shortcuts(true, r#""alt+shift+h" = "none""#);
+        let plan = HotkeyPlan::from_layout(&enabled, &shortcuts, &layout()).unwrap();
+        assert!(chords(&plan, "move window left").is_empty());
+        assert!(!chords(&plan, "focus left").is_empty());
     }
 
     #[test]
@@ -1234,6 +1461,220 @@ mod tests {
         assert_eq!(switch_1.modifiers, CONTROL_KEY | OPTION_KEY);
     }
 
+    /// German QWERTZ as `UCKeyTranslate` reports it: the default shortcuts' keys, and what
+    /// Option and Option+Shift type on them. `@` and `[ ] | { } \` come only from Option.
+    fn german() -> LayoutSnapshot {
+        LayoutSnapshot::for_test(
+            vec![
+                (4, 'h', false, false),
+                (38, 'j', false, false),
+                (40, 'k', false, false),
+                (37, 'l', false, false),
+                (3, 'f', false, false),
+                (26, '7', false, false),
+                (26, '/', true, false),
+                (44, '-', false, false),
+                (29, '=', true, false),
+                (24, '`', true, true),
+                (42, '\'', true, false),
+            ],
+            vec![],
+        )
+        .with_option_layer(vec![
+            (4, 'ª', false, false),
+            (38, 'º', false, false),
+            (40, '∆', false, false),
+            (37, '@', false, false),
+            (37, 'ﬂ', true, false),
+            (3, 'ƒ', false, false),
+            (18, '¡', false, false),
+            (23, '[', false, false),
+            (22, ']', false, false),
+            (26, '|', false, false),
+            (26, '\\', true, false),
+            (28, '{', false, false),
+            (25, '}', false, false),
+            (22, '^', true, true),
+            (44, '–', false, false),
+        ])
+    }
+
+    fn chords(plan: &HotkeyPlan, description: &str) -> Vec<(u32, u32)> {
+        plan.registrations
+            .iter()
+            .filter(|registration| registration.description == description)
+            .map(|registration| (registration.key_code, registration.modifiers))
+            .collect()
+    }
+
+    #[test]
+    fn german_option_l_is_left_for_typing_at_signs() {
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let plan = HotkeyPlan::from_layout(&enabled, &Shortcuts::default(), &german()).unwrap();
+        assert!(chords(&plan, "focus right").is_empty(), "Option+L types @");
+        assert!(
+            !plan.registrations.iter().any(|registration| (
+                registration.key_code,
+                registration.modifiers
+            ) == (37, OPTION_KEY)),
+            "nothing takes Option+L"
+        );
+        let warning = plan
+            .warnings
+            .iter()
+            .find(|warning| warning.contains("skipped focus right"))
+            .unwrap_or_else(|| panic!("{:?}", plan.warnings));
+        assert!(warning.contains("Option+L"), "{warning}");
+        assert!(warning.contains("'@'"), "{warning}");
+        assert!(warning.contains("[shortcuts.bindings]"), "{warning}");
+        assert!(warning.contains(r#"modifier = "ctrl+alt""#), "{warning}");
+        // Option+Shift+L types a ligature, not punctuation: the move stays.
+        assert_eq!(
+            chords(&plan, "move window right"),
+            vec![(37, OPTION_KEY | SHIFT_KEY)]
+        );
+        assert_eq!(chords(&plan, "focus left"), vec![(4, OPTION_KEY)]);
+    }
+
+    #[test]
+    fn german_number_row_brackets_and_braces_stay_typeable() {
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let plan = HotkeyPlan::from_layout(&enabled, &Shortcuts::default(), &german()).unwrap();
+        // SpaceFred keeps Switch to space on Control, so German Option+number stays typeable
+        // and every numbered switch still registers.
+        for number in 1..=10 {
+            let registered = chords(&plan, &format!("switch workspace {number}"));
+            assert_eq!(registered.len(), 1, "switch workspace {number}");
+            assert_eq!(registered[0].1, CONTROL_KEY, "switch workspace {number}");
+        }
+        for number in 5..=9 {
+            assert!(
+                !plan.registrations.iter().any(|registration| {
+                    registration.description == format!("switch workspace {number}")
+                        && registration.modifiers & OPTION_KEY != 0
+                }),
+                "Option+{number} types punctuation"
+            );
+        }
+        // Option+Shift+7 is German's backslash; Option+Shift+6 is a dead circumflex, which
+        // the ^ key types too.
+        assert!(chords(&plan, "move window to workspace 7").is_empty());
+        assert_eq!(
+            chords(&plan, "move window to workspace 6"),
+            vec![(22, OPTION_KEY | SHIFT_KEY)]
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.contains("move window to workspace 7")
+                    && warning.contains("Option+Shift+7")
+                    && warning.contains("'\\\\'")),
+            "{:?}",
+            plan.warnings
+        );
+        // Toggle layout's `/` is Shift+7 there; Option+Shift+7 being the backslash, it falls
+        // back to the ANSI slash position, which types an en dash with Option.
+        assert_eq!(chords(&plan, "toggle layout"), vec![(0x2c, OPTION_KEY)]);
+        assert!(
+            plan.warnings
+                .iter()
+                .all(|warning| !warning.contains("switch workspace")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn a_binding_on_an_option_layer_chord_is_honored() {
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let shortcuts = shortcuts(
+            true,
+            r#"
+            "alt+l" = "focus right"
+            "alt+5" = "switch 5"
+            "#,
+        );
+        let plan = HotkeyPlan::from_layout(&enabled, &shortcuts, &german()).unwrap();
+        assert_eq!(chords(&plan, "focus right"), vec![(37, OPTION_KEY)]);
+        let switch_5 = chords(&plan, "switch workspace 5");
+        assert!(switch_5.contains(&(23, OPTION_KEY)), "{switch_5:?}");
+        assert!(switch_5.contains(&(23, CONTROL_KEY)), "{switch_5:?}");
+        assert!(
+            !plan
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("focus right")
+                    || warning.contains("switch workspace 5")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn a_modifier_with_control_keeps_every_built_in_shortcut_on_german() {
+        let config =
+            crate::config::Config::parse("version = 1\n[shortcuts]\nmodifier = \"ctrl+alt\"\n")
+                .unwrap();
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let plan = HotkeyPlan::from_layout(&enabled, config.shortcuts(), &german()).unwrap();
+        assert_eq!(
+            chords(&plan, "focus right"),
+            vec![(37, CONTROL_KEY | OPTION_KEY)]
+        );
+        assert_eq!(chords(&plan, "switch workspace 7").len(), 1);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn us_option_layer_takes_nothing_from_the_built_in_shortcuts() {
+        // US: Option types symbols (¬ on L, ∞ on 5), none of them ASCII punctuation.
+        let us = layout().with_option_layer(vec![
+            (60, '˙', false, false),
+            (63, '¬', false, false),
+            (63, 'Ò', true, false),
+            (23, '∞', false, false),
+            (68, '`', false, true),
+            (68, '`', true, false),
+        ]);
+        let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
+        let plan = HotkeyPlan::from_layout(&enabled, &Shortcuts::default(), &us).unwrap();
+        assert_eq!(chords(&plan, "focus right"), vec![(63, OPTION_KEY)]);
+        assert_eq!(plan.registrations.len(), 37);
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    #[test]
+    fn french_option_shift_l_is_left_for_typing_pipes() {
+        // French AZERTY types | only with Option+Shift+L, and @ on its own key.
+        let french = LayoutSnapshot::for_test(
+            vec![
+                (4, 'h', false, false),
+                (38, 'j', false, false),
+                (40, 'k', false, false),
+                (37, 'l', false, false),
+                (10, '@', false, false),
+            ],
+            vec![],
+        )
+        .with_option_layer(vec![
+            (37, '¬', false, false),
+            (37, '|', true, false),
+            (42, '@', false, false),
+        ]);
+        let plan = HotkeyPlan::from_layout(&[], &Shortcuts::default(), &french).unwrap();
+        assert_eq!(chords(&plan, "focus right"), vec![(37, OPTION_KEY)]);
+        assert!(chords(&plan, "move window right").is_empty());
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|warning| warning.contains("move window right") && warning.contains("'|'")),
+            "{:?}",
+            plan.warnings
+        );
+        // Option+` lands on 0x2a there, whose @ the @ key also types: it stays.
+        assert!(french.option_only_character(42, false).is_none());
+    }
+
     #[test]
     fn default_switch_to_space_uses_control_and_leaves_option_number_free() {
         let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
@@ -1286,5 +1727,32 @@ mod tests {
             plan.warnings
         );
         assert!(action(&plan, "switch workspace 2").is_some());
+    }
+
+    #[test]
+    fn handler_dispatch_queues_hotkey_and_signals_wake_immediately() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let context = HandlerContext {
+            sender,
+            wake: Arc::new(move || {
+                wakes_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        };
+
+        context.dispatch(7);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(matches!(receiver.try_recv(), Ok(Action::Hotkey(7))));
+
+        drop(receiver);
+        context.dispatch(8);
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "disconnected channel does not spuriously wake the run loop"
+        );
     }
 }

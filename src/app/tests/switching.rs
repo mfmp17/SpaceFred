@@ -511,8 +511,11 @@ fn moving_a_floating_window_to_another_workspace_parks_and_transfers_ownership()
     );
 }
 
+/// Dock or Cmd-Tab focused a new window while this app's only tile is parked on
+/// workspace 2. The view follows that workspace. The new window is not tiled
+/// onto the workspace that was showing.
 #[test]
-fn focusing_an_unmanaged_window_of_a_multi_window_app_does_not_switch_workspaces() {
+fn focusing_an_unowned_window_follows_the_apps_hidden_workspace() {
     let main_window = window(10);
     let secondary_window = window(11);
     let parked_frame = main_parked_frame(frame(50));
@@ -530,12 +533,12 @@ fn focusing_an_unmanaged_window_of_a_multi_window_app_does_not_switch_workspaces
 
     let status = runtime.cycle(outputs(), &AtomicBool::new(false)).unwrap();
 
-    assert_eq!(status.active, vec![WorkspaceId::ONE, WorkspaceId::SIX]);
-    assert_eq!(
+    assert_eq!(status.active, vec![hidden, WorkspaceId::SIX]);
+    assert_eq!(runtime.workspaces.workspace_of(&main_window), Some(hidden));
+    assert_ne!(
         runtime.workspaces.workspace_of(&secondary_window),
         Some(WorkspaceId::ONE)
     );
-    assert_eq!(runtime.workspaces.workspace_of(&main_window), Some(hidden));
 }
 
 #[test]
@@ -581,7 +584,10 @@ fn switch_rollback_preserves_original_recovery_frames_and_suppresses_focus_loop(
     );
     assert_eq!(runtime.parked.get(&incoming_first), Some(&first_original));
     assert_eq!(runtime.parked.get(&incoming_second), Some(&second_original));
-    assert_eq!(runtime.suppressed_focus, Some(incoming_first));
+    assert_eq!(
+        runtime.focus.guarded_window().cloned(),
+        Some(incoming_first)
+    );
 
     // Next cycle does not loop into another focus-follow switch while focus is unchanged.
     runtime.backend.managed_outcome = None;
@@ -590,7 +596,7 @@ fn switch_rollback_preserves_original_recovery_frames_and_suppresses_focus_loop(
 }
 
 #[test]
-fn status_menu_lists_each_displays_visible_and_occupied_workspaces() {
+fn status_menu_lists_each_displays_visible_occupied_and_next_empty_workspace() {
     let app_window = |pid, window_id| crate::PhysicalWindowId {
         app: AppInstanceId {
             pid,
@@ -613,17 +619,21 @@ fn status_menu_lists_each_displays_visible_and_occupied_workspaces() {
         apps: apps.to_vec(),
     };
     assert_eq!(
-        menu,
+        menu.into_vec(),
         vec![
             status_item::DisplayWorkspaces {
                 display: "Main".into(),
+                bind_number_shortcuts: true,
                 workspaces: vec![
                     entry(WorkspaceId::ONE, true, &[7, 8]),
+                    entry(WorkspaceId::TWO, false, &[]),
                     entry(three, false, &[9]),
                 ],
             },
             status_item::DisplayWorkspaces {
                 display: "Secondary".into(),
+                bind_number_shortcuts: true,
+                // Already sitting on an empty workspace, so no extra empty row is added.
                 workspaces: vec![entry(WorkspaceId::SIX, true, &[])],
             },
         ]
@@ -631,11 +641,11 @@ fn status_menu_lists_each_displays_visible_and_occupied_workspaces() {
 
     runtime.workspaces.switch(three);
     let menu = runtime.status(0, &outputs()).menu;
-
     assert_eq!(
         menu[0].workspaces,
         vec![
             entry(WorkspaceId::ONE, false, &[7, 8]),
+            entry(WorkspaceId::TWO, false, &[]),
             entry(three, true, &[9]),
         ]
     );
@@ -659,7 +669,13 @@ fn swipes_step_through_the_occupied_workspaces_of_the_display_under_the_pointer(
     let main_display = (500, 400);
     let swipe = |runtime: &mut WorkspaceRuntime<FakeBackend>, swipe, point| {
         runtime
-            .swipe(swipe, point, outputs(), &AtomicBool::new(false))
+            .swipe(
+                swipe,
+                Fingers::Three,
+                point,
+                outputs(),
+                &AtomicBool::new(false),
+            )
             .unwrap()
             .active
     };
@@ -712,6 +728,7 @@ fn observation_for_apps(
                     frame: *frame,
                     resizable: true,
                     title: None,
+                    document: None,
                 }],
             })
             .collect(),
@@ -848,8 +865,8 @@ fn switching_with_async_focus_lag_does_not_snap_back_to_previous_workspace() {
     runtime.backend.frontmost = Some(on_four.app.clone());
     runtime.cycle(outputs(), &cancelled).unwrap();
     assert_eq!(main_workspace(&runtime), Some(four));
-    assert_eq!(runtime.suppressed_focus, None);
-    assert_eq!(runtime.suppressed_app, None);
+    assert_eq!(runtime.focus.guarded_window().cloned(), None);
+    assert_eq!(runtime.focus.guarded_app().cloned(), None);
 
     // Activating an app on workspace 2 is intentional and still followed.
     runtime.backend.focused = Some(on_two.clone());
@@ -937,11 +954,18 @@ fn reveal_confirms_windows_that_already_arrived_without_sleeping_or_rewriting() 
         HashMap::from([(incoming.clone(), normal)]),
     );
 
-    let started = Instant::now();
-    assert!(runtime.wait_for_reveal(std::slice::from_ref(&incoming), &AtomicBool::new(false)));
+    assert!(runtime.wait_for_reveal(
+        std::slice::from_ref(&incoming),
+        &outputs(),
+        &AtomicBool::new(false)
+    ));
 
     // The old loop always slept 10 ms before its first check.
-    assert!(started.elapsed() < Duration::from_millis(10));
+    assert!(
+        runtime.backend.pauses.is_empty(),
+        "expected immediate confirmation without pausing, got {:?}",
+        runtime.backend.pauses
+    );
     assert!(!runtime.parked.contains_key(&incoming));
     assert!(
         !runtime
@@ -966,6 +990,10 @@ fn reveal_confirms_a_window_missing_from_the_onscreen_list_from_the_full_list() 
         HashMap::from([(incoming.clone(), normal)]),
     );
 
-    assert!(runtime.wait_for_reveal(std::slice::from_ref(&incoming), &AtomicBool::new(false)));
+    assert!(runtime.wait_for_reveal(
+        std::slice::from_ref(&incoming),
+        &outputs(),
+        &AtomicBool::new(false)
+    ));
     assert!(!runtime.parked.contains_key(&incoming));
 }

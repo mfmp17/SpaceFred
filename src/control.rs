@@ -6,16 +6,21 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::PathBuf,
-    sync::mpsc::{Sender, channel},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{Sender, channel},
+    },
     thread,
     time::Duration,
 };
 
 use crate::{
-    DisplaySelector, DisplayTarget, ResizeDirection, WorkspaceId,
+    DisplaySelector, DisplayTarget, ResizeDirection, WorkspaceId, WorkspaceStep,
     app::{Action, WorkerAction},
     deep_link::{self, DeepLink},
     scratchpad::ScratchpadCommand,
+    window_mru::SwitchWindowTarget,
 };
 
 const MAX_REQUEST_BYTES: u64 = 4 * 1024;
@@ -23,9 +28,9 @@ const REQUEST_READ_TIMEOUT: Duration = Duration::from_millis(250);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(6);
 
-pub const COMMAND_USAGE: &str = "status|debug|settings|open TARGET|open-settings|open-accessibility|check-for-updates|toggle-launch-at-login|switch WORKSPACE|back-and-forth|move-workspace [next|prev|DISPLAY]|move WORKSPACE [--follow]|move-app ID WORKSPACE|focus DIR|focus next|focus prev|move-direction DIR|layout|fullscreen|float|resize shrink|resize grow|resize width|height POINTS|balance|scratchpad toggle|scratchpad mark|pause|resume|retile|wrong|restart|quit";
+pub const COMMAND_USAGE: &str = "status|debug|settings|open TARGET|open-settings|open-accessibility|check-for-updates|toggle-launch-at-login|switch WORKSPACE|switch next|prev|switch-target WORKSPACE [--slot ID|--window ID]|back-and-forth|move-workspace [next|prev|DISPLAY]|move WORKSPACE [--follow]|move next|prev [--follow]|move-tab WORKSPACE [--follow]|move-app ID WORKSPACE|focus DIR|focus next|focus prev|focus recent|move-direction DIR|layout|fullscreen|float|pin|resize shrink|resize grow|resize width|height POINTS|balance|scratchpad toggle|scratchpad mark|pause|resume|retile|wrong|restore-command-tab|restart|quit";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Command {
     Status,
     Debug,
@@ -39,6 +44,8 @@ pub(crate) enum Command {
     Resume,
     Restart,
     Quit,
+    /// Give native `⌘Tab` back, whatever the `⌘Tab` switcher Lab says.
+    RestoreCommandTab,
 }
 
 pub(crate) struct Request {
@@ -50,6 +57,14 @@ impl Request {
     pub(crate) fn respond(self, response: Result<String, String>) {
         // Client timed out or closed its socket before the reply was ready.
         drop(self.response.send(response));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        command: Command,
+    ) -> (Self, std::sync::mpsc::Receiver<Result<String, String>>) {
+        let (response, rx) = channel();
+        (Self { command, response }, rx)
     }
 }
 
@@ -140,29 +155,85 @@ pub fn send(arguments: &[String]) -> Result<String, String> {
     }
 }
 
+/// Maximum simultaneous control socket clients so a stalled reader or slow command
+/// never blocks `spaceman ctl status` while bounding thread creation.
+const MAX_CONCURRENT_CLIENTS: usize = 4;
+
+struct ClientPermit(Arc<AtomicUsize>);
+
+impl ClientPermit {
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = active.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_CONCURRENT_CLIENTS {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(active))),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for ClientPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn serve(listener: UnixListener, requests: Sender<Request>) {
+    let active = Arc::new(AtomicUsize::new(0));
     for connection in listener.incoming() {
         let Ok(mut stream) = connection else {
             continue;
         };
-        drop(stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT)));
-        drop(stream.set_write_timeout(Some(REQUEST_READ_TIMEOUT)));
-        let response = read_command(&stream).and_then(|line| {
-            let command = parse_line(line.trim())?;
-            let (response, receiver) = channel();
-            requests
-                .send(Request { command, response })
-                .map_err(|_| "Spaceman agent is stopping".to_string())?;
-            receiver
-                .recv_timeout(RESPONSE_TIMEOUT)
-                .map_err(|_| "Spaceman did not respond to the control command".to_string())?
-        });
-        let (prefix, message) = match response {
-            Ok(message) => ("ok", message),
-            Err(error) => ("error", error),
+        let Some(permit) = ClientPermit::try_acquire(&active) else {
+            drop(stream.set_write_timeout(Some(REQUEST_READ_TIMEOUT)));
+            drop(writeln!(
+                stream,
+                "error\nSpaceman control server is busy; retry shortly"
+            ));
+            continue;
         };
-        drop(writeln!(stream, "{prefix}\n{message}"));
+        let requests = requests.clone();
+        if thread::Builder::new()
+            .name("spaceman-control-client".into())
+            .spawn(move || handle_client(stream, &requests, permit))
+            .is_err()
+        {
+            continue;
+        }
     }
+}
+
+fn handle_client(mut stream: UnixStream, requests: &Sender<Request>, permit: ClientPermit) {
+    drop(stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT)));
+    drop(stream.set_write_timeout(Some(REQUEST_READ_TIMEOUT)));
+    let response = read_command(&stream).and_then(|line| {
+        let command = parse_line(line.trim())?;
+        let (response, receiver) = channel();
+        requests
+            .send(Request { command, response })
+            .map_err(|_| "Spaceman agent is stopping".to_string())?;
+        receiver
+            .recv_timeout(RESPONSE_TIMEOUT)
+            .map_err(|_| "Spaceman did not respond to the control command".to_string())?
+    });
+    let (prefix, message) = match response {
+        Ok(message) => ("ok", message),
+        Err(error) => ("error", error),
+    };
+    drop(writeln!(stream, "{prefix}\n{message}"));
+    // Release the concurrency permit strictly before closing `stream` (which delivers EOF to
+    // the client), so a client immediately reconnecting after EOF never sees a spurious busy error.
+    drop(permit);
+    drop(stream);
 }
 
 fn read_command(reader: impl Read) -> Result<String, String> {
@@ -205,30 +276,74 @@ fn parse_line(line: &str) -> Result<Command, String> {
             let link = deep_link::parse_input(target).map_err(|error| error.to_string())?;
             return Ok(Command::Open(link));
         }
-        ["open-settings"] => return Ok(Command::App(Action::OpenSettings)),
-        ["open-accessibility"] => return Ok(Command::App(Action::OpenAccessibility)),
-        ["check-for-updates"] => return Ok(Command::App(Action::CheckForUpdates)),
-        ["toggle-launch-at-login"] => return Ok(Command::App(Action::ToggleLaunchAtLogin)),
+        ["open-settings"] => {
+            return Ok(Command::App(Action::Ui(crate::app::UiAction::OpenSettings)));
+        }
+        ["open-accessibility"] => {
+            return Ok(Command::App(Action::Ui(
+                crate::app::UiAction::OpenAccessibility,
+            )));
+        }
+        ["check-for-updates"] => {
+            return Ok(Command::App(Action::Ui(
+                crate::app::UiAction::CheckForUpdates,
+            )));
+        }
+        ["toggle-launch-at-login"] => {
+            return Ok(Command::App(Action::Ui(
+                crate::app::UiAction::ToggleLaunchAtLogin,
+            )));
+        }
         ["pause"] => return Ok(Command::Pause),
         ["resume"] => return Ok(Command::Resume),
         ["restart"] => return Ok(Command::Restart),
         ["quit"] => return Ok(Command::Quit),
-        ["switch", workspace] => WorkerAction::SwitchWorkspace(WorkspaceId::parse(workspace)?),
+        ["restore-command-tab"] => return Ok(Command::RestoreCommandTab),
+        ["switch", target] => match WorkspaceStep::parse(target) {
+            Some(step) => WorkerAction::StepWorkspace(step),
+            None => WorkerAction::SwitchWorkspace(WorkspaceId::parse(target)?),
+        },
+        ["switch-target", workspace, rest @ ..] => WorkerAction::SwitchTarget {
+            workspace: WorkspaceId::parse(workspace)?,
+            target: parse_switch_target(rest)?,
+            from_control: true,
+        },
         ["back-and-forth"] => WorkerAction::WorkspaceBackAndForth,
-        ["move", workspace] => WorkerAction::MoveFocused(WorkspaceId::parse(workspace)?),
-        ["move", workspace, "--follow"] | ["move", "--follow", workspace] => {
-            WorkerAction::MoveFocusedFollow(WorkspaceId::parse(workspace)?)
+        ["move", target] => match WorkspaceStep::parse(target) {
+            Some(step) => WorkerAction::MoveFocusedStep {
+                step,
+                follow: false,
+            },
+            None => WorkerAction::MoveFocused(WorkspaceId::parse(target)?),
+        },
+        ["move", target, "--follow"] | ["move", "--follow", target] => {
+            match WorkspaceStep::parse(target) {
+                Some(step) => WorkerAction::MoveFocusedStep { step, follow: true },
+                None => WorkerAction::MoveFocusedFollow(WorkspaceId::parse(target)?),
+            }
+        }
+        ["move-tab", workspace] => WorkerAction::MoveTab {
+            target: WorkspaceId::parse(workspace)?,
+            follow: false,
+        },
+        ["move-tab", workspace, "--follow"] | ["move-tab", "--follow", workspace] => {
+            WorkerAction::MoveTab {
+                target: WorkspaceId::parse(workspace)?,
+                follow: true,
+            }
         }
         ["move-app", bundle_id, workspace] => {
             WorkerAction::MoveApp((*bundle_id).into(), WorkspaceId::parse(workspace)?)
         }
         ["focus", "next"] => WorkerAction::CycleFocus,
         ["focus", "prev"] => WorkerAction::CycleFocusPrevious,
+        ["focus", "recent"] => WorkerAction::FocusRecent,
         ["focus", direction] => WorkerAction::Focus(direction.parse()?),
         ["move-direction", direction] => WorkerAction::Reorder(direction.parse()?),
         ["layout"] => WorkerAction::ToggleLayout,
         ["fullscreen"] => WorkerAction::ToggleFullscreenLayout,
         ["float"] => WorkerAction::ToggleFloat,
+        ["pin"] => WorkerAction::TogglePin,
         ["resize", "shrink"] => WorkerAction::Resize(ResizeDirection::Shrink),
         ["resize", "grow"] => WorkerAction::Resize(ResizeDirection::Grow),
         ["resize", dimension, points] => {
@@ -240,10 +355,27 @@ fn parse_line(line: &str) -> Result<Command, String> {
             ScratchpadCommand::parse(command).ok_or("expected scratchpad toggle|mark")?,
         ),
         ["retile"] => WorkerAction::Retile,
-        ["wrong"] => WorkerAction::MarkWrong,
+        ["wrong"] => WorkerAction::MarkWrong(None),
         _ => return Err(format!("expected {COMMAND_USAGE}")),
     };
     Ok(Command::Queue(action))
+}
+
+/// `switch-target`'s optional window: `--slot ID` for a tile, `--window ID` for any window.
+fn parse_switch_target(arguments: &[&str]) -> Result<Option<SwitchWindowTarget>, String> {
+    let number = |value: &str| {
+        value
+            .parse::<u64>()
+            .map_err(|_| format!("expected a number, got {value:?}"))
+    };
+    match arguments {
+        [] => Ok(None),
+        ["--slot", slot] => Ok(Some(SwitchWindowTarget::Slot(crate::SlotId(number(slot)?)))),
+        ["--window", window] => u32::try_from(number(window)?)
+            .map(|window| Some(SwitchWindowTarget::Window(window)))
+            .map_err(|_| format!("window number out of range: {window}")),
+        _ => Err("expected switch-target WORKSPACE [--slot ID | --window ID]".into()),
+    }
 }
 
 #[cfg(test)]
@@ -252,13 +384,52 @@ mod tests {
     use crate::Direction;
 
     #[test]
+    fn parses_switch_target() {
+        let parsed = |line| match parse_line(line).unwrap() {
+            Command::Queue(action) => action,
+            command => panic!("{line:?} parsed as {command:?}"),
+        };
+        let three = WorkspaceId::THREE;
+        assert_eq!(
+            parsed("switch-target 3"),
+            WorkerAction::SwitchTarget {
+                workspace: three,
+                target: None,
+                from_control: true,
+            }
+        );
+        assert_eq!(
+            parsed("switch-target 3 --slot 12"),
+            WorkerAction::SwitchTarget {
+                workspace: three,
+                target: Some(SwitchWindowTarget::Slot(crate::SlotId(12))),
+                from_control: true,
+            }
+        );
+        assert_eq!(
+            parsed("switch-target D --window 4021"),
+            WorkerAction::SwitchTarget {
+                workspace: WorkspaceId::named('D').unwrap(),
+                target: Some(SwitchWindowTarget::Window(4021)),
+                from_control: true,
+            }
+        );
+        assert!(parse_line("switch-target").is_err());
+        assert!(parse_line("switch-target 11").is_err());
+        assert!(parse_line("switch-target 3 --slot").is_err());
+        assert!(parse_line("switch-target 3 --slot x").is_err());
+        assert!(parse_line("switch-target 3 --window 99999999999").is_err());
+        assert!(parse_line("switch-target 3 --slot 1 --window 2").is_err());
+    }
+
+    #[test]
     fn parses_control_commands() {
         let queued = |line| match parse_line(line).unwrap() {
             Command::Queue(action) => action,
             command => panic!("{line:?} parsed as {command:?}"),
         };
         assert_eq!(parse_line("status").unwrap(), Command::Status);
-        assert_eq!(queued("wrong"), WorkerAction::MarkWrong);
+        assert_eq!(queued("wrong"), WorkerAction::MarkWrong(None));
         assert_eq!(
             queued("back-and-forth"),
             WorkerAction::WorkspaceBackAndForth
@@ -298,6 +469,30 @@ mod tests {
         );
         assert!(parse_line("move 11").is_err());
         assert_eq!(
+            queued("switch next"),
+            WorkerAction::StepWorkspace(WorkspaceStep::Next)
+        );
+        assert_eq!(
+            queued("switch prev"),
+            WorkerAction::StepWorkspace(WorkspaceStep::Prev)
+        );
+        assert_eq!(
+            queued("move next"),
+            WorkerAction::MoveFocusedStep {
+                step: WorkspaceStep::Next,
+                follow: false,
+            }
+        );
+        assert_eq!(
+            queued("move --follow prev"),
+            WorkerAction::MoveFocusedStep {
+                step: WorkspaceStep::Prev,
+                follow: true,
+            }
+        );
+        assert!(parse_line("switch previous").is_err());
+        assert!(parse_line("move-tab next").is_err());
+        assert_eq!(
             queued("move 2 --follow"),
             WorkerAction::MoveFocusedFollow(WorkspaceId::new(2).unwrap())
         );
@@ -309,6 +504,29 @@ mod tests {
             queued("switch D"),
             WorkerAction::SwitchWorkspace(WorkspaceId::named('D').unwrap())
         );
+        assert_eq!(
+            queued("move-tab 2"),
+            WorkerAction::MoveTab {
+                target: WorkspaceId::new(2).unwrap(),
+                follow: false,
+            }
+        );
+        assert_eq!(
+            queued("move-tab 2 --follow"),
+            WorkerAction::MoveTab {
+                target: WorkspaceId::TWO,
+                follow: true,
+            }
+        );
+        assert_eq!(
+            queued("move-tab --follow D"),
+            WorkerAction::MoveTab {
+                target: WorkspaceId::named('D').unwrap(),
+                follow: true,
+            }
+        );
+        assert!(parse_line("move-tab 11").is_err());
+        assert!(parse_line("move-tab").is_err());
         assert_eq!(
             queued("move-app com.example.App 3"),
             WorkerAction::MoveApp("com.example.App".into(), WorkspaceId::new(3).unwrap())
@@ -345,8 +563,10 @@ mod tests {
         assert!(parse_line("balance now").is_err());
         assert_eq!(queued("focus next"), WorkerAction::CycleFocus);
         assert_eq!(queued("focus prev"), WorkerAction::CycleFocusPrevious);
+        assert_eq!(queued("focus recent"), WorkerAction::FocusRecent);
         assert_eq!(queued("fullscreen"), WorkerAction::ToggleFullscreenLayout);
         assert_eq!(queued("float"), WorkerAction::ToggleFloat);
+        assert_eq!(queued("pin"), WorkerAction::TogglePin);
         assert_eq!(
             queued("scratchpad toggle"),
             WorkerAction::Scratchpad(ScratchpadCommand::Toggle)
@@ -436,5 +656,111 @@ mod tests {
         std::env::temp_dir()
             .join(format!("spaceman-{label}-{}-{nonce}", std::process::id()))
             .join("control.sock")
+    }
+
+    #[test]
+    fn slow_client_does_not_block_concurrent_status_request() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let dir =
+            std::env::temp_dir().join(format!("spaceman-ctl-concurrent-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("control.sock");
+        let (tx, rx) = channel::<Request>();
+        let _server = listen_at(sock.clone(), tx).unwrap();
+
+        // Client 1 sends a request whose response is held open (simulating a slow worker command).
+        let mut slow = UnixStream::connect(&sock).unwrap();
+        slow.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        writeln!(slow, "debug").unwrap();
+        slow.shutdown(std::net::Shutdown::Write).unwrap();
+        let held = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(held.command, Command::Debug));
+
+        // Client 2 sends `status` while Client 1 is still blocked waiting on its response.
+        let mut fast = UnixStream::connect(&sock).unwrap();
+        fast.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        writeln!(fast, "status").unwrap();
+        fast.shutdown(std::net::Shutdown::Write).unwrap();
+        let second = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(second.command, Command::Status));
+        drop(second.response.send(Ok("alive".to_owned())));
+
+        let mut out = String::new();
+        fast.read_to_string(&mut out).unwrap();
+        assert_eq!(out.trim(), "ok\nalive");
+
+        // Now complete Client 1 cleanly.
+        drop(held.response.send(Ok("done".to_owned())));
+        let mut slow_out = String::new();
+        slow.read_to_string(&mut slow_out).unwrap();
+        assert_eq!(slow_out.trim(), "ok\ndone");
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn control_server_rejects_excess_concurrent_clients_and_releases_permits() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!("spaceman-ctl-busy-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("control.sock");
+        let (tx, rx) = channel::<Request>();
+        let _server = listen_at(sock.clone(), tx).unwrap();
+
+        // Deterministically occupy all MAX_CONCURRENT_CLIENTS permits by waiting on each
+        // request to arrive over `rx` (blocking each worker thread on `RESPONSE_TIMEOUT`).
+        let mut streams = Vec::new();
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CLIENTS {
+            let mut client = UnixStream::connect(&sock).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            writeln!(client, "status").unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            held.push(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            streams.push(client);
+        }
+
+        // The 5th client receives the immediate busy error instead of hanging.
+        let mut overflow = UnixStream::connect(&sock).unwrap();
+        overflow
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut busy_reply = String::new();
+        overflow.read_to_string(&mut busy_reply).unwrap();
+        assert!(
+            busy_reply.starts_with("error\n") && busy_reply.contains("busy"),
+            "expected busy error, got: {busy_reply:?}"
+        );
+
+        // Answer all held requests and read their EOFs so every worker drops its ClientPermit.
+        for (req, mut stream) in held.into_iter().zip(streams) {
+            drop(req.response.send(Ok("ok".to_owned())));
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).unwrap();
+            assert_eq!(reply.trim(), "ok\nok");
+        }
+
+        // Permits are released: a subsequent client succeeds cleanly.
+        let mut after = UnixStream::connect(&sock).unwrap();
+        after
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        writeln!(after, "status").unwrap();
+        after.shutdown(std::net::Shutdown::Write).unwrap();
+        let next = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(next.response.send(Ok("recovered".to_owned())));
+        let mut ok_reply = String::new();
+        after.read_to_string(&mut ok_reply).unwrap();
+        assert_eq!(ok_reply.trim(), "ok\nrecovered");
+
+        drop(fs::remove_dir_all(&dir));
     }
 }

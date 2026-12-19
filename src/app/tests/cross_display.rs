@@ -34,8 +34,8 @@ fn moving_a_window_to_the_workspace_on_screen_on_another_display_tiles_it_there(
     assert!(!runtime.parked.contains_key(&window));
     assert_eq!(runtime.backend.focused, Some(window));
     // Focus followed the window to Main, so Option+Tab goes back to Secondary.
-    assert_eq!(runtime.last_focused_workspace, Some(WorkspaceId::ONE));
-    assert_eq!(runtime.previous_focused_workspace, Some(WorkspaceId::SIX));
+    assert_eq!(runtime.focus.history().current, Some(WorkspaceId::ONE));
+    assert_eq!(runtime.focus.history().previous, Some(WorkspaceId::SIX));
 }
 
 #[test]
@@ -288,6 +288,9 @@ workspace = 2",
                     workspace: target,
                     frame: frame(1050),
                     floating: false,
+                    tile: None,
+                    document: None,
+                    title: None,
                 }],
                 1,
             );
@@ -314,6 +317,78 @@ workspace = 2",
                 &outputs().frames().collect::<Vec<_>>(),
             ),
             "recall={recall}: window should be parked off-screen"
+        );
+    }
+}
+
+/// #689: a recalled window whose first park to its hidden workspace is refused keeps the
+/// placement it claimed, tile or float, and joins it once the window accepts the move.
+#[test]
+fn a_recalled_window_keeps_its_placement_across_a_refused_first_park() {
+    use crate::window_memory::{RememberedWindow, WindowMemory};
+
+    let target = WorkspaceId::new(7).unwrap();
+    let remembered = crate::Rect {
+        x: 1300,
+        y: 40,
+        width: 400,
+        height: 300,
+    };
+    for floating in [false, true] {
+        let id = window(20);
+        let backend = FakeBackend {
+            frames: [(id.clone(), frame(100))].into_iter().collect(),
+            observation: Some(observation(&id, frame(100))),
+            focused: Some(id.clone()),
+            // Like the reported app: any write that changes its x is refused.
+            refuses_position: Some(|rect: crate::Rect| rect.x != 100),
+            ..FakeBackend::default()
+        };
+        let mut rt = runtime(backend);
+        let mut memory = WindowMemory::default();
+        memory.record(
+            "com.example.Test",
+            vec![RememberedWindow {
+                workspace: target,
+                frame: remembered,
+                floating,
+                tile: None,
+                document: None,
+                title: None,
+            }],
+            1,
+        );
+        rt.restore_window_memory(memory);
+
+        let status = rt.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+        assert!(
+            status.failed > 0,
+            "floating={floating}: the park is refused"
+        );
+        assert_eq!(
+            rt.workspaces.workspace_of_any(&id),
+            None,
+            "floating={floating}"
+        );
+        assert!(!rt.parked.contains_key(&id), "floating={floating}");
+
+        rt.backend.refuses_position = None;
+        let status = rt.cycle(outputs(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(status.failed, 0, "floating={floating}");
+        if floating {
+            assert_eq!(rt.workspaces.floating_workspace_of(&id), Some(target));
+            let recovery = rt.parked.get(&id).copied().expect("parked");
+            assert_eq!((recovery.x, recovery.y), (remembered.x, remembered.y));
+        } else {
+            assert_eq!(rt.workspaces.workspace_of(&id), Some(target));
+            assert!(rt.parked.contains_key(&id));
+        }
+        assert!(
+            !crate::geometry::shows_on(
+                rt.backend.frames[&id],
+                &outputs().frames().collect::<Vec<_>>(),
+            ),
+            "floating={floating}: parked off-screen"
         );
     }
 }
@@ -345,10 +420,10 @@ action = 'float'",
             Some(WorkspaceId::ONE)
         );
 
+        // Move the float's physical frame onto Secondary while workspace 1 still owns it
+        // (e.g. repositioned by its app or before a cross-display drop transfers ownership).
         rt.backend.frames.insert(floating.clone(), frame(1050));
         rt.backend.observation = Some(observation(&floating, frame(1050)));
-        rt.drop_window(floating.clone(), (1250, 30), false, outputs(), &cancelled)
-            .unwrap();
         assert_eq!(
             rt.workspaces.floating_workspace_of(&floating),
             Some(WorkspaceId::ONE)
@@ -531,6 +606,9 @@ fn moving_floating_window_back_before_cross_display_park_settles_restores_on_mai
         rt.workspaces.floating_workspace_of(&w),
         Some(WorkspaceId::ONE)
     );
+    let floated = rt.backend.frames[&w];
+    let lifted = crate::geometry::centered_float(outputs().main().frame, frame(50));
+    assert_eq!(floated, lifted, "a first float lifts to its centered card");
     rt.backend.frozen_server_frames = true;
 
     // Move to hidden workspace 7 on Secondary while park stays in flight.
@@ -539,7 +617,13 @@ fn moving_floating_window_back_before_cross_display_park_settles_restores_on_mai
         WorkerAction::MoveApp("com.example.Test".into(), WorkspaceId::new(7).unwrap()),
     );
     let park = rt.backend.frames[&w];
-    assert_eq!(rt.parked[&w], frame(1050));
+    assert_eq!(
+        rt.parked[&w],
+        crate::Rect {
+            x: lifted.x + 1000,
+            ..lifted
+        }
+    );
     rt.backend.frames.insert(w.clone(), frame(50));
     rt.backend.focused = None;
 
@@ -549,14 +633,13 @@ fn moving_floating_window_back_before_cross_display_park_settles_restores_on_mai
         WorkerAction::MoveApp("com.example.Test".into(), WorkspaceId::ONE),
     );
     let newer = rt.backend.frames[&w];
-    assert_eq!(newer, frame(50));
+    assert_eq!(newer, lifted);
 
     // Delayed park lands first, then the newer restore supersedes it on Main.
     rt.backend.frozen_server_frames = false;
     rt.backend.server_frames.insert(w.clone(), park);
     rt.backend.server_frames.insert(w.clone(), newer);
-    rt.recently_parked
-        .insert(w.clone(), Instant::now() - Duration::from_secs(3));
+    rt.backend.advance(Duration::from_secs(3));
     rt.backend.observation = Some(observation(&w, newer));
     assert_eq!(
         rt.cycle(outputs(), &AtomicBool::new(false)).unwrap().failed,
@@ -567,8 +650,8 @@ fn moving_floating_window_back_before_cross_display_park_settles_restores_on_mai
         Some(WorkspaceId::ONE)
     );
     assert!(!rt.parked.contains_key(&w));
-    assert_eq!(rt.backend.server_frames[&w], frame(50));
-    assert_eq!(rt.backend.frames[&w], frame(50));
+    assert_eq!(rt.backend.server_frames[&w], lifted);
+    assert_eq!(rt.backend.frames[&w], lifted);
 }
 
 #[test]
@@ -629,8 +712,7 @@ fn moving_workspace_relocates_pending_parked_float_onto_target_display() {
             rt.workspaces.assignment(WorkspaceId::ONE),
             &DisplaySelector::Secondary
         );
-        rt.recently_parked
-            .insert(w.clone(), Instant::now() - Duration::from_secs(3));
+        rt.backend.advance(Duration::from_secs(3));
         for _ in 0..2 {
             rt.backend.observation = Some(observation(&w, rt.backend.frames[&w]));
             assert_eq!(act(&mut rt, WorkerAction::Retile).failed, 0);
@@ -690,11 +772,8 @@ fn display_pointer_follow_uses_dragged_floats_actual_display() {
             &mut rt,
             WorkerCommand::Action(WorkerAction::ToggleFloat, outputs()),
         );
+        // Keep workspace 1 owning the float while its physical frame sits on Secondary.
         rt.backend.frames.insert(window(30), frame(1050));
-        run(
-            &mut rt,
-            WorkerCommand::Gesture(FinalGesture::Drop(window(30), (1250, 30)), false, outputs()),
-        );
         rt.backend.calls.clear();
         rt
     };
@@ -819,26 +898,22 @@ fn move_app_retires_confirmed_closed_hidden_window_and_moves_live_siblings() {
         assert!(!all_closed.parked.contains_key(&window(id)));
     }
 
-    // Control: transient AX Gone while the window server still lists the window must NOT retire it.
+    // Control: transient AX Gone while the window server still lists the window must NOT retire it
+    // (#844: already-parked unreachable windows stay parked and move to the target workspace).
     let mut transient = make_fixture();
     transient
         .backend
         .server_frames
         .insert(window(10), transient.backend.frames[&window(10)]);
     transient.backend.frames.remove(&window(10));
-    let err = transient
+    transient
         .move_app(
             "com.example.Test",
             third,
             outputs(),
             &AtomicBool::new(false),
         )
-        .err()
-        .unwrap();
-    assert_eq!(err, "Window could not be parked in the target workspace");
-    assert_eq!(
-        transient.workspaces.workspace_of(&window(10)),
-        Some(WorkspaceId::TWO)
-    );
+        .expect("unreachable parked window listed by window server stays parked and moves");
+    assert_eq!(transient.workspaces.workspace_of(&window(10)), Some(third));
     assert!(transient.parked.contains_key(&window(10)));
 }

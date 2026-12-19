@@ -8,7 +8,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    io::{BufRead, Write},
+    io::{BufRead, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use crate::{Rect, WorkspaceId};
 
 mod doctor;
-pub use doctor::{KindSummary, Summary, human_age, human_duration, short_bundle_name, summarize};
+pub use doctor::{
+    KindSummary, LiveInput, Summary, human_age, human_duration, short_bundle_name, summarize,
+    summarize_with_input,
+};
 
 pub const JOURNAL_FILE: &str = "journal.jsonl";
 pub const ROTATED_JOURNAL_FILE: &str = "journal.jsonl.1";
@@ -98,10 +101,56 @@ pub enum JournalEvent {
         moved_to: WorkspaceId,
         after_ms: u64,
     },
-    /// The user ran `spaceman ctl wrong` (or Save Snapshot) when something looked wrong; a full
+    /// The user ran `spaceman ctl wrong` (or Save snapshot) when something looked wrong; a full
     /// snapshot follows.
     MarkedWrong,
+    /// Secure Event Input paused every shortcut without ⌘ or ⌃: it was held for
+    /// [`SECURE_INPUT_LONG`] (`begin`, then `end` with how long), or it swallowed a ⌥ press
+    /// (`blocked`, once per episode). Names the process macOS reports holding it, never a window.
+    SecureInput {
+        state: SecureInputState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    /// macOS turned Spaceman's keyboard tap off, and Spaceman turned it back on.
+    EventTapDisabled {
+        reason: TapDisabledReason,
+    },
     Stop,
+}
+
+/// How long Secure Input must be held before it is journaled as an episode.
+pub const SECURE_INPUT_LONG: Duration = Duration::from_millis(1_500);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecureInputState {
+    Begin,
+    End,
+    /// A ⌥ press reached the focused app instead of a shortcut.
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapDisabledReason {
+    /// Spaceman's main thread held an event for too long (about a second).
+    Timeout,
+    UserInput,
+}
+
+impl TapDisabledReason {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "event_tap_timeout",
+            Self::UserInput => "event_tap_disabled_by_input",
+        }
+    }
 }
 
 /// A hand move this soon after Spaceman placed a window corrects that placement.
@@ -327,6 +376,12 @@ pub struct AnomalyTracker {
 }
 
 impl AnomalyTracker {
+    /// Drops unsettled pending anomalies so a brief transient before display sleep
+    /// or screen lock cannot bridge the lock period and fire immediately on unlock.
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
     pub fn update(&mut self, now: Instant, current: Vec<Anomaly>) -> Vec<JournalEvent> {
         let mut events = Vec::new();
         let mut present = BTreeMap::new();
@@ -356,7 +411,9 @@ impl AnomalyTracker {
             events.push(JournalEvent::Anomaly {
                 state: AnomalyState::Begin,
                 anomaly: anomaly.clone(),
-                duration_ms: None,
+                // How long the disagreement had already persisted before it was journaled,
+                // so a still-open anomaly reports the same duration as a finished one.
+                duration_ms: Some(duration_ms(now.saturating_duration_since(first_seen))),
             });
             self.active.insert(key, (anomaly, first_seen));
         }
@@ -375,8 +432,15 @@ pub fn unix_millis() -> u64 {
 
 /// Append one line to the journal at `path`, rotating it to `rotated` first
 /// when it has outgrown [`MAX_JOURNAL_BYTES`]. Files are owner-only.
+///
+/// The worker and the main thread both append; one at a time, so a rotation never renames a
+/// file another append just created.
 pub fn append(path: &Path, rotated: &Path, line: &JournalLine) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    static APPENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _appending = APPENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create journal directory: {error}"))?;
@@ -384,6 +448,8 @@ pub fn append(path: &Path, rotated: &Path, line: &JournalLine) -> Result<(), Str
     if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > MAX_JOURNAL_BYTES) {
         std::fs::rename(path, rotated)
             .map_err(|error| format!("failed to rotate journal: {error}"))?;
+        std::fs::set_permissions(rotated, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("failed to secure rotated journal: {error}"))?;
     }
     let mut bytes =
         serde_json::to_vec(line).map_err(|error| format!("failed to encode journal: {error}"))?;
@@ -393,7 +459,10 @@ pub fn append(path: &Path, rotated: &Path, line: &JournalLine) -> Result<(), Str
         .append(true)
         .mode(0o600)
         .open(path)
-        .and_then(|mut file| file.write_all(&bytes))
+        .and_then(|mut file| {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.write_all(&bytes)
+        })
         .map_err(|error| format!("failed to write journal: {error}"))
 }
 
@@ -429,6 +498,52 @@ pub fn read(paths: &[impl AsRef<Path>]) -> Result<(Vec<JournalLine>, usize), Str
         }
     }
     Ok((lines, skipped))
+}
+
+/// Reads complete `\n`-terminated journal lines from `path` starting at byte
+/// `offset`, returning parsed lines, skipped malformed lines, and the updated
+/// byte offset (leaving any trailing incomplete line for the next read).
+pub fn read_from(path: &Path, offset: u64) -> Result<(Vec<JournalLine>, usize, u64), String> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), 0, 0));
+        }
+        Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
+    };
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| format!("failed to seek {}: {error}", path.display()))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut consumed = offset;
+    let mut lines = Vec::new();
+    let mut skipped = 0;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let bytes = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|error| format!("failed to read journal: {error}"))?;
+        if bytes == 0 {
+            break;
+        }
+        if !buf.ends_with(b"\n") {
+            // Incomplete line still being written; retry from its start next poll.
+            break;
+        }
+        consumed += bytes as u64;
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            skipped += 1;
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<JournalLine>(text) {
+            Ok(line) => lines.push(line),
+            Err(_) => skipped += 1,
+        }
+    }
+    Ok((lines, skipped, consumed))
 }
 
 #[cfg(test)]

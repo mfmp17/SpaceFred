@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use spaceman::{
     WorkspaceId,
-    config::{HudPosition, HudStyle, MouseFollowsFocus, UpdateChannel},
+    config::{LabFeature, LabsConfig},
 };
 use toml_edit::{
     Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value, value,
@@ -19,6 +19,8 @@ const EMPTY: &str = "# SpaceFred configuration.\nversion = 1\n";
 pub enum Place {
     Workspace(WorkspaceId),
     Float,
+    /// Floating, and shown on every workspace.
+    Pin,
     /// Tiled even when the window looks like a dialog.
     Tile,
     /// Never tiled, moved or parked.
@@ -31,13 +33,93 @@ pub struct Rule {
     pub index: usize,
     pub bundle_id: Option<String>,
     pub title: Option<String>,
+    /// A case-insensitive title substring the rule requires, as written in config.toml.
+    pub title_contains: Option<String>,
     pub place: Place,
 }
+
+impl Rule {
+    /// Whether the rule covers every window of its app rather than only some titles.
+    pub fn app_wide(&self) -> bool {
+        self.title.is_none() && self.title_contains.is_none()
+    }
+
+    /// The title filter as written, exact or substring, for display.
+    pub fn title_filter(&self) -> Option<&str> {
+        self.title.as_deref().or(self.title_contains.as_deref())
+    }
+}
+
+mod cached_doc {
+    use std::ops::{Deref, DerefMut};
+    use std::sync::Mutex;
+
+    use spaceman::shortcuts::Shortcuts;
+    use toml_edit::DocumentMut;
+
+    pub(super) struct CachedDoc {
+        doc: DocumentMut,
+        shortcuts: Mutex<Option<Shortcuts>>,
+    }
+
+    impl Clone for CachedDoc {
+        fn clone(&self) -> Self {
+            let cached = self.shortcuts.lock().ok().and_then(|guard| guard.clone());
+            Self {
+                doc: self.doc.clone(),
+                shortcuts: Mutex::new(cached),
+            }
+        }
+    }
+
+    impl CachedDoc {
+        pub(super) fn new(doc: DocumentMut, shortcuts: Option<Shortcuts>) -> Self {
+            Self {
+                doc,
+                shortcuts: Mutex::new(shortcuts),
+            }
+        }
+
+        pub(super) fn shortcuts(&self) -> Shortcuts {
+            if let Ok(guard) = self.shortcuts.lock()
+                && let Some(cached) = guard.as_ref()
+            {
+                return cached.clone();
+            }
+            let parsed = spaceman::config::Config::parse(&self.doc.to_string())
+                .map(|config| config.shortcuts().clone())
+                .unwrap_or_default();
+            if let Ok(mut guard) = self.shortcuts.lock() {
+                *guard = Some(parsed.clone());
+            }
+            parsed
+        }
+    }
+
+    impl Deref for CachedDoc {
+        type Target = DocumentMut;
+
+        fn deref(&self) -> &DocumentMut {
+            &self.doc
+        }
+    }
+
+    impl DerefMut for CachedDoc {
+        fn deref_mut(&mut self) -> &mut DocumentMut {
+            if let Ok(mut guard) = self.shortcuts.lock() {
+                *guard = None;
+            }
+            &mut self.doc
+        }
+    }
+}
+
+use cached_doc::CachedDoc;
 
 #[derive(Clone)]
 pub struct Doc {
     path: Option<PathBuf>,
-    doc: DocumentMut,
+    doc: CachedDoc,
     /// Why the file couldn't be read, while it can't; saving is refused until it can.
     pub error: Option<String>,
     /// True when an external config change arrived while a drag deferred reloading.
@@ -65,12 +147,18 @@ impl Doc {
 
     pub fn parse(source: &str) -> Doc {
         match source.parse::<DocumentMut>() {
-            Ok(doc) => Doc {
-                path: None,
-                doc,
-                error: spaceman::config::Config::parse(source).err(),
-                pending_reload: false,
-            },
+            Ok(doc) => {
+                let (shortcuts, error) = match spaceman::config::Config::parse(source) {
+                    Ok(config) => (Some(config.shortcuts().clone()), None),
+                    Err(error) => (Some(spaceman::shortcuts::Shortcuts::default()), Some(error)),
+                };
+                Doc {
+                    path: None,
+                    doc: CachedDoc::new(doc, shortcuts),
+                    error,
+                    pending_reload: false,
+                }
+            }
             Err(error) => Doc::broken(None, error.to_string()),
         }
     }
@@ -78,7 +166,10 @@ impl Doc {
     fn broken(path: Option<PathBuf>, error: String) -> Doc {
         Doc {
             path,
-            doc: DocumentMut::new(),
+            doc: CachedDoc::new(
+                DocumentMut::new(),
+                Some(spaceman::shortcuts::Shortcuts::default()),
+            ),
             error: Some(error),
             pending_reload: false,
         }
@@ -90,6 +181,22 @@ impl Doc {
 
     pub fn reload_pending(&self) -> bool {
         self.pending_reload
+    }
+
+    /// The `[labs]` switches as this document sets them.
+    pub fn labs(&self) -> LabsConfig {
+        LabsConfig::from_fn(|feature| self.lab(feature))
+    }
+
+    /// Whether `feature`'s switch is on, read straight from the edited file so a toggle shows
+    /// in Settings without waiting for a reload.
+    pub fn lab(&self, feature: LabFeature) -> bool {
+        self.doc
+            .get("labs")
+            .and_then(Item::as_table_like)
+            .and_then(|labs| labs.get(feature.key()))
+            .and_then(Item::as_bool)
+            .unwrap_or(false)
     }
 
     /// Reloads from this document's path (or the active config path if unset).
@@ -160,6 +267,7 @@ impl Doc {
         let same_rule = |rule: &Rule| {
             rule.bundle_id == expected.bundle_id
                 && rule.title == expected.title
+                && rule.title_contains == expected.title_contains
                 && rule.place == expected.place
         };
         if rules.get(expected.index).is_some_and(same_rule) {
@@ -188,7 +296,13 @@ impl Doc {
     pub fn app_place(&self, bundle_id: &str) -> Option<Place> {
         self.rules()
             .into_iter()
-            .find(|rule| rule.title.is_none() && rule.bundle_id.as_deref() == Some(bundle_id))
+            .find(|rule| {
+                rule.app_wide()
+                    && rule
+                        .bundle_id
+                        .as_deref()
+                        .is_some_and(|id| spaceman::config::same_bundle_id(id, bundle_id))
+            })
             .map(|rule| rule.place)
     }
 
@@ -197,285 +311,19 @@ impl Doc {
         let existing = self
             .rules()
             .into_iter()
-            .find(|rule| rule.title.is_none() && rule.bundle_id.as_deref() == Some(bundle_id))
+            .find(|rule| {
+                rule.app_wide()
+                    && rule
+                        .bundle_id
+                        .as_deref()
+                        .is_some_and(|id| spaceman::config::same_bundle_id(id, bundle_id))
+            })
             .map(|rule| rule.index);
         match (existing, place) {
             (Some(index), Some(place)) => self.place(index, place),
             (Some(index), None) => self.remove(index),
             (None, Some(place)) => self.add(bundle_id, place),
             (None, None) => {}
-        }
-    }
-
-    /// Whether the Workspace HUD overlay is enabled in `[settings]` (defaults to `true`).
-    pub fn hud(&self) -> bool {
-        self.doc
-            .get("settings")
-            .and_then(Item::as_table_like)
-            .and_then(|table| table.get("hud"))
-            .and_then(Item::as_bool)
-            .unwrap_or(true)
-    }
-
-    pub fn set_hud(&mut self, enabled: bool) {
-        self.set_setting("hud", (!enabled).then(|| value(false)));
-    }
-
-    /// How the Workspace HUD draws its row, from `settings.hud_style` (defaults to icons).
-    pub fn hud_style(&self) -> HudStyle {
-        self.doc
-            .get("settings")
-            .and_then(Item::as_table_like)
-            .and_then(|table| table.get("hud_style"))
-            .and_then(Item::as_str)
-            .and_then(HudStyle::parse)
-            .unwrap_or_default()
-    }
-
-    pub fn set_hud_style(&mut self, style: HudStyle) {
-        self.set_setting(
-            "hud_style",
-            (style != HudStyle::default()).then(|| value(style.as_str())),
-        );
-    }
-
-    /// Where the Workspace HUD capsule sits, from `settings.hud_position` (defaults to the
-    /// bottom of each display).
-    pub fn hud_position(&self) -> HudPosition {
-        self.doc
-            .get("settings")
-            .and_then(Item::as_table_like)
-            .and_then(|table| table.get("hud_position"))
-            .and_then(Item::as_str)
-            .and_then(HudPosition::parse)
-            .unwrap_or_default()
-    }
-
-    pub fn set_hud_position(&mut self, position: HudPosition) {
-        self.set_setting(
-            "hud_position",
-            (position != HudPosition::default()).then(|| value(position.as_str())),
-        );
-    }
-
-    /// The release channel the updater follows, from `settings.update_channel` (defaults to
-    /// stable).
-    pub fn update_channel(&self) -> UpdateChannel {
-        self.doc
-            .get("settings")
-            .and_then(Item::as_table_like)
-            .and_then(|table| table.get("update_channel"))
-            .and_then(Item::as_str)
-            .and_then(UpdateChannel::parse)
-            .unwrap_or_default()
-    }
-
-    pub fn set_update_channel(&mut self, channel: UpdateChannel) {
-        self.set_setting(
-            "update_channel",
-            (channel != UpdateChannel::default()).then(|| value(channel.as_str())),
-        );
-    }
-
-    /// Whether Spaceman moves the pointer on explicit focus changes, from
-    /// `settings.mouse_follows_focus` (defaults to off).
-    pub fn mouse_follows_focus(&self) -> MouseFollowsFocus {
-        self.doc
-            .get("settings")
-            .and_then(Item::as_table_like)
-            .and_then(|table| table.get("mouse_follows_focus"))
-            .and_then(Item::as_str)
-            .and_then(MouseFollowsFocus::parse)
-            .unwrap_or_default()
-    }
-
-    pub fn set_mouse_follows_focus(&mut self, mode: MouseFollowsFocus) {
-        self.set_setting(
-            "mouse_follows_focus",
-            (mode != MouseFollowsFocus::default()).then(|| value(mode.as_str())),
-        );
-    }
-
-    /// Sets `key` in `[settings]`, or removes it (and an emptied table) for `None`, the default.
-    fn set_setting(&mut self, key: &str, item: Option<Item>) {
-        let Some(item) = item else {
-            let empty = if let Some(table) = self
-                .doc
-                .get_mut("settings")
-                .and_then(Item::as_table_like_mut)
-            {
-                table.remove(key);
-                table.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                self.remove_table("settings");
-            }
-            return;
-        };
-        let entry = self
-            .doc
-            .entry("settings")
-            .or_insert_with(|| Item::Table(Table::new()));
-        if !entry.is_table_like() {
-            *entry = Item::Table(Table::new());
-        }
-        if let Some(table) = entry.as_table_like_mut() {
-            set_table_item(table, key, item);
-        }
-    }
-
-    /// The display a workspace asks for in `[[workspaces]]` or `workspaces = [...]`, if it names one.
-    pub fn monitor(&self, workspace: WorkspaceId) -> Option<String> {
-        match self.doc.get("workspaces")? {
-            Item::ArrayOfTables(tables) => tables
-                .iter()
-                .find(|table| table_workspace(*table) == Some(workspace))
-                .and_then(|table| string(table, "monitor")),
-            Item::Value(Value::Array(entries)) => entries
-                .iter()
-                .filter_map(Value::as_inline_table)
-                .find(|table| table_workspace(*table) == Some(workspace))
-                .and_then(|table| string(table, "monitor")),
-            _ => None,
-        }
-    }
-
-    /// Named workspaces (`A`–`Z`) enabled by `[[rules]]` or `[[workspaces]]` in this file.
-    pub fn named_workspaces(&self) -> Vec<WorkspaceId> {
-        self.workspaces_with_referenced(std::iter::empty())
-            .into_iter()
-            .filter(|workspace| workspace.letter().is_some())
-            .collect()
-    }
-
-    /// `defaults`, followed by any other workspaces referenced in `[[rules]]` or `[[workspaces]]`.
-    pub fn workspaces_with_referenced(
-        &self,
-        defaults: impl IntoIterator<Item = WorkspaceId>,
-    ) -> Vec<WorkspaceId> {
-        let mut out: Vec<WorkspaceId> = defaults.into_iter().collect();
-        let mut extra: Vec<WorkspaceId> = self
-            .rules()
-            .into_iter()
-            .filter_map(|rule| match rule.place {
-                Place::Workspace(workspace) => Some(workspace),
-                Place::Float | Place::Tile | Place::Ignore => None,
-            })
-            .chain(WorkspaceId::all().filter(|workspace| self.monitor(*workspace).is_some()))
-            .collect();
-        extra.sort();
-        for workspace in extra {
-            if !out.contains(&workspace) {
-                out.push(workspace);
-            }
-        }
-        out
-    }
-
-    fn has_workspace_route(&self, workspace: WorkspaceId) -> bool {
-        self.rules()
-            .into_iter()
-            .any(|rule| rule.place == Place::Workspace(workspace))
-    }
-
-    /// Sets the display a workspace asks for; `None` clears the override back to the default,
-    /// retaining a solely declared named workspace on `"main"` so it stays enabled.
-    pub fn set_monitor(&mut self, workspace: WorkspaceId, monitor: Option<&str>) {
-        let keep_named = workspace.letter().is_some() && !self.has_workspace_route(workspace);
-        if let Some(Item::Value(Value::Array(entries))) = self.doc.get_mut("workspaces") {
-            let found = entries.iter().position(|item| {
-                item.as_inline_table()
-                    .and_then(|table| table_workspace(table))
-                    == Some(workspace)
-            });
-            let remove_index = match (found, monitor) {
-                (Some(index), Some(monitor)) => {
-                    if let Some(table) = entries.get_mut(index).and_then(Value::as_inline_table_mut)
-                    {
-                        table.insert("monitor", Value::from(monitor));
-                    }
-                    None
-                }
-                (Some(index), None) if keep_named => {
-                    if let Some(table) = entries.get_mut(index).and_then(Value::as_inline_table_mut)
-                    {
-                        table.insert("monitor", Value::from("main"));
-                    }
-                    None
-                }
-                (Some(index), None) => Some(index),
-                (None, Some(monitor)) => {
-                    let mut table = InlineTable::new();
-                    TableLike::insert(&mut table, "workspace", workspace_value(workspace));
-                    table.insert("monitor", Value::from(monitor));
-                    push_inline_table(entries, table);
-                    None
-                }
-                (None, None) => None,
-            };
-            if let Some(index) = remove_index {
-                self.remove_entry("workspaces", index);
-            } else if let Some(Item::Value(Value::Array(entries))) = self.doc.get("workspaces")
-                && entries.is_empty()
-            {
-                self.doc.remove("workspaces");
-            }
-            return;
-        }
-        if monitor.is_none()
-            && !self
-                .doc
-                .get("workspaces")
-                .is_some_and(Item::is_array_of_tables)
-        {
-            return;
-        }
-        if !self
-            .doc
-            .get("workspaces")
-            .is_some_and(Item::is_array_of_tables)
-        {
-            self.doc.remove("workspaces");
-            self.doc
-                .insert("workspaces", Item::ArrayOfTables(ArrayOfTables::new()));
-        }
-        let Some(Item::ArrayOfTables(tables)) = self.doc.get_mut("workspaces") else {
-            return;
-        };
-        let found = tables
-            .iter()
-            .position(|table| table_workspace(table) == Some(workspace));
-        let remove_index = match (found, monitor) {
-            (Some(index), Some(monitor)) => {
-                if let Some(table) = tables.get_mut(index) {
-                    set_table_item(table, "monitor", value(monitor));
-                }
-                None
-            }
-            (Some(index), None) if keep_named => {
-                if let Some(table) = tables.get_mut(index) {
-                    set_table_item(table, "monitor", value("main"));
-                }
-                None
-            }
-            (Some(index), None) => Some(index),
-            (None, Some(monitor)) => {
-                let mut table = Table::new();
-                table.insert("workspace", workspace_value(workspace));
-                table.insert("monitor", value(monitor));
-                tables.push(table);
-                None
-            }
-            (None, None) => None,
-        };
-        if let Some(index) = remove_index {
-            self.remove_entry("workspaces", index);
-        } else if let Some(Item::ArrayOfTables(tables)) = self.doc.get("workspaces")
-            && tables.is_empty()
-        {
-            self.doc.remove("workspaces");
         }
     }
 
@@ -571,6 +419,7 @@ impl Doc {
 fn read_rule(index: usize, table: &dyn TableLike) -> Option<Rule> {
     let place = match table.get("action").and_then(Item::as_str)? {
         "float" => Place::Float,
+        "pin" => Place::Pin,
         "tile" => Place::Tile,
         "ignore" => Place::Ignore,
         "route" => Place::Workspace(workspace(table.get("workspace")?)?),
@@ -580,6 +429,7 @@ fn read_rule(index: usize, table: &dyn TableLike) -> Option<Rule> {
         index,
         bundle_id: string(table, "bundle_id"),
         title: string(table, "title"),
+        title_contains: string(table, "title_contains"),
         place,
     })
 }
@@ -644,23 +494,29 @@ fn set_place(table: &mut dyn TableLike, place: Place) {
             set_table_item(table, "action", value("route"));
             set_table_item(table, "workspace", workspace_value(workspace));
         }
-        Place::Float | Place::Tile | Place::Ignore => {
+        Place::Float | Place::Pin | Place::Tile | Place::Ignore => {
             let action = match place {
                 Place::Float => "float",
+                Place::Pin => "pin",
                 Place::Tile => "tile",
                 _ => "ignore",
             };
             set_table_item(table, "action", value(action));
             table.remove("workspace");
+            // `windows` belongs to route rules only; the parser rejects it anywhere else.
+            table.remove("windows");
         }
     }
 }
 
 mod comments;
+mod filters;
+mod settings;
 mod shortcuts;
 mod spacing;
 #[cfg(test)]
 mod tests;
+mod workspaces;
 
 /// Updates an existing key in place so its key comment decor and value
 /// spacing/trailing comments are preserved across Settings edits.

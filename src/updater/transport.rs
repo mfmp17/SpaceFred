@@ -162,6 +162,14 @@ pub(super) fn download(
         .next()
         .filter(|name| valid_file_name(name))
         .ok_or("the update file name is not usable")?;
+    // `parse_manifest` already refuses these; never trust a `Target` built elsewhere.
+    if target.size > super::protocol::MAX_TARGET_SIZE {
+        return Err(format!(
+            "the update declares {} bytes, over the {} byte limit",
+            target.size,
+            super::protocol::MAX_TARGET_SIZE
+        ));
+    }
     let folder = directory.join(&target.sha256);
     let file = folder.join(name);
     if file.is_file() && verify(&file, target).is_ok() {
@@ -382,6 +390,26 @@ mod tests {
         target.size = 3;
         target.sha256 = "a".repeat(64);
         assert!(verify(&path, &target).is_err());
+        drop(fs::remove_dir_all(directory));
+    }
+
+    #[test]
+    fn an_oversized_target_is_refused_before_any_request_or_file() {
+        let directory = temporary("oversized");
+        let target = Target {
+            url: "files/x/Spaceman.zip".into(),
+            size: super::super::protocol::MAX_TARGET_SIZE + 1,
+            sha256: "a".repeat(64),
+        };
+        let error = download(
+            "https://invalid.invalid/Spaceman.zip",
+            "spaceman/dev/0.0.0-dev-1",
+            &target,
+            &directory,
+        )
+        .unwrap_err();
+        assert!(error.contains("limit"), "{error}");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
         drop(fs::remove_dir_all(directory));
     }
 

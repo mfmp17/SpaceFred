@@ -3,9 +3,14 @@ use std::collections::{BTreeMap, HashMap};
 use crate::{Rect, WorkspaceId};
 
 use super::{
-    AnomalyKind, AnomalyState, ArrangedWindow, Arrangement, CORRECTION_WINDOW, JournalEvent,
-    JournalLine, PlacementSource, WindowChange, WindowRole,
+    ANOMALY_SETTLE, AnomalyKind, AnomalyState, ArrangedWindow, Arrangement, CORRECTION_WINDOW,
+    JournalEvent, JournalLine, PlacementSource, SecureInputState, TapDisabledReason, WindowChange,
+    WindowRole,
 };
+
+mod input;
+
+pub use input::LiveInput;
 
 /// One anomaly kind's begin count, time spent, and the apps it touched.
 #[derive(Debug, Default)]
@@ -35,8 +40,19 @@ pub struct Summary<'a> {
     /// When the arrangement was marked wrong (a snapshot was saved by hand).
     pub marked: Vec<u64>,
     pub anomalies: BTreeMap<AnomalyKind, KindSummary>,
+    /// ⌥ presses Secure Input swallowed (once per episode), by the app macOS named.
+    pub secure_input_blocked: BTreeMap<String, usize>,
+    /// Secure Input episodes held for [`super::SECURE_INPUT_LONG`] or longer, by app.
+    pub secure_input_held: KindSummary,
+    /// Times macOS turned the keyboard tap off.
+    pub tap_disabled: BTreeMap<TapDisabledReason, usize>,
     /// The arrangement rebuilt from the last snapshot and the diffs after it.
     pub arrangement: Option<Arrangement>,
+}
+
+/// The settle window in milliseconds, the least a journaled anomaly has already persisted.
+fn settle_ms() -> u64 {
+    u64::try_from(ANOMALY_SETTLE.as_millis()).unwrap_or(u64::MAX)
 }
 
 impl<'a> Summary<'a> {
@@ -44,6 +60,7 @@ impl<'a> Summary<'a> {
     pub fn new(lines: &'a [JournalLine], since_ms: u64, now_ms: u64) -> Self {
         let mut summary = Self::default();
         let mut open: HashMap<(AnomalyKind, u32), u64> = HashMap::new();
+        let mut secure_input_since = None;
         for line in lines {
             if line.t < since_ms {
                 apply_arrangement(&mut summary.arrangement, &line.event);
@@ -53,11 +70,26 @@ impl<'a> Summary<'a> {
             match &line.event {
                 JournalEvent::Start { .. } => {
                     open.clear();
+                    secure_input_since = None;
                     summary.starts.push(line);
                 }
                 JournalEvent::Stop => {
                     open.clear();
+                    secure_input_since = None;
                     summary.stops += 1;
+                }
+                JournalEvent::SecureInput {
+                    state,
+                    app,
+                    duration_ms,
+                    ..
+                } => input::count_secure_input(
+                    &mut summary,
+                    &mut secure_input_since,
+                    (line.t, *state, app.as_deref(), *duration_ms),
+                ),
+                JournalEvent::EventTapDisabled { reason } => {
+                    *summary.tap_disabled.entry(*reason).or_default() += 1;
                 }
                 JournalEvent::Restore { failed, .. } => {
                     summary.restores.push(line);
@@ -91,7 +123,11 @@ impl<'a> Summary<'a> {
                             let kind = summary.anomalies.entry(anomaly.kind).or_default();
                             kind.count += 1;
                             *kind.bundles.entry(anomaly.bundle_id.clone()).or_default() += 1;
-                            open.insert(key, line.t);
+                            // A begin is journaled only after the settle window, and records how
+                            // long the disagreement had already persisted. Older journals wrote
+                            // no value: assume the minimum settle window.
+                            let settled = duration_ms.unwrap_or_else(settle_ms);
+                            open.insert(key, line.t.saturating_sub(settled));
                         }
                         AnomalyState::End => {
                             if open.remove(&key).is_some() {
@@ -114,6 +150,11 @@ impl<'a> Summary<'a> {
             let kind = summary.anomalies.entry(*kind).or_default();
             kind.open += 1;
             kind.longest_ms = kind.longest_ms.max(now_ms.saturating_sub(*began));
+        }
+        if let Some(began) = secure_input_since {
+            let held = &mut summary.secure_input_held;
+            held.open += 1;
+            held.longest_ms = held.longest_ms.max(now_ms.saturating_sub(began));
         }
         summary
     }
@@ -154,12 +195,35 @@ impl<'a> Summary<'a> {
 /// Human-readable summary of journal lines at or after `since_ms`.
 #[must_use]
 pub fn summarize(lines: &[JournalLine], since_ms: u64, now_ms: u64, skipped: usize) -> String {
+    summarize_inner(lines, since_ms, now_ms, skipped, None)
+}
+
+/// [`summarize`], with the live Secure Input and shortcut state read where `doctor` runs.
+#[must_use]
+pub fn summarize_with_input(
+    lines: &[JournalLine],
+    since_ms: u64,
+    now_ms: u64,
+    skipped: usize,
+    live: &LiveInput,
+) -> String {
+    summarize_inner(lines, since_ms, now_ms, skipped, Some(live))
+}
+
+fn summarize_inner(
+    lines: &[JournalLine],
+    since_ms: u64,
+    now_ms: u64,
+    skipped: usize,
+    live: Option<&LiveInput>,
+) -> String {
     let summary = Summary::new(lines, since_ms, now_ms);
     let (Some(first), Some(last)) = (summary.lines.first(), summary.lines.last()) else {
         let mut out = "No journal events in this period.".to_owned();
         if skipped > 0 {
             out.push_str(&format!(" ({skipped} unreadable lines skipped)"));
         }
+        input::append_section(&mut out, &summary, live);
         if let Some(arrangement) = &summary.arrangement {
             out.push('\n');
             append_arrangement(&mut out, arrangement);
@@ -290,6 +354,8 @@ pub fn summarize(lines: &[JournalLine], since_ms: u64, now_ms: u64, skipped: usi
         ));
     }
 
+    input::append_section(&mut out, &summary, live);
+
     if let Some(arrangement) = &summary.arrangement {
         append_arrangement(&mut out, arrangement);
     }
@@ -324,7 +390,7 @@ fn append_arrangement(out: &mut String, arrangement: &Arrangement) {
 }
 
 /// The four most frequent bundles, most frequent first: `a (3), b (1)`.
-fn top_bundles<'a>(bundles: impl Iterator<Item = (&'a str, usize)>) -> String {
+pub(super) fn top_bundles<'a>(bundles: impl Iterator<Item = (&'a str, usize)>) -> String {
     let mut bundles: Vec<_> = bundles.collect();
     bundles.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
     bundles

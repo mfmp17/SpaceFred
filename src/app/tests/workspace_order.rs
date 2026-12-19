@@ -1,4 +1,4 @@
-//! `settings.workspace_order`: `listed_workspaces` (the HUD row, the menu bar list and
+//! `settings.workspace_order`: `listed_workspaces` (the HUD row and
 //! three-finger swipes) gives the configured workspaces first, then the rest in default order.
 
 use super::*;
@@ -93,7 +93,13 @@ fn swipes_step_through_workspaces_in_the_configured_order() {
     let mut runtime = keyboard_row(r#"workspace_order = [1, "Q", "W", "E"]"#);
     let mut swipe = |swipe| {
         runtime
-            .swipe(swipe, (500, 400), outputs(), &AtomicBool::new(false))
+            .swipe(
+                swipe,
+                Fingers::Three,
+                (500, 400),
+                outputs(),
+                &AtomicBool::new(false),
+            )
             .unwrap()
             .active[0]
     };
@@ -117,5 +123,117 @@ fn a_config_reload_applies_and_clears_the_order() {
     assert_eq!(
         listed(&runtime),
         [WorkspaceId::ONE, named('E'), named('Q'), named('W')]
+    );
+}
+
+#[test]
+fn trackpad_swipe_off_stops_swipes_directly_and_reloads_live() {
+    let off = "trackpad_swipe = false";
+    let swipe = |runtime: &mut WorkspaceRuntime<FakeBackend>, swipe| {
+        runtime
+            .swipe(
+                swipe,
+                Fingers::Three,
+                (500, 400),
+                outputs(),
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+            .active[0]
+    };
+
+    // Off stops the swipe in either direction without needing any Lab switch.
+    let mut runtime = keyboard_row(off);
+    assert_eq!(swipe(&mut runtime, Swipe::Left), WorkspaceId::ONE);
+    assert_eq!(swipe(&mut runtime, Swipe::Right), WorkspaceId::ONE);
+
+    // Back on (or unset) after a reload, swipes step through workspaces again.
+    runtime.replace_config(config(""));
+    assert_eq!(swipe(&mut runtime, Swipe::Left), named('E'));
+    assert_eq!(swipe(&mut runtime, Swipe::Right), WorkspaceId::ONE);
+}
+
+#[test]
+fn trackpad_swipe_fingers_moves_the_swipe_to_four_fingers_and_reloads_live() {
+    let four = "trackpad_swipe_fingers = 4";
+    let swipe = |runtime: &mut WorkspaceRuntime<FakeBackend>, fingers| {
+        runtime
+            .swipe(
+                Swipe::Left,
+                fingers,
+                (500, 400),
+                outputs(),
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+            .active[0]
+    };
+
+    // By default, four-finger swipes stay with macOS.
+    let mut runtime = keyboard_row("");
+    assert_eq!(swipe(&mut runtime, Fingers::Four), WorkspaceId::ONE);
+
+    // Set to 4, four fingers step and three are left to macOS.
+    runtime.replace_config(config(four));
+    assert_eq!(swipe(&mut runtime, Fingers::Three), WorkspaceId::ONE);
+    assert_eq!(swipe(&mut runtime, Fingers::Four), named('E'));
+
+    // Back to default (3) after a reload, three fingers step once more.
+    runtime.replace_config(config(""));
+    assert_eq!(swipe(&mut runtime, Fingers::Three), named('Q'));
+}
+
+#[test]
+fn menu_workspaces_includes_first_empty_in_configured_order_without_changing_hud() {
+    // P is disabled and skipped; 4 is the first empty enabled workspace in configured order.
+    let mut runtime = keyboard_row(r#"workspace_order = ["P", "Q", 4, "W", "E"]"#);
+
+    assert_eq!(
+        runtime.menu_workspaces("main-id", Some(WorkspaceId::ONE), &outputs()),
+        [
+            named('Q'),
+            WorkspaceId::FOUR,
+            named('W'),
+            named('E'),
+            WorkspaceId::ONE,
+        ]
+    );
+    // HUD and swipe ordering remain strictly occupied + visible.
+    assert_eq!(
+        listed(&runtime),
+        [named('Q'), named('W'), named('E'), WorkspaceId::ONE]
+    );
+
+    // Switching onto that empty workspace keeps it in place without adding a second empty row.
+    runtime.workspaces.switch(WorkspaceId::FOUR);
+    assert_eq!(
+        runtime.menu_workspaces("main-id", Some(WorkspaceId::FOUR), &outputs()),
+        [
+            named('Q'),
+            WorkspaceId::FOUR,
+            named('W'),
+            named('E'),
+            WorkspaceId::ONE,
+        ]
+    );
+
+    // Filling every remaining workspace on Main leaves no empty row to append.
+    for (id, ws) in [
+        (20, WorkspaceId::TWO),
+        (21, WorkspaceId::THREE),
+        (22, WorkspaceId::FOUR),
+        (23, WorkspaceId::new(5).unwrap()),
+    ] {
+        let win = window(id);
+        runtime.backend.frames.insert(win.clone(), frame(50));
+        bind(&mut runtime, ws, &win);
+    }
+    assert_eq!(
+        runtime
+            .menu_workspaces("main-id", Some(WorkspaceId::ONE), &outputs())
+            .into_iter()
+            .filter(|ws| runtime.workspaces.windows(*ws).is_empty())
+            .count(),
+        0
     );
 }

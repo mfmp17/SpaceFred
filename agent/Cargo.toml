@@ -1,6 +1,6 @@
 [package]
 name = "spaceman-agent"
-version = "0.3.3"
+version = "0.3.11"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -9,11 +9,11 @@ publish = false
 
 [dependencies]
 spaceman = { path = ".." }
-procwatch = { git = "https://github.com/anomalyco/rune", rev = "1de0710548e53bb4aa6ef05cd4ca2c69b8fa8323" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "1de0710548e53bb4aa6ef05cd4ca2c69b8fa8323" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "1de0710548e53bb4aa6ef05cd4ca2c69b8fa8323" }
-rune-mac = { git = "https://github.com/anomalyco/rune", rev = "1de0710548e53bb4aa6ef05cd4ca2c69b8fa8323" }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "1de0710548e53bb4aa6ef05cd4ca2c69b8fa8323" }
+procwatch = { git = "https://github.com/anomalyco/rune", rev = "bb2342cda0d0faa8460d80d8beca6ba72fbebdee" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "bb2342cda0d0faa8460d80d8beca6ba72fbebdee" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "bb2342cda0d0faa8460d80d8beca6ba72fbebdee" }
+rune-mac = { git = "https://github.com/anomalyco/rune", rev = "bb2342cda0d0faa8460d80d8beca6ba72fbebdee" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "bb2342cda0d0faa8460d80d8beca6ba72fbebdee" }
 toml_edit = "0.23"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -33,19 +33,28 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
   "NSImageRep",
   "NSResponder",
   "NSRunningApplication",
+  "NSSound",
   "NSWindow",
   "NSWorkspace",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+  "std",
+  "CFRunLoop",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "std",
   "block2",
   "NSArray",
+  "NSBundle",
+  "NSDate",
   "NSFileManager",
   "NSGeometry",
+  "NSProcessInfo",
   "NSRunLoop",
   "NSString",
   "NSTimer",
   "NSURL",
+  "NSUserDefaults",
 ] }
 
 [lints]

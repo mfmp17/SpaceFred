@@ -32,6 +32,7 @@ while true; do
       && echo "$(date '+%H:%M:%S') built ${head:0:7}; installing once idle for ${IDLE}s" \
       && scripts/install-app.sh --bundle "$bundle" --wait-idle "$IDLE" >/dev/null; then
       echo "$head" > "$STAMP"
+      rm -f "$STAMP.failed"
       echo "$(date '+%H:%M:%S') installed ${head:0:7}"
     else
       echo "$(date '+%H:%M:%S') build or install of ${head:0:7} failed; retrying on the next push"

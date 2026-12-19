@@ -4,60 +4,29 @@ use super::*;
 
 mod actions;
 mod automatic;
+mod builtin_display;
+mod command_tab;
 mod controls;
 mod dispatch;
-mod hotkey_health;
+mod exit;
+mod hover;
+mod input;
 mod live_shortcuts;
 mod probe;
+mod publish;
+mod restart;
+mod scrub;
+pub(in crate::app) mod setup;
+mod status_text;
+mod swipes;
+mod window_overlay;
 
-pub(super) use dispatch::WorkerDispatch;
-
-/// Whether automatic tiling may start without the user asking for it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum TilingStart {
-    /// Start now: Accessibility is granted and nothing is holding tiling.
-    Now,
-    /// Hold: the first-run setup tour is still open.
-    AfterSetup,
-}
-
-/// Automatic tiling's first start, held while a first-run setup tour is open.
-///
-/// The tour grants Accessibility while the user is still reading it, and the
-/// grant is noticed on the next tick. Starting tiling then rearranges every
-/// window behind the setup window, so the tour finishes first.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct TilingStartup {
-    setup_tour_open: bool,
-}
-
-impl TilingStartup {
-    pub(super) const fn new(setup_tour_open: bool) -> Self {
-        Self { setup_tour_open }
-    }
-
-    /// Accessibility became available, or the loop noticed it now.
-    pub(super) fn accessibility_granted(&mut self) -> TilingStart {
-        if self.setup_tour_open {
-            TilingStart::AfterSetup
-        } else {
-            TilingStart::Now
-        }
-    }
-
-    /// Whether a first-run tour still holds tiling.
-    pub(super) const fn held(&self) -> bool {
-        self.setup_tour_open
-    }
-
-    /// The first-run tour finished, was dismissed, or the user asked for tiling
-    /// directly. A manual re-open of the tour never holds tiling, so this is only
-    /// ever called for a first-run tour or an explicit start.
-    pub(super) fn setup_finished(&mut self) -> TilingStart {
-        self.setup_tour_open = false;
-        TilingStart::Now
-    }
-}
+#[cfg(test)]
+pub(super) use dispatch::{AfterCommand, WorkerLifecycle};
+pub(super) use dispatch::{RestoreKind, WorkerDispatch};
+pub(in crate::app) use probe::RuntimeSettingsSnapshot;
+pub(super) use setup::{TilingStart, TilingStartup};
+use status_text::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TickOutcome {
@@ -71,18 +40,20 @@ pub enum TickOutcome {
 pub(super) struct AppLoopInit {
     pub(super) actions: Receiver<Action>,
     pub(super) actions_sender: Sender<Action>,
+    pub(super) hotkey_wake: HotkeyWake,
     pub(super) commands: Sender<WorkerCommand>,
     pub(super) results: Receiver<WorkerResult>,
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) scope: ManagementScope,
     pub(super) events: macos::WindowEventMonitor,
     pub(super) hotkey_workspaces: Vec<WorkspaceId>,
-    /// `[shortcuts]` as loaded at startup; later changes apply live (`live_shortcuts`).
-    pub(super) shortcuts: crate::shortcuts::Shortcuts,
-    pub(super) hud: bool,
+    /// Settings loaded from `config.toml` at startup; the config probe keeps them current.
+    pub(super) settings: RuntimeSettingsSnapshot,
     pub(super) trusted: bool,
     /// A first-run setup tour is open and holds automatic tiling until it ends.
     pub(super) setup_tour_open: bool,
+    /// The user skipped or dismissed setup before arranging, keeping launches paused.
+    pub(super) paused_after_skip: bool,
     pub(super) controls: Receiver<ControlRequest>,
     pub(super) control_server: control::Server,
     pub(super) bridge: UiBridge,
@@ -92,38 +63,72 @@ pub(super) struct AppLoopInit {
 pub struct MainThreadAgent {
     actions: Receiver<Action>,
     actions_sender: Sender<Action>,
+    hotkey_wake: HotkeyWake,
     worker: WorkerDispatch,
     results: Receiver<WorkerResult>,
     cancelled: Arc<AtomicBool>,
     scope: ManagementScope,
     events: macos::WindowEventMonitor,
-    hotkey_workspaces: Vec<WorkspaceId>,
-    shortcuts: crate::shortcuts::Shortcuts,
     controls: Receiver<ControlRequest>,
-    _control_server: control::Server,
+    _control_server: Option<control::Server>,
     bridge: UiBridge,
     callbacks: HostCallbacks,
-    hotkeys: Option<Hotkeys>,
-    /// Settings is recording a shortcut, since this moment; the hotkeys are off meanwhile.
-    recording_since: Option<Instant>,
-    /// The hotkeys were unregistered for a recording, plus any table saved meanwhile.
-    hotkey_hold: live_shortcuts::HotkeyHold,
-    hotkey_delivery: DeliveryWatch,
-    last_hotkey_heal: Option<Instant>,
+    /// The hotkeys and their table, the key tap, Secure Input, the holds on them, and the
+    /// Window overlay's chord.
+    input: input::Input,
     accessibility: bool,
     automatic: bool,
     hud: bool,
+    /// Whether workspace swipes are enabled (`Config::trackpad_swipe`).
+    trackpad_swipe: bool,
+    /// The only finger count whose swipes are queued for the worker.
+    swipe_fingers: Fingers,
+    /// Horizontal travel threshold applied to `swipes` live on config reload.
+    swipe_threshold: SwipeThreshold,
+    /// Whether active workspace swipes suppress application `ScrollWheel` events.
+    trackpad_swipe_suppress_scroll: bool,
+    /// The Focus follows mouse Lab: hover focuses tiles, timed by `hover`.
+    focus_follows_mouse: bool,
+    hover: hover::HoverTracker,
+    /// What the worker read for the Window overlay Lab.
+    window_overlay: window_overlay::WindowOverlay,
+    last_drag_outline: Option<UiDragOutline>,
+    latest_ghost_displays: Vec<UiGhostDisplay>,
+    last_ghost_displays: Vec<UiGhostDisplay>,
+    focus_border: bool,
+    dim_inactive_displays: bool,
+    latest_focus_cues: UiFocusCues,
+    published_focus_cues: UiFocusCues,
+    worker_gesture_in_flight: bool,
+    /// The workspace a queued switch in flight goes to, so a failed switch
+    /// drops the presses queued behind it for the same workspace (#899).
+    switch_in_flight: Option<WorkspaceId>,
+    command_tab: command_tab::CommandTab,
+    swipe_scrub: bool,
+    active_scrub: Option<scrub::ActiveScrub>,
+    last_scrub_commit: Option<(String, WorkspaceId)>,
+    pause_on_builtin_display: bool,
+    builtin_display: builtin_display::BuiltinDisplayPolicy,
+    last_display_topology_check: Instant,
+    display_topology_dirty: bool,
     awaiting_accessibility: bool,
     startup_tiling: TilingStartup,
     accessibility_requested: bool,
     last_accessibility_poll: Instant,
     return_from_settings: permission_guide::ReturnFromSettings,
     exit_intent: Option<ExitIntent>,
+    pending_restart: Option<restart::PendingRestart>,
+    pending_quit: Option<exit::PendingQuit>,
     next_restore_retry: Option<Instant>,
     active_workspaces: Vec<WorkspaceId>,
     last_error: Option<String>,
-    latest_debug: Option<RuntimeDebug>,
+    debug_requests: controls::DebugRequests,
+    last_mc_probe: Option<Instant>,
+    last_expose_active: bool,
     pending_inputs: InputQueue,
+    /// A command waited out a Space slide's layout hold; retile before it runs (#770).
+    retile_before_input: bool,
+    space_hold_until: Option<Instant>,
     gesture_tracker: GestureTracker,
     last_refresh: Instant,
     observation_recheck: Option<Instant>,
@@ -133,7 +138,6 @@ pub struct MainThreadAgent {
     /// Last input, activation, or window event; idle loops retile less often.
     last_activity: Instant,
     last_frontmost_check: Instant,
-    last_hotkey_refresh: Instant,
     last_ui_refresh: Instant,
     config_stamp: Option<SystemTime>,
     launch_at_login: UiLaunchAtLogin,
@@ -143,15 +147,18 @@ pub struct MainThreadAgent {
     mouse_was_down: bool,
     frontmost_application: Option<AppInstanceId>,
     activation_refresh_at: Option<Instant>,
-    /// Installed the first time tiling starts; swipes queue nothing while paused.
+    /// Active only while automatic tiling runs; dropped whenever paused or exiting.
     swipes: Option<macos::SwipeMonitor>,
-    /// Option key presses, to notice hotkeys macOS stopped delivering.
-    keys: Option<macos::KeyMonitor>,
+    /// Active event tap keeping the current app visible on cross-app Option-clicks.
+    option_click_guard: Option<macos::OptionClickGuard>,
     updater: crate::updater::Updater,
     /// The updater revision last shown.
     update_revision: u64,
-    /// Tiling was on when Install & Restart began, so a failed install resumes it.
+    /// Tiling was on when Install & restart began, so a failed install resumes it.
     resume_after_update: bool,
+    /// An internal start is pending (e.g. failed-update recovery) and runs as non-manual.
+    pending_automatic_start: bool,
+    setup: setup::SetupRequests,
 }
 
 impl MainThreadAgent {
@@ -160,23 +167,37 @@ impl MainThreadAgent {
         launch_status: Result<login_item::Status, String>,
     ) -> Self {
         let trusted = init.trusted;
-        let (hotkeys, hotkey_error) = if trusted {
-            match HotkeyPlan::current(&init.hotkey_workspaces, &init.shortcuts)
-                .and_then(|plan| Hotkeys::install(init.actions_sender.clone(), plan))
-            {
-                Ok(hotkeys) => {
-                    log_event!("hotkeys: registered {} shortcuts", hotkeys.len());
-                    for skipped in hotkeys.skipped() {
-                        log_event!("hotkeys: {skipped}");
-                    }
-                    (Some(hotkeys), None)
-                }
-                Err(error) => (None, Some(format!("Hotkeys unavailable: {error}"))),
-            }
+        let mut builtin_display = builtin_display::BuiltinDisplayPolicy::default();
+        let settings = init.settings;
+        let initial_topology = settings
+            .pause_on_builtin_display
+            .then(macos::display_topology)
+            .flatten();
+        let startup_tiling = TilingStartup::new(init.setup_tour_open, init.paused_after_skip);
+        let start_auto_paused = trusted
+            && !startup_tiling.prevents_startup()
+            && builtin_display
+                .should_start_auto_paused(settings.pause_on_builtin_display, initial_topology);
+        let port = input::CarbonPort::new(
+            init.actions_sender.clone(),
+            Arc::clone(&init.hotkey_wake),
+            init.bridge.clone(),
+        );
+        let mut input = input::Input::new(
+            port,
+            init.hotkey_workspaces,
+            settings.shortcuts,
+            settings.labs.window_overlay,
+        );
+        let hotkey_error = if !trusted {
+            Some(permission_guide::required_error())
+        } else if start_auto_paused || (init.paused_after_skip && !init.setup_tour_open) {
+            None
         } else {
-            (None, Some("Accessibility permission is required".into()))
+            input.start().err()
         };
-        let automatic = hotkeys.is_some() && !init.setup_tour_open;
+        let automatic =
+            input.has_shortcuts() && !startup_tiling.prevents_startup() && !start_auto_paused;
         let mut worker = WorkerDispatch::new(init.commands);
 
         status_item::set_automatic(automatic);
@@ -188,6 +209,7 @@ impl MainThreadAgent {
             status_item::set_status(match hotkey_error.as_deref() {
                 Some(error) => error,
                 None if init.setup_tour_open => "Setup in progress · tiling starts when you finish",
+                None if start_auto_paused => builtin_display::PAUSED_STATUS,
                 None => "Paused",
             });
             worker.send_restore();
@@ -197,36 +219,61 @@ impl MainThreadAgent {
         let mut agent = Self {
             actions: init.actions,
             actions_sender: init.actions_sender,
+            hotkey_wake: init.hotkey_wake,
             worker,
             results: init.results,
             cancelled: init.cancelled,
             scope: init.scope,
             events: init.events,
-            hotkey_workspaces: init.hotkey_workspaces,
-            shortcuts: init.shortcuts,
             controls: init.controls,
-            _control_server: init.control_server,
+            _control_server: Some(init.control_server),
             bridge: init.bridge,
             callbacks: init.callbacks,
-            hotkeys,
-            recording_since: None,
-            hotkey_hold: live_shortcuts::HotkeyHold::None,
-            hotkey_delivery: DeliveryWatch::default(),
-            last_hotkey_heal: None,
+            input,
             accessibility: trusted,
             automatic,
-            hud: init.hud,
+            hud: settings.hud,
+            trackpad_swipe: settings.trackpad_swipe,
+            swipe_fingers: settings.swipe_fingers,
+            swipe_threshold: settings.swipe_threshold,
+            trackpad_swipe_suppress_scroll: settings.trackpad_swipe_suppress_scroll,
+            focus_follows_mouse: settings.labs.focus_follows_mouse,
+            hover: hover::HoverTracker::default(),
+            window_overlay: window_overlay::WindowOverlay::default(),
+            last_drag_outline: None,
+            latest_ghost_displays: Vec::new(),
+            last_ghost_displays: Vec::new(),
+            focus_border: settings.labs.focus_border,
+            dim_inactive_displays: settings.labs.dim_inactive_displays,
+            latest_focus_cues: UiFocusCues::default(),
+            published_focus_cues: UiFocusCues::default(),
+            worker_gesture_in_flight: false,
+            switch_in_flight: None,
+            command_tab: command_tab::CommandTab::new(settings.labs.command_tab),
+            swipe_scrub: settings.labs.swipe_scrub,
+            active_scrub: None,
+            last_scrub_commit: None,
+            pause_on_builtin_display: settings.pause_on_builtin_display,
+            builtin_display,
+            last_display_topology_check: Instant::now(),
+            display_topology_dirty: false,
             awaiting_accessibility: !trusted,
-            startup_tiling: TilingStartup::new(init.setup_tour_open),
+            startup_tiling,
             accessibility_requested: false,
             last_accessibility_poll: initial_refresh,
             return_from_settings: permission_guide::ReturnFromSettings::default(),
             exit_intent: None,
+            pending_restart: None,
+            pending_quit: None,
             next_restore_retry: None,
             active_workspaces: init.scope.initial_workspaces().to_vec(),
             last_error: hotkey_error,
-            latest_debug: None,
+            debug_requests: controls::DebugRequests::default(),
+            last_mc_probe: None,
+            last_expose_active: false,
             pending_inputs: InputQueue::default(),
+            retile_before_input: false,
+            space_hold_until: None,
             gesture_tracker: GestureTracker::default(),
             last_refresh: initial_refresh,
             observation_recheck: None,
@@ -234,7 +281,6 @@ impl MainThreadAgent {
             cancelled_retry_until: None,
             last_activity: Instant::now(),
             last_frontmost_check: Instant::now(),
-            last_hotkey_refresh: initial_refresh,
             last_ui_refresh: Instant::now(),
             config_stamp: crate::config::modified(),
             launch_at_login: UiLaunchAtLogin::from_result(launch_status),
@@ -244,14 +290,22 @@ impl MainThreadAgent {
             frontmost_application: macos::frontmost_application(),
             activation_refresh_at: None,
             swipes: None,
-            keys: None,
+            option_click_guard: None,
             updater: crate::updater::Updater::start(),
             update_revision: 0,
             resume_after_update: false,
+            pending_automatic_start: false,
+            setup: setup::SetupRequests::default(),
         };
         status_item::set_update(agent.updater.status().ready_version());
         if automatic {
             agent.listen_for_input();
+            agent.sync_option_click_guard();
+        } else if start_auto_paused {
+            log_event!("auto-paused tiling at startup: built-in display only");
+            agent
+                .bridge
+                .publish_toast(UiHudToast::paused(builtin_display::TOAST_PAUSED));
         }
         agent.publish_ui(false);
         agent
@@ -262,73 +316,105 @@ impl MainThreadAgent {
     }
 
     fn listen_for_input(&mut self) {
-        if self.swipes.is_none() {
-            let sender = self.actions_sender.clone();
-            match macos::SwipeMonitor::install(move |swipe, point| {
-                drop(sender.send(Action::Worker(WorkerAction::Swipe(swipe, point))));
-            }) {
-                Ok(monitor) => self.swipes = Some(monitor),
-                Err(error) => log_event!("trackpad swipes unavailable: {error}"),
-            }
-        }
-        if self.keys.is_none() {
-            let sender = self.actions_sender.clone();
-            match macos::KeyMonitor::install(move |key_code, modifiers| {
-                drop(sender.send(Action::OptionKeyDown(key_code, modifiers)));
-            }) {
-                Ok(monitor) => self.keys = Some(monitor),
-                Err(error) => log_event!("hotkey delivery check unavailable: {error}"),
-            }
-        }
+        self.sync_swipe_monitor();
+        self.input.listen();
     }
 
-    pub fn tick(&mut self) -> TickOutcome {
+    /// Fast path woken directly by the main run loop's `CFRunLoopSource` when a global hotkey
+    /// fires: drains completed worker results (so a just-finished command frees the worker),
+    /// handles queued actions, and dispatches pending input to the worker immediately instead of
+    /// waiting for the 25 ms `NSTimer` tick.
+    pub fn drain_fast_actions(&mut self) -> TickOutcome {
+        if self.exit_intent.is_some() {
+            self.drain_actions();
+        }
+        if let Some(outcome) = self.drain_results() {
+            return outcome;
+        }
+        self.drain_actions();
+        if self.automatic {
+            self.dispatch_pending_input();
+        }
+        TickOutcome::Continue
+    }
+
+    fn drain_results(&mut self) -> Option<TickOutcome> {
         loop {
             let result = match self.results.try_recv() {
                 Ok(result) => result,
-                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => {
-                    self.hotkeys = None;
-                    self.release_hotkey_hold_on_stop();
+                    self.release_hotkeys();
                     self.pending_inputs.clear();
                     self.gesture_tracker.clear();
+                    self.worker_gesture_in_flight = false;
+                    self.switch_in_flight = None;
+                    self.reset_window_overlay();
+                    self.set_drag_outline(None);
+                    self.clear_ghost_displays();
+                    self.clear_focus_cues();
+                    self.bridge.clear_switcher();
+                    self.builtin_display.clear_auto_pause();
                     status_item::set_automatic(false);
                     self.automatic = false;
+                    self.cancel_active_scrub();
+                    self.sync_swipe_monitor();
+                    self.sync_option_click_guard();
                     self.worker.reset_disconnected();
+                    self.pending_restart = None;
+                    self.pending_automatic_start = false;
                     self.next_restore_retry = None;
+                    self.fail_pending_debug("Worker stopped unexpectedly");
                     self.ui_dirty = true;
                     if self.exit_intent.is_some() {
                         self.cancel_unavailable_exit();
                     } else {
                         status_item::set_status("Worker stopped unexpectedly");
                     }
-                    break;
+                    return None;
                 }
             };
             match result {
-                WorkerResult::Status { result, debug } if self.automatic => {
+                WorkerResult::Status {
+                    result,
+                    switcher,
+                    focus_cues,
+                } if self.automatic => {
                     self.worker.finish_command();
+                    self.worker_gesture_in_flight = false;
+                    let switch = self.switch_in_flight.take();
                     self.cancelled.store(false, Ordering::Release);
-                    self.latest_debug = Some(*debug);
+                    self.latest_focus_cues = *focus_cues;
+                    if self.bridge.sync_switcher_result(
+                        self.command_tab_lab_enabled() || self.swipe_scrub,
+                        switcher.map(|snapshot| *snapshot),
+                    ) {
+                        self.clear_settled_scrub_commit();
+                    }
+                    self.refresh_switcher();
                     // Newer input routinely cancels background work; only
                     // genuine failures are worth a log line.
-                    if let Err(error) = &result
+                    if let Err(WorkerError::Message(error)) = &result
                         && self.last_error.as_ref() != Some(error)
-                        && !is_cancelled_error(error)
                     {
                         log_event!("worker error: {error}");
+                    }
+                    if let (Err(WorkerError::Message(_)), Some(workspace)) = (&result, switch) {
+                        let dropped = self.pending_inputs.drop_switches_to(workspace);
+                        if dropped > 0 {
+                            log_event!(
+                                "switch to workspace {workspace} failed; dropped {dropped} queued switches to it"
+                            );
+                        }
                     }
                     let keep_shortcuts = self.is_shortcuts_not_applied_error();
                     let status_text = worker_status_update(
                         &mut self.last_error,
                         keep_shortcuts,
-                        result
-                            .as_ref()
-                            .map(|status| status.failed)
-                            .map_err(String::as_str),
+                        result.as_ref().map(|status| status.failed),
                     );
                     let now = Instant::now();
-                    if matches!(&result, Err(error) if is_cancelled_error(error)) {
+                    if matches!(&result, Err(WorkerError::Cancelled)) {
                         self.cancelled_retry_until = Some(now + CANCELLED_CYCLE_RETRY);
                     }
                     let cancelled_retry = cancelled_cycle_recheck(now, self.cancelled_retry_until);
@@ -339,12 +425,14 @@ impl MainThreadAgent {
                         .into_iter()
                         .flatten()
                         .min();
+                    let live_drag = self.gesture_tracker.has_drop_preview() && macos::mouse_down();
                     if let Ok(status) = &result {
+                        self.space_hold_until = status.space_hold_until;
                         let opening = opening_recheck(
                             Instant::now(),
                             self.opening_until,
                             self.frontmost_application.as_ref(),
-                            status.missing_frontmost_window.as_ref(),
+                            status.missing_frontmost_window.as_deref(),
                         );
                         self.observation_recheck =
                             [self.observation_recheck, status.close_recheck, opening]
@@ -355,56 +443,99 @@ impl MainThreadAgent {
                         if self.hud
                             && let Some(hud) = status.hud.clone()
                         {
-                            self.bridge.publish_hud(hud);
+                            self.bridge.publish_hud(*hud);
+                        }
+                        self.set_drag_outline(
+                            live_drag.then(|| status.drag_outline.clone()).flatten(),
+                        );
+                        self.set_ghost_displays(status.ghost_displays.to_vec());
+                    } else {
+                        if !live_drag {
+                            self.set_drag_outline(None);
+                        }
+                        if !matches!(&result, Err(WorkerError::Cancelled)) {
+                            self.clear_ghost_displays();
                         }
                     }
+                    self.window_overlay_result(
+                        result
+                            .as_ref()
+                            .map(|status| status.window_overlay.as_deref())
+                            .map_err(|_| ()),
+                    );
+                    self.sync_focus_cues();
                     self.ui_dirty = true;
                     show_result(result, status_text.as_deref());
                 }
-                WorkerResult::Status { result, debug } => {
+                WorkerResult::Status { result, .. } => {
                     self.worker.finish_command();
-                    self.latest_debug = Some(*debug);
+                    self.worker_gesture_in_flight = false;
+                    self.switch_in_flight = None;
+                    self.set_drag_outline(None);
+                    self.clear_ghost_displays();
+                    self.clear_focus_cues();
                     if let Err(error) = result
                         && record_paused_worker_error(&mut self.last_error, error)
                     {
                         self.ui_dirty = true;
                     }
                 }
+                WorkerResult::Debug(debug) => {
+                    self.worker.finish_command();
+                    self.respond_pending_debug(debug.as_deref());
+                }
+                WorkerResult::Restored { .. } if self.worker.is_cancelling_restore() => {
+                    self.finish_cancelled_restore();
+                }
                 // Every parked window is back on screen: only now may the
                 // bundle be swapped and Spaceman relaunch into it.
-                WorkerResult::Restored { failed: 0 }
+                WorkerResult::Restored { failed: 0, .. }
                     if self.exit_intent == Some(ExitIntent::Update) =>
                 {
                     match self.updater.install() {
-                        Ok(version) => {
+                        Ok(crate::updater::InstallOutcome::Installed(version)) => {
                             log_event!("update {version} installed; relaunching");
                             self.worker.stop();
                             termination::allow_next();
-                            return TickOutcome::Quit;
+                            return Some(TickOutcome::Quit);
+                        }
+                        Ok(crate::updater::InstallOutcome::NeedsReopen { version, error }) => {
+                            log_event!(
+                                "update {version} installed; manual reopen required: {error}"
+                            );
+                            let message = format!(
+                                "{UPDATE_REOPEN_PREFIX}Spaceman {version} is installed; quit and reopen Spaceman ({error})"
+                            );
+                            self.finish_update_without_exit(message, false);
                         }
                         Err(error) => self.update_failed(&error),
                     }
                 }
                 // Every parked window is back: a ready update may now be
                 // swapped in for the next launch.
-                WorkerResult::Restored { failed: 0 }
+                WorkerResult::Restored { failed: 0, .. }
                     if self.exit_intent == Some(ExitIntent::Terminate) =>
                 {
                     self.install_update_on_quit();
                     self.worker.stop();
-                    return TickOutcome::TerminateAppKit;
+                    return Some(TickOutcome::TerminateAppKit);
                 }
-                WorkerResult::Restored { failed: 0 } if self.exit_intent.is_some() => {
+                WorkerResult::Restored { failed: 0, .. } if self.exit_intent.is_some() => {
                     self.install_update_on_quit();
                     self.worker.stop();
                     termination::allow_next();
-                    return TickOutcome::Quit;
+                    return Some(TickOutcome::Quit);
                 }
-                WorkerResult::Restored { failed: 0 } => {
+                WorkerResult::Restored { failed: 0, .. } => {
                     self.worker.finish_restore();
                     status_item::set_status(self.paused_status());
+                    self.ui_dirty = true;
                 }
-                WorkerResult::Restored { failed } => {
+                WorkerResult::Inventory(inventory) => {
+                    self.worker.finish_command();
+                    self.bridge.publish_inventory(*inventory);
+                }
+                WorkerResult::Restored { failed, .. } => {
                     self.worker.defer_restore_retry();
                     self.next_restore_retry = Some(Instant::now() + RESTORE_RETRY_INTERVAL);
                     status_item::set_status(&format!("Restoring windows · {failed} failed"));
@@ -417,9 +548,26 @@ impl MainThreadAgent {
                 self.cancel_unavailable_exit();
             }
         }
+    }
+
+    pub fn tick(&mut self) -> TickOutcome {
+        if self.exit_intent.is_some() {
+            self.drain_actions();
+        }
+        let now = Instant::now();
+        self.check_restart_deadline(now);
+        if let Some(outcome) = self.check_quit_deadline(now) {
+            return outcome;
+        }
+        if let Some(outcome) = self.drain_results() {
+            return outcome;
+        }
 
         self.drain_controls();
         self.drain_actions();
+        self.tick_input();
+        self.tick_command_tab();
+        self.tick_scrub();
 
         if self.worker.is_restoring()
             && !self.worker.is_busy()
@@ -437,9 +585,12 @@ impl MainThreadAgent {
             }
         }
 
+        self.send_wanted_inventory();
+        self.tick_builtin_display();
         if self.automatic {
             self.tick_automatic();
         }
+        self.dispatch_pending_debug();
 
         let revision = self.updater.revision();
         if revision != self.update_revision {
@@ -457,59 +608,64 @@ impl MainThreadAgent {
 
     /// What the menu reports while tiling has not started.
     fn paused_status(&self) -> &str {
-        match self.last_error.as_deref() {
+        // A cycle's window-operation failure belongs to tiling, not to the
+        // paused state (#694).
+        let error = self
+            .last_error
+            .as_deref()
+            .filter(|error| !is_window_operations_failed_error(error));
+        match error {
             Some(error) => error,
             None if self.startup_tiling.held() => {
                 "Setup in progress · tiling starts when you finish"
             }
+            None if self.builtin_display.auto_paused_for_builtin => builtin_display::PAUSED_STATUS,
             None => "Paused",
         }
     }
 
-    fn stop_automatic_and_restore(&mut self) {
+    fn stop_automatic_and_restore(&mut self, kind: RestoreKind) {
+        clear_window_operations_failed_error(&mut self.last_error);
         self.automatic = false;
+        self.cancel_active_scrub();
+        self.sync_swipe_monitor();
+        self.sync_option_click_guard();
+        self.pending_automatic_start = false;
+        let _ = self.setup.take_pending_manual_start();
+        self.builtin_display.clear_auto_pause();
         self.cancelled.store(true, Ordering::Release);
-        self.hotkeys = None;
-        self.release_hotkey_hold_on_stop();
-        self.hotkey_delivery.clear();
+        self.release_hotkeys();
+        self.sync_command_tab();
         self.pending_inputs.clear();
+        self.retile_before_input = false;
+        self.space_hold_until = None;
         self.gesture_tracker.clear();
+        self.worker_gesture_in_flight = false;
+        self.reset_window_overlay();
+        self.set_drag_outline(None);
+        self.clear_ghost_displays();
+        self.clear_focus_cues();
+        self.bridge.clear_switcher();
+        if self.exit_intent.is_some() {
+            self.fail_pending_debug("Spaceman agent is stopping");
+        }
         self.ui_dirty = true;
-        self.worker.request_restore();
+        self.worker.request_restore(kind);
         status_item::set_automatic(false);
     }
 
-    fn cancel_unavailable_exit(&mut self) {
-        if self.exit_intent.take() == Some(ExitIntent::Terminate) {
-            termination::cancel_pending();
-        }
-        self.last_error = Some("Exit blocked because window restoration is unavailable".into());
-        self.ui_dirty = true;
-        status_item::set_status("Exit blocked · restoration unavailable");
-    }
-
-    /// Quitting with an update ready installs it for the next launch. Called
-    /// only once every parked window is restored; a failure never holds the quit.
-    fn install_update_on_quit(&self) {
-        match self.updater.install_on_quit() {
-            Some(Ok(version)) => log_event!("update {version} installed; it starts next launch"),
-            Some(Err(error)) => log_event!("update install at quit failed: {error}"),
-            None => {}
-        }
-    }
-
-    /// The update couldn't be installed after windows were restored: stay
-    /// running and resume tiling as it was.
-    fn update_failed(&mut self, error: &str) {
-        log_event!("update install failed: {error}");
+    /// Leaves `ExitIntent::Update` without exiting after parked windows have
+    /// restored, recording `message` and optionally resuming automatic tiling.
+    pub(super) fn finish_update_without_exit(&mut self, message: String, resume: bool) {
         self.worker.finish_restore();
         self.exit_intent = None;
-        let message = format!("{UPDATE_FAILED_PREFIX}{error}");
+        self.pending_restart = None;
+        let should_resume = std::mem::take(&mut self.resume_after_update) && resume;
         self.last_error = Some(message.clone());
         self.ui_dirty = true;
         status_item::set_status(&message);
-        if std::mem::take(&mut self.resume_after_update) {
-            drop(self.actions_sender.send(Action::ToggleAutomatic));
+        if should_resume {
+            self.pending_automatic_start = true;
         }
     }
 
@@ -526,210 +682,42 @@ impl MainThreadAgent {
     }
 
     fn queue_worker_input(&mut self, input: QueuedInput) {
+        // A rejection is already in the log and the menu status.
+        self.admit_worker_input(input).ok();
+    }
+
+    /// Queues `input`, or reports that the queue is full and returns that
+    /// error so a `spaceman ctl` caller sees it too (#712).
+    fn admit_worker_input(&mut self, mut input: QueuedInput) -> Result<(), &'static str> {
+        // A mark records the screen as the user saw it, not after a busy worker settles (#715).
+        if let QueuedInput::Action(WorkerAction::MarkWrong(moment @ None)) = &mut input {
+            *moment = journal::WrongMoment::capture(&self.active_workspaces);
+        }
+        if let QueuedInput::Action(action) = &input {
+            self.hover.note_action(action);
+            if scrub::changes_workspace(action) {
+                self.cancel_active_scrub();
+            }
+        }
         self.last_activity = Instant::now();
-        if let Err(error) = self.pending_inputs.push(input) {
-            log_event!("{error}");
-            self.last_error = Some(error.into());
-            status_item::set_status(error);
-        }
         self.ui_dirty = true;
-    }
-
-    fn maybe_publish_ui(&mut self) {
-        let periodic = self.last_ui_refresh.elapsed() >= APPLICATION_REFRESH_INTERVAL;
-        let accessibility_poll = !self.accessibility
-            && (self.accessibility_requested || permission_guide::active())
-            && self.last_accessibility_poll.elapsed() >= ACCESSIBILITY_POLL_INTERVAL;
-        if !self.ui_dirty && !periodic && !accessibility_poll {
-            self.poll_return_from_settings();
-            return;
-        }
-        let mut config_changed = false;
-        if periodic {
-            self.last_ui_refresh = Instant::now();
-            while let Ok(probe) = self.probe.results.try_recv() {
-                if let Some(status) = probe.launch_at_login {
-                    apply_login_probe(
-                        &mut self.launch_at_login,
-                        status,
-                        status_item::set_launch_at_login,
-                    );
-                }
-                if probe.config_stamp != self.config_stamp {
-                    config_changed = true;
-                    self.config_stamp = probe.config_stamp;
-                    if let Some(hud) = probe.hud {
-                        self.hud = hud;
-                        status_item::set_hud(hud);
-                    }
-                    if let Some(shortcuts) = probe.shortcuts {
-                        self.apply_shortcuts(shortcuts);
-                    }
-                }
-            }
-            // Approval happens in System Settings; watch for it closely until then.
-            if self.launch_at_login == UiLaunchAtLogin::NeedsApproval {
-                self.probe.refresh_login();
+        let queued_before = !self.pending_inputs.is_empty();
+        let admitted = self.pending_inputs.push(input);
+        match admitted {
+            Ok(()) => self
+                .worker
+                .preempt_for_input(queued_before, &self.cancelled),
+            Err(error) => {
+                log_event!("{error}");
+                self.last_error = Some(error.into());
+                status_item::set_status(error);
             }
         }
-        if accessibility_poll {
-            self.last_accessibility_poll = Instant::now();
-        }
-        self.ui_dirty = false;
-        let was_trusted = self.accessibility;
-        let trusted = macos::accessibility_trusted();
-        self.accessibility = trusted;
-        status_item::set_accessibility(trusted);
-        if trusted && !was_trusted {
-            let guide_was_active = permission_guide::active();
-            permission_guide::close();
-            if self.accessibility_requested || guide_was_active {
-                self.accessibility_requested = false;
-                self.return_from_settings.note_granted(Instant::now());
-            }
-        }
-        if self.awaiting_accessibility
-            && trusted
-            && !self.automatic
-            && !self.worker.is_restoring_or_pending()
-            && self.exit_intent.is_none()
-        {
-            match self.startup_tiling.accessibility_granted() {
-                TilingStart::Now => {
-                    self.awaiting_accessibility = false;
-                    drop(self.actions_sender.send(Action::ToggleAutomatic));
-                }
-                TilingStart::AfterSetup => {
-                    status_item::set_status("Setup in progress · tiling starts when you finish");
-                }
-            }
-        }
-        self.publish_ui(config_changed);
-        self.poll_return_from_settings();
-    }
-
-    fn poll_return_from_settings(&mut self) {
-        if !self.return_from_settings.is_pending() {
-            return;
-        }
-        let focus = permission_guide::settings_focus();
-        if self.return_from_settings.poll(Instant::now(), focus) {
-            log_event!("accessibility granted in System Settings; bringing Spaceman forward");
-            if let Err(error) = (self.callbacks.open_settings)() {
-                status_item::set_status(&format!("Could not open Settings: {error}"));
-            }
-        }
-    }
-
-    pub(super) fn publish_ui(&self, config_changed: bool) {
-        self.bridge.publish(self.snapshot(), config_changed);
-    }
-
-    pub(super) fn snapshot(&self) -> UiAgentSnapshot {
-        UiAgentSnapshot {
-            accessibility: self.accessibility,
-            automatic: self.automatic,
-            hud: self.hud,
-            launch_at_login: self.launch_at_login.clone(),
-            update: self.updater.status(),
-            active_workspaces: self.active_workspaces.clone(),
-            last_error: self.last_error.clone(),
-        }
+        admitted
     }
 }
 
-pub(super) fn is_update_failed_error(error: Option<&str>) -> bool {
-    error.is_some_and(|error| error.starts_with(UPDATE_FAILED_PREFIX))
-}
-
-pub(super) fn is_shortcuts_not_applied_error(error: Option<&str>) -> bool {
-    error.is_some_and(|error| error.starts_with(live_shortcuts::NOT_APPLIED))
-}
-
-/// Updates `last_error` when automatic tiling starts and returns the status text
-/// to show in the menu bar. A failed update installation is unrelated to tiling
-/// and survives the automatic resume that follows it; an unapplied shortcut table
-/// also stays retained while the previous table remains active.
-pub(super) fn automatic_started_status<'a>(
-    last_error: &'a mut Option<String>,
-    automatic_status: &'a str,
-) -> &'a str {
-    if is_update_failed_error(last_error.as_deref()) {
-        last_error.as_deref().unwrap_or(automatic_status)
-    } else {
-        if !is_shortcuts_not_applied_error(last_error.as_deref()) {
-            *last_error = None;
-        }
-        automatic_status
-    }
-}
-
-/// Applies a fresh background login-item status probe to both the published
-/// Settings snapshot and the menu bar item (when the status read succeeded).
-fn apply_login_probe(
-    launch_at_login: &mut UiLaunchAtLogin,
-    status: Result<login_item::Status, String>,
-    update_menu: impl FnOnce(login_item::Status),
-) {
-    if let Ok(login_status) = status {
-        update_menu(login_status);
-    }
-    *launch_at_login = UiLaunchAtLogin::from_result(status);
-}
-
-fn is_cancelled_error(error: &str) -> bool {
-    error.ends_with("cancelled")
-}
-
-/// Records a worker error that arrived after automatic tiling paused, ignoring
-/// routine cancellations caused by pausing or superseding input.
-fn record_paused_worker_error(last_error: &mut Option<String>, error: String) -> bool {
-    if is_cancelled_error(&error) {
-        return false;
-    }
-    *last_error = Some(error);
-    true
-}
-
-/// Applies a worker cycle result to `last_error` and returns the status line for
-/// the menu bar (`None` hides the status item).
-fn worker_status_update(
-    last_error: &mut Option<String>,
-    keep_shortcuts: bool,
-    result: Result<usize, &str>,
-) -> Option<String> {
-    match result {
-        Err(error) if is_cancelled_error(error) => {
-            // Routine cancellation is not a failure: keep any retained status
-            // error intact instead of overwriting it or flashing an error.
-            is_update_failed_error(last_error.as_deref())
-                .then(|| last_error.clone())
-                .flatten()
-        }
-        Err(error) => {
-            *last_error = Some(error.to_owned());
-            Some(error.to_owned())
-        }
-        Ok(failed) => {
-            let keep_update = is_update_failed_error(last_error.as_deref());
-            if !keep_shortcuts && !keep_update {
-                *last_error = None;
-            }
-            if failed > 0 {
-                Some(format!(
-                    "{failed} window operation{} failed",
-                    if failed == 1 { "" } else { "s" },
-                ))
-            } else if keep_update {
-                last_error.clone()
-            } else {
-                None
-            }
-        }
-    }
-}
-
-fn show_result(result: Result<CycleStatus, String>, status_text: Option<&str>) {
+fn show_result(result: Result<CycleStatus, WorkerError>, status_text: Option<&str>) {
     if let Ok(status) = result {
         status_item::set_workspace_layouts(&status.layouts);
         status_item::set_workspace_menu(&status.menu);
@@ -742,144 +730,338 @@ fn show_result(result: Result<CycleStatus, String>, status_text: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::channel;
+
     use super::*;
 
-    #[test]
-    fn automatic_resume_and_clean_cycles_preserve_update_install_failure() {
-        let reason = format!("{UPDATE_FAILED_PREFIX}could not write update receipt");
-        let mut last_error = Some(reason.clone());
-
-        let resumed_status = automatic_started_status(
-            &mut last_error,
-            "Automatic tiling enabled · Workspaces 1 / 6",
+    fn test_agent() -> (
+        MainThreadAgent,
+        Sender<Action>,
+        Sender<WorkerResult>,
+        Receiver<WorkerCommand>,
+    ) {
+        let (actions_sender, actions) = channel();
+        let (commands_tx, commands_rx) = channel();
+        let (results_tx, results) = channel();
+        let (_controls_tx, controls) = channel();
+        let hotkey_wake: HotkeyWake = Arc::new(|| {});
+        let bridge = UiBridge::new(actions_sender.clone());
+        let port = input::CarbonPort::new(
+            actions_sender.clone(),
+            Arc::clone(&hotkey_wake),
+            bridge.clone(),
         );
-        assert_eq!(resumed_status, reason);
-        assert_eq!(last_error.as_deref(), Some(reason.as_str()));
-
-        let cycle_status = worker_status_update(&mut last_error, false, Ok(0));
-        assert_eq!(cycle_status.as_deref(), Some(reason.as_str()));
-        assert_eq!(last_error.as_deref(), Some(reason.as_str()));
-
-        let failed_ops_status = worker_status_update(&mut last_error, false, Ok(2));
-        assert_eq!(
-            failed_ops_status.as_deref(),
-            Some("2 window operations failed")
+        let input = input::Input::new(
+            port,
+            Vec::new(),
+            crate::shortcuts::Shortcuts::default(),
+            false,
         );
-        assert_eq!(last_error.as_deref(), Some(reason.as_str()));
+        let now = Instant::now();
+        let agent = MainThreadAgent {
+            actions,
+            actions_sender,
+            hotkey_wake,
+            worker: WorkerDispatch::new(commands_tx),
+            results,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            scope: ManagementScope::Both,
+            events: macos::WindowEventMonitor::inert(),
+            controls,
+            _control_server: None,
+            bridge,
+            callbacks: HostCallbacks {
+                open_settings: Box::new(|| Ok(())),
+                open_target: Box::new(|_| Ok(())),
+                open_setup: Box::new(|| Ok(())),
+                open_arrange: Box::new(|| Ok(())),
+                save_hud: Box::new(|_| Ok(())),
+                wake_main_loop: Arc::new(|| {}),
+            },
+            input,
+            accessibility: true,
+            automatic: false,
+            hud: false,
+            trackpad_swipe: false,
+            swipe_fingers: Fingers::default(),
+            swipe_threshold: SwipeThreshold::default(),
+            trackpad_swipe_suppress_scroll: false,
+            focus_follows_mouse: false,
+            hover: hover::HoverTracker::default(),
+            window_overlay: window_overlay::WindowOverlay::default(),
+            last_drag_outline: None,
+            latest_ghost_displays: Vec::new(),
+            last_ghost_displays: Vec::new(),
+            focus_border: false,
+            dim_inactive_displays: false,
+            latest_focus_cues: UiFocusCues::default(),
+            published_focus_cues: UiFocusCues::default(),
+            worker_gesture_in_flight: false,
+            switch_in_flight: None,
+            command_tab: command_tab::CommandTab::new(false),
+            swipe_scrub: false,
+            active_scrub: None,
+            last_scrub_commit: None,
+            pause_on_builtin_display: false,
+            builtin_display: builtin_display::BuiltinDisplayPolicy::default(),
+            last_display_topology_check: now,
+            display_topology_dirty: false,
+            awaiting_accessibility: false,
+            startup_tiling: TilingStartup::new(false, false),
+            accessibility_requested: false,
+            last_accessibility_poll: now,
+            return_from_settings: permission_guide::ReturnFromSettings::default(),
+            exit_intent: None,
+            pending_restart: None,
+            pending_quit: None,
+            next_restore_retry: None,
+            active_workspaces: Vec::new(),
+            last_error: None,
+            debug_requests: controls::DebugRequests::default(),
+            last_mc_probe: None,
+            last_expose_active: false,
+            pending_inputs: InputQueue::default(),
+            retile_before_input: false,
+            space_hold_until: None,
+            gesture_tracker: GestureTracker::default(),
+            last_refresh: now,
+            observation_recheck: None,
+            opening_until: None,
+            cancelled_retry_until: None,
+            last_activity: now,
+            last_frontmost_check: now,
+            last_ui_refresh: now,
+            config_stamp: None,
+            launch_at_login: UiLaunchAtLogin::from_result(Err(String::new())),
+            probe: probe::Prober::inert(),
+            ui_dirty: false,
+            mouse_was_down: false,
+            frontmost_application: None,
+            activation_refresh_at: None,
+            swipes: None,
+            option_click_guard: None,
+            updater: crate::updater::Updater::start(),
+            update_revision: 0,
+            resume_after_update: false,
+            pending_automatic_start: false,
+            setup: setup::SetupRequests::default(),
+        };
+        let actions_tx = agent.actions_sender.clone();
+        (agent, actions_tx, results_tx, commands_rx)
     }
 
     #[test]
-    fn automatic_start_and_clean_cycles_still_clear_non_update_errors() {
-        let mut last_error = Some("Accessibility permission is required".to_owned());
-        let status = automatic_started_status(
-            &mut last_error,
-            "Automatic tiling enabled · Workspaces 1 / 6",
-        );
-        assert_eq!(status, "Automatic tiling enabled · Workspaces 1 / 6");
-        assert_eq!(last_error, None);
+    fn terminate_and_restored_in_same_tick_upgrades_update_before_relaunch() {
+        for use_fast_path in [false, true] {
+            let (mut agent, actions_tx, results_tx, _commands_rx) = test_agent();
+            agent.exit_intent = Some(ExitIntent::Update);
+            agent.pending_restart = Some(restart::PendingRestart::new(
+                Instant::now() - restart::RESTART_RESTORE_DEADLINE,
+                true,
+            ));
+            agent.resume_after_update = true;
+            agent.worker.request_restore(RestoreKind::Restore);
 
-        let mut worker_error = Some("Workspace 2 could not restore all of its windows".to_owned());
-        assert_eq!(worker_status_update(&mut worker_error, false, Ok(0)), None);
-        assert_eq!(worker_error, None);
+            actions_tx.send(Action::Terminate).unwrap();
+            results_tx
+                .send(WorkerResult::Restored { failed: 0 })
+                .unwrap();
 
-        let mut shortcuts_error = Some("Shortcuts not applied: conflict".to_owned());
-        assert_eq!(
-            automatic_started_status(
-                &mut shortcuts_error,
-                "Automatic tiling enabled · Workspaces 1 / 6",
-            ),
-            "Automatic tiling enabled · Workspaces 1 / 6"
-        );
-        assert_eq!(
-            shortcuts_error.as_deref(),
-            Some("Shortcuts not applied: conflict")
-        );
-        assert_eq!(
-            worker_status_update(&mut shortcuts_error, true, Ok(0)),
-            None
-        );
-        assert_eq!(
-            shortcuts_error.as_deref(),
-            Some("Shortcuts not applied: conflict")
-        );
+            let outcome = if use_fast_path {
+                agent.drain_fast_actions()
+            } else {
+                agent.tick()
+            };
+            assert_eq!(
+                outcome,
+                TickOutcome::TerminateAppKit,
+                "fast={use_fast_path}"
+            );
+            assert_eq!(agent.exit_intent, Some(ExitIntent::Terminate));
+            assert_eq!(agent.pending_restart, None);
+            assert!(!agent.resume_after_update);
+            assert_eq!(
+                agent.last_error, None,
+                "must not run ExitIntent::Update install/relaunch path when Terminate arrived"
+            );
+        }
     }
 
     #[test]
-    fn routine_cancellations_preserve_retained_errors_and_never_store_cancelled() {
-        let reason = format!("{UPDATE_FAILED_PREFIX}could not write update receipt");
-        let mut last_error = Some(reason.clone());
-
-        // Routine cancellation while automatic preserves the retained install failure.
-        assert_eq!(
-            worker_status_update(&mut last_error, false, Err("workspace operation cancelled")),
-            Some(reason.clone())
-        );
-        assert_eq!(last_error.as_deref(), Some(reason.as_str()));
-
-        // The following clean cycle still retains the install failure.
-        assert_eq!(
-            worker_status_update(&mut last_error, false, Ok(0)),
-            Some(reason.clone())
-        );
-        assert_eq!(last_error.as_deref(), Some(reason.as_str()));
-
-        // Routine cancellation arriving after pause does not overwrite or populate last_error.
-        assert!(!record_paused_worker_error(
-            &mut last_error,
-            "workspace operation cancelled".into()
+    fn terminate_during_quit_replies_to_appkit_even_when_deadline_elapsed() {
+        let (mut agent, actions_tx, _results_tx, _commands_rx) = test_agent();
+        agent.exit_intent = Some(ExitIntent::Quit);
+        agent.pending_quit = Some(exit::PendingQuit::new(
+            Instant::now() - exit::QUIT_RESTORE_DEADLINE,
         ));
-        assert_eq!(last_error.as_deref(), Some(reason.as_str()));
+        agent.worker.request_restore(RestoreKind::Restore);
+        agent.worker.defer_restore_retry();
 
-        let mut empty = None;
-        assert_eq!(
-            worker_status_update(&mut empty, false, Err("workspace switch cancelled")),
-            None
-        );
-        assert_eq!(empty, None);
-        assert!(!record_paused_worker_error(
-            &mut empty,
-            "workspace operation cancelled".into()
-        ));
-        assert_eq!(empty, None);
-
-        // Genuine failures still report and store their error in both states.
-        assert_eq!(
-            worker_status_update(&mut empty, false, Err("Observation error: unavailable")),
-            Some("Observation error: unavailable".into())
-        );
-        assert_eq!(empty.as_deref(), Some("Observation error: unavailable"));
-        assert!(record_paused_worker_error(
-            &mut empty,
-            "Restore error".into()
-        ));
-        assert_eq!(empty.as_deref(), Some("Restore error"));
+        actions_tx.send(Action::Terminate).unwrap();
+        assert_eq!(agent.tick(), TickOutcome::TerminateAppKit);
+        assert_eq!(agent.exit_intent, Some(ExitIntent::Terminate));
     }
 
     #[test]
-    fn login_probe_updates_both_snapshot_and_menu_item() {
-        let mut ui = UiLaunchAtLogin::Off;
-        let mut menu = None;
-        apply_login_probe(&mut ui, Ok(login_item::Status::Enabled), |s| menu = Some(s));
-        assert_eq!(ui, UiLaunchAtLogin::On);
-        assert_eq!(menu, Some(login_item::Status::Enabled));
+    fn finish_update_without_exit_and_clear_update_failed_keep_reopen_notice() {
+        let (mut agent, _actions_tx, _results_tx, _commands_rx) = test_agent();
+        agent.exit_intent = Some(ExitIntent::Update);
+        agent.pending_restart = Some(restart::PendingRestart::new(Instant::now(), true));
+        agent.resume_after_update = true;
+        agent.worker.request_restore(RestoreKind::Restore);
 
-        menu = None;
-        apply_login_probe(&mut ui, Ok(login_item::Status::RequiresApproval), |s| {
-            menu = Some(s)
-        });
-        assert_eq!(ui, UiLaunchAtLogin::NeedsApproval);
-        assert_eq!(menu, Some(login_item::Status::RequiresApproval));
+        let reopen = format!(
+            "{UPDATE_REOPEN_PREFIX}Spaceman 0.3.4 is installed; quit and reopen Spaceman (EAGAIN)"
+        );
+        agent.finish_update_without_exit(reopen.clone(), false);
+        assert_eq!(agent.exit_intent, None);
+        assert_eq!(agent.pending_restart, None);
+        assert!(!agent.resume_after_update);
+        assert!(!agent.pending_automatic_start);
+        assert!(agent.ui_dirty);
+        assert_eq!(agent.last_error.as_deref(), Some(reopen.as_str()));
 
-        menu = None;
-        apply_login_probe(&mut ui, Ok(login_item::Status::Disabled), |s| {
-            menu = Some(s)
-        });
-        assert_eq!(ui, UiLaunchAtLogin::Off);
-        assert_eq!(menu, Some(login_item::Status::Disabled));
+        // Revision updates outside `Failed` must never clear the manual-reopen notice.
+        agent.clear_update_failed_error();
+        assert_eq!(agent.last_error.as_deref(), Some(reopen.as_str()));
 
-        menu = None;
-        apply_login_probe(&mut ui, Err("unknown".into()), |s| menu = Some(s));
-        assert_eq!(ui, UiLaunchAtLogin::Failed("unknown".into()));
-        assert_eq!(menu, None);
+        // By contrast, `update_failed` resumes automatic tiling and clears cleanly.
+        agent.exit_intent = Some(ExitIntent::Update);
+        agent.resume_after_update = true;
+        agent.worker.request_restore(RestoreKind::Restore);
+        agent.update_failed("swap refused");
+        assert!(agent.pending_automatic_start);
+        assert_eq!(
+            agent.last_error.as_deref(),
+            Some("Update failed: swap refused")
+        );
+        agent.clear_update_failed_error();
+        assert_eq!(agent.last_error, None);
+    }
+
+    #[test]
+    fn ghost_displays_deduplicate_steady_state_schedule_expiry_and_clear_on_pause_or_untrusted() {
+        let (mut agent, _actions_tx, results_tx, _commands_rx) = test_agent();
+        agent.automatic = true;
+        agent.accessibility = true;
+        drop(agent.bridge.take_news());
+
+        let empty_status = || CycleStatus {
+            missing_frontmost_window: None,
+            close_recheck: None,
+            space_hold_until: None,
+            active: vec![WorkspaceId::TWO],
+            layouts: Box::new([]),
+            menu: Box::new([]),
+            failed: 0,
+            hud: None,
+            window_overlay: None,
+            drag_outline: None,
+            ghost_displays: Box::new([]),
+        };
+
+        // Steady-state empty cycles emit zero ghost_displays bridge updates.
+        results_tx
+            .send(WorkerResult::Status {
+                result: Ok(empty_status()),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.bridge.take_news().ghost_displays, None);
+
+        // Active launch publishes once, deduplicates identical repeat, and arms observation_recheck.
+        let expiry = Instant::now() + Duration::from_secs(15);
+        let sample = vec![UiGhostDisplay {
+            display_id: "main-id".into(),
+            screen: crate::Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 800,
+            },
+            workspace: Some(WorkspaceId::TWO),
+            slots: vec![UiGhostSlot {
+                key: 1,
+                bundle_id: "com.tinyspeck.slackmacgap".into(),
+                frame: crate::Rect {
+                    x: 12,
+                    y: 40,
+                    width: 1256,
+                    height: 748,
+                },
+                single: true,
+            }],
+        }];
+        let mut launching = empty_status();
+        launching.close_recheck = Some(expiry);
+        launching.ghost_displays = sample.clone().into_boxed_slice();
+        results_tx
+            .send(WorkerResult::Status {
+                result: Ok(launching),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(
+            agent.bridge.take_news().ghost_displays,
+            Some(sample.clone())
+        );
+        assert_eq!(agent.observation_recheck, Some(expiry));
+
+        // Repeat identical status emits None (deduplicated).
+        let mut repeat = empty_status();
+        repeat.close_recheck = Some(expiry);
+        repeat.ghost_displays = sample.clone().into_boxed_slice();
+        results_tx
+            .send(WorkerResult::Status {
+                result: Ok(repeat),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.bridge.take_news().ghost_displays, None);
+
+        // Cancelled cycles retry immediately without flickering Ghost Slots away.
+        results_tx
+            .send(WorkerResult::Status {
+                result: Err(WorkerError::Cancelled),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.bridge.take_news().ghost_displays, None);
+
+        // Untrusted Accessibility suppresses immediately, and re-granting restores while active.
+        agent.accessibility = false;
+        agent.sync_ghost_displays();
+        assert_eq!(agent.bridge.take_news().ghost_displays, Some(Vec::new()));
+        agent.accessibility = true;
+        agent.sync_ghost_displays();
+        assert_eq!(
+            agent.bridge.take_news().ghost_displays,
+            Some(sample.clone())
+        );
+
+        // A non-cancelled worker error clears Ghost Slots so expiry failures never leave overlays stuck.
+        results_tx
+            .send(WorkerResult::Status {
+                result: Err(WorkerError::Message("transient ax failure".into())),
+                switcher: None,
+                focus_cues: Box::new(UiFocusCues::default()),
+            })
+            .unwrap();
+        let _ = agent.drain_results();
+        assert_eq!(agent.bridge.take_news().ghost_displays, Some(Vec::new()));
+
+        // Restore active state, then verify pause / stop automatic clears immediately.
+        agent.set_ghost_displays(sample);
+        drop(agent.bridge.take_news());
+        agent.stop_automatic_and_restore(RestoreKind::Restore);
+        assert_eq!(agent.bridge.take_news().ghost_displays, Some(Vec::new()));
     }
 }

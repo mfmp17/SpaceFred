@@ -1,6 +1,11 @@
 #!/bin/sh
 # Fails if this build could still trust the eMudhra intermediates whose private keys were
-# disclosed in October 2026 (https://emudhra.we-have-a-problem.com):
+# disclosed in October 2026 (https://emudhra.we-have-a-problem.com).
+#
+# Spaceman's updater uses `TlsProvider::NativeTls` with `RootCerts::PlatformVerifier`
+# (`src/updater/transport.rs`), delegating TLS chain validation and revocation to macOS
+# Security.framework rather than bundling roots. This script guards against vendored PEMs,
+# embedded root certificates in binaries, or future `rustls` dependencies trusting those roots:
 #   - Cargo.lock must have webpki-roots / webpki-root-certs 1.0.10+ (drops "emSign ECC Root CA - G3")
 #     and rustls-webpki 0.103.16+ (rejects chains through the eight leaked intermediates, even when
 #     the OS trust store still carries their roots).

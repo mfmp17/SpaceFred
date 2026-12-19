@@ -6,8 +6,7 @@ before investing in it; contribution expectations may change as the preview matu
 ## Before Changing Code
 
 Read [AGENTS.md](AGENTS.md), [Development](docs/development.md),
-[Security and privacy](docs/security-and-privacy.md), and [Recovery](docs/recovery.md). Treat
-[PLAN.md](PLAN.md) and [RESEARCH.md](docs/RESEARCH.md) as history, not current specifications.
+[Security and privacy](docs/security-and-privacy.md), and [Recovery](docs/recovery.md).
 
 Keep changes small and preserve these priorities:
 

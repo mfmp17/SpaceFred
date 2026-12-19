@@ -100,10 +100,10 @@ jobs:
   # ---- Build: repository code; no environment, secrets or id-token ----------
 
   # Spaceman.app, unsigned; sign-macos signs it with the Developer ID. Xcode 26
-  # (macos-26) compiles app/AppIcon.icon.
+  # (blacksmith-6vcpu-macos-26) compiles app/AppIcon.icon.
   build-macos:
     needs: plan
-    runs-on: macos-26
+    runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 60
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
@@ -213,7 +213,7 @@ jobs:
   # Mac runs, and a launch of the signed CLI.
   verify-macos:
     needs: [plan, sign-macos]
-    runs-on: macos-26
+    runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 20
     env:
       SPACEMAN_VERSION: ${{ needs.plan.outputs.version }}
@@ -309,7 +309,7 @@ jobs:
     name: Homebrew cask
     needs: [plan, publish]
     if: ${{ !cancelled() && needs.publish.result == 'success' && needs.plan.outputs.channel == 'stable' }}
-    runs-on: macos-26
+    runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 20
     env:
       RELEASE: ${{ needs.plan.outputs.service }}

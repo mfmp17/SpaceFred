@@ -2,6 +2,12 @@ use std::{ffi::c_void, fmt, slice};
 
 const VIRTUAL_KEY_CODES: std::ops::Range<u16> = 0..128;
 
+/// ASCII punctuation a European layout often types only through Option (`@` and `[ ] | { }` on
+/// German QWERTZ's L and number row, `|` on French AZERTY's Option+Shift+L). Built-in shortcuts
+/// on plain Option leave those chords for typing (#783), and a brand-new install on such a
+/// layout defaults `[shortcuts] modifier` to `ctrl+alt`.
+pub(crate) const OPTION_LAYER_PUNCTUATION: [char; 8] = ['@', '[', ']', '{', '}', '|', '\\', '~'];
+
 // Public Carbon Events.h keypad identities; intervening codes include non-keypad keys.
 const KEYPAD_KEY_CODES: [u16; 19] = [
     0x41, // kVK_ANSI_KeypadDecimal
@@ -54,8 +60,11 @@ pub(crate) struct LayoutSnapshot {
     fingerprint: LayoutFingerprint,
     primary: Vec<KeyOutput>,
     ascii_fallback: Vec<KeyOutput>,
-    /// Characters produced while Option is held, for shortcut collision warnings.
-    option_glyphs: Vec<crate::shortcuts::LayoutGlyph>,
+    /// What the primary layout types with Option held (`shift` meaning Option+Shift): `@` on
+    /// German QWERTZ's L. Never used to resolve a shortcut's key, only to tell which Option
+    /// chords a built-in shortcut must leave for typing, and to warn when a recorded shortcut
+    /// types one of those characters.
+    option: Vec<KeyOutput>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -147,6 +156,61 @@ impl LayoutSnapshot {
         }
     }
 
+    /// What the key serving `key` types with Shift held, on the primary layout: `+` for `=`
+    /// on a US layout. A shifted binding written with that character (`alt++`) lands on the
+    /// same physical chord as `alt+shift+=`, so Settings must treat the two as one.
+    pub(crate) fn shifted(&self, key: LogicalKey) -> Option<char> {
+        let key_code = self
+            .candidates(key)
+            .ok()?
+            .into_iter()
+            .find(|candidate| !candidate.shift)?
+            .key_code;
+        let key_code = u16::try_from(key_code).ok()?;
+        self.primary
+            .iter()
+            .find(|output| output.key_code == key_code && output.shift && !output.dead)
+            .map(|output| output.character)
+    }
+
+    /// What `key_code` types with no modifier held, a dead key included: its keycap.
+    pub(crate) fn base_character(&self, key_code: u32) -> Option<char> {
+        let key_code = u16::try_from(key_code).ok()?;
+        self.primary
+            .iter()
+            .find(|output| output.key_code == key_code && !output.shift)
+            .map(|output| output.character)
+    }
+
+    fn produced_without_option(&self, character: char) -> bool {
+        self.primary
+            .iter()
+            .any(|output| output.character == character && !output.dead)
+    }
+
+    /// What `key_code` types with Option (and Shift, when `shift`) held, when the primary layout
+    /// types that character no other way: no key makes it without Option. `@` for German
+    /// QWERTZ's L, where Option+L is the only `@` (and `¬` for a US L, which no shortcut
+    /// minds); `None` for a character a plain or shifted key also types.
+    pub(crate) fn option_only_character(&self, key_code: u32, shift: bool) -> Option<char> {
+        let key_code = u16::try_from(key_code).ok()?;
+        let character = self
+            .option
+            .iter()
+            .find(|output| output.key_code == key_code && output.shift == shift)?
+            .character;
+        (!self.produced_without_option(character)).then_some(character)
+    }
+
+    /// Whether the primary layout relies on Option (or Option+Shift) to type any ASCII
+    /// punctuation in [`OPTION_LAYER_PUNCTUATION`] that no plain or shifted key produces.
+    pub(crate) fn option_types_ascii_punctuation(&self) -> bool {
+        self.option.iter().any(|output| {
+            OPTION_LAYER_PUNCTUATION.contains(&output.character)
+                && !self.produced_without_option(output.character)
+        })
+    }
+
     /// A character's keys in preference order: a live key on the primary layout, a live key
     /// on the ASCII-capable fallback, a dead key, then the physical ANSI punctuation key.
     ///
@@ -216,13 +280,13 @@ impl LayoutSnapshot {
             },
             primary: convert(primary),
             ascii_fallback: convert(fallback),
-            option_glyphs: Vec::new(),
+            option: Vec::new(),
         }
     }
 
     /// Plain and Option-modified characters, so a shortcut can warn when it types one.
     pub(crate) fn layout_glyphs(&self) -> Vec<crate::shortcuts::LayoutGlyph> {
-        let mut glyphs = Vec::with_capacity(self.primary.len() + self.option_glyphs.len());
+        let mut glyphs = Vec::with_capacity(self.primary.len() + self.option.len());
         for output in &self.primary {
             glyphs.push(crate::shortcuts::LayoutGlyph {
                 key_code: output.key_code,
@@ -232,8 +296,39 @@ impl LayoutSnapshot {
                 dead: output.dead,
             });
         }
-        glyphs.extend(self.option_glyphs.iter().copied());
+        for output in &self.option {
+            glyphs.push(crate::shortcuts::LayoutGlyph {
+                key_code: output.key_code,
+                option: true,
+                shift: output.shift,
+                character: output.character,
+                dead: output.dead,
+            });
+        }
         glyphs
+    }
+
+    /// The same keys, typing `option` with Option held (`(key, character, shift, dead)`, `shift`
+    /// meaning Option+Shift), as a German or French fixture needs.
+    #[cfg(test)]
+    pub(crate) fn with_option_layer(mut self, option: Vec<(u16, char, bool, bool)>) -> Self {
+        self.option = option
+            .into_iter()
+            .map(|(key_code, character, shift, dead)| KeyOutput {
+                key_code,
+                character,
+                shift,
+                dead,
+            })
+            .collect();
+        self
+    }
+
+    /// The same keys under another input source, as when the user switches layouts.
+    #[cfg(test)]
+    pub(crate) fn with_source(mut self, source: &str) -> Self {
+        source.clone_into(&mut self.fingerprint.selected_source);
+        self
     }
 }
 
@@ -330,6 +425,9 @@ mod macos {
     type InputSource = *const c_void;
     const KEY_ACTION_DOWN: u16 = 0;
     const NO_DEAD_KEYS_MASK: u32 = 1;
+    /// `UCKeyTranslate`'s modifier state is Carbon's modifiers shifted right by 8.
+    const SHIFT_STATE: u32 = 2;
+    const OPTION_STATE: u32 = 8;
 
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
@@ -417,29 +515,21 @@ mod macos {
             )))
         }
 
-        fn outputs(&self) -> Result<Option<LayoutTables>, ResolveError> {
+        /// What each key types with `held` (none, or Option) and then with Shift added.
+        fn outputs(&self, held: u32) -> Result<Option<Vec<KeyOutput>>, ResolveError> {
             let Some((layout, _)) = self.layout_data()? else {
                 return Ok(None);
             };
             let mut outputs = Vec::with_capacity(256);
-            let mut option_glyphs = Vec::with_capacity(256);
             for key_code in VIRTUAL_KEY_CODES {
                 for shift in [false, true] {
-                    if let Some(output) = translate(layout.cast(), key_code, shift)? {
+                    let state = held | if shift { SHIFT_STATE } else { 0 };
+                    if let Some(output) = translate(layout.cast(), key_code, state, shift)? {
                         outputs.push(output);
                     }
                 }
-                // Option is modifier state bit 3 (Carbon `optionKey >> 8`).
-                for (shift, state) in [(false, 8), (true, 10)] {
-                    if let Some(glyph) = translate_option(layout.cast(), key_code, state, shift)? {
-                        option_glyphs.push(glyph);
-                    }
-                }
             }
-            Ok(Some(LayoutTables {
-                outputs,
-                option_glyphs,
-            }))
+            Ok(Some(outputs))
         }
 
         fn layout_hash(&self) -> Result<u64, ResolveError> {
@@ -509,34 +599,32 @@ mod macos {
         let fingerprint = sources.fingerprint()?;
         // IMEs commonly expose no UCKeyboardLayout. In that case, macOS's current
         // keyboard-layout source is the authoritative layout beneath the IME.
-        let primary = match sources.selected.outputs()? {
-            Some(tables) => tables,
-            None => sources.layout.outputs()?.ok_or_else(|| {
-                ResolveError::System("current input sources expose no Unicode layout data".into())
-            })?,
+        let typing = if sources.selected.layout_data()?.is_some() {
+            &sources.selected
+        } else {
+            &sources.layout
         };
-        let ascii_fallback = sources.ascii.outputs()?.ok_or_else(|| {
+        let primary = typing.outputs(0)?.ok_or_else(|| {
+            ResolveError::System("current input sources expose no Unicode layout data".into())
+        })?;
+        let option = typing.outputs(OPTION_STATE)?.unwrap_or_default();
+        let ascii_fallback = sources.ascii.outputs(0)?.ok_or_else(|| {
             ResolveError::System("ASCII-capable input source exposes no Unicode layout data".into())
         })?;
         Ok(LayoutSnapshot {
             fingerprint,
-            primary: primary.outputs,
-            ascii_fallback: ascii_fallback.outputs,
-            option_glyphs: primary.option_glyphs,
+            primary,
+            ascii_fallback,
+            option,
         })
-    }
-
-    struct LayoutTables {
-        outputs: Vec<KeyOutput>,
-        option_glyphs: Vec<crate::shortcuts::LayoutGlyph>,
     }
 
     fn translate(
         layout: *const c_void,
         key_code: u16,
+        modifier_state: u32,
         shift: bool,
     ) -> Result<Option<KeyOutput>, ResolveError> {
-        let modifier_state = if shift { 2 } else { 0 };
         let no_dead_key = translate_raw(layout, key_code, modifier_state, NO_DEAD_KEYS_MASK)?;
         let Some(character) = no_dead_key.text else {
             return Ok(None);
@@ -546,29 +634,6 @@ mod macos {
             key_code,
             character,
             shift,
-            dead: normal.dead_key_state != 0,
-        }))
-    }
-
-    fn translate_option(
-        layout: *const c_void,
-        key_code: u16,
-        modifier_state: u32,
-        shift: bool,
-    ) -> Result<Option<crate::shortcuts::LayoutGlyph>, ResolveError> {
-        let normal = translate_raw(layout, key_code, modifier_state, 0)?;
-        let no_dead_key = translate_raw(layout, key_code, modifier_state, NO_DEAD_KEYS_MASK)?;
-        let Some(character) = no_dead_key.text.or(normal.text) else {
-            return Ok(None);
-        };
-        if character.is_control() {
-            return Ok(None);
-        }
-        Ok(Some(crate::shortcuts::LayoutGlyph {
-            key_code,
-            option: true,
-            shift,
-            character,
             dead: normal.dead_key_state != 0,
         }))
     }
@@ -657,6 +722,32 @@ mod tests {
     }
 
     #[test]
+    fn shifted_names_what_the_same_key_types_with_shift() {
+        // US: `=` and `+` share 0x18; `1` and `!` share the number row's 0x12.
+        let snapshot = LayoutSnapshot::for_test(
+            vec![
+                (0x18, '=', false, false),
+                (0x18, '+', true, false),
+                (0x45, '+', false, false),
+                (0x12, '1', false, false),
+                (0x12, '!', true, false),
+                (0x04, 'h', false, false),
+                (0x04, 'H', true, false),
+            ],
+            vec![],
+        );
+        assert_eq!(snapshot.shifted(LogicalKey::Character('=')), Some('+'));
+        assert_eq!(
+            snapshot.shifted(LogicalKey::Semantic(SemanticKey::Workspace(1))),
+            Some('!')
+        );
+        assert_eq!(snapshot.shifted(LogicalKey::Character('h')), Some('H'));
+        // `+` resolves to Shift+`=` itself, so it has no shifted twin.
+        assert_eq!(snapshot.shifted(LogicalKey::Character('+')), None);
+        assert_eq!(snapshot.shifted(LogicalKey::Character('x')), None);
+    }
+
+    #[test]
     fn reverse_lookup_resolves_exact_unmodified_character() {
         let outputs = [output(4, 'h'), output(38, 'j')];
         assert_eq!(
@@ -696,7 +787,7 @@ mod tests {
             fingerprint: fingerprint("test"),
             primary: vec![output(99, '1'), output(98, '\t')],
             ascii_fallback: vec![],
-            option_glyphs: vec![],
+            option: vec![],
         };
         assert_eq!(
             snapshot
@@ -735,7 +826,7 @@ mod tests {
             fingerprint: fingerprint("test"),
             primary: vec![output(1, 'ж'), output(2, '-')],
             ascii_fallback: vec![output(3, 'h'), output(4, '-')],
-            option_glyphs: vec![],
+            option: vec![],
         };
         assert_eq!(
             snapshot
@@ -913,6 +1004,95 @@ mod tests {
             assert!(!KEYPAD_KEY_CODES.contains(&key_code));
         }
         assert!(KEYPAD_KEY_CODES.contains(&0x5f)); // JIS KeypadComma
+    }
+
+    /// German QWERTZ's L and number row, as `UCKeyTranslate` reports them on macOS 26.
+    fn german() -> LayoutSnapshot {
+        LayoutSnapshot::for_test(
+            vec![
+                (37, 'l', false, false),
+                (37, 'L', true, false),
+                (23, '5', false, false),
+                (23, '%', true, false),
+                (26, '7', false, false),
+                (26, '/', true, false),
+                (42, '#', false, false),
+                (42, '\'', true, false),
+            ],
+            vec![],
+        )
+        .with_option_layer(vec![
+            (37, '@', false, false),
+            (23, '[', false, false),
+            (26, '|', false, false),
+            (26, '\\', true, false),
+            (42, '‘', false, false),
+            // Option+Shift+3 types `#`, which the # key types too.
+            (20, '#', true, false),
+        ])
+    }
+
+    #[test]
+    fn option_only_characters_are_the_ones_no_other_key_types() {
+        let german = german();
+        assert_eq!(german.option_only_character(37, false), Some('@'));
+        assert_eq!(german.option_only_character(23, false), Some('['));
+        assert_eq!(german.option_only_character(26, false), Some('|'));
+        assert_eq!(german.option_only_character(26, true), Some('\\'));
+        assert_eq!(german.option_only_character(42, false), Some('‘'));
+        assert_eq!(
+            german.option_only_character(20, true),
+            None,
+            "the # key types # without Option"
+        );
+        assert_eq!(german.option_only_character(37, true), None, "no output");
+        // No Option layer recorded: nothing to leave alone.
+        let bare = LayoutSnapshot::for_test(vec![(37, 'l', false, false)], vec![]);
+        assert_eq!(bare.option_only_character(37, false), None);
+    }
+
+    #[test]
+    fn option_types_ascii_punctuation_detects_layouts_needing_option_for_punctuation() {
+        assert!(german().option_types_ascii_punctuation());
+
+        // French AZERTY types `|` only on Option+Shift+L, while `@` has its own key.
+        let french = LayoutSnapshot::for_test(
+            vec![(37, 'l', false, false), (10, '@', false, false)],
+            vec![],
+        )
+        .with_option_layer(vec![(37, '|', true, false), (42, '@', false, false)]);
+        assert!(french.option_types_ascii_punctuation());
+
+        // US English produces all ASCII punctuation without Option (Option types symbols or dead keys).
+        let us = LayoutSnapshot::for_test(
+            vec![
+                (19, '@', true, false),
+                (33, '[', false, false),
+                (33, '{', true, false),
+                (30, ']', false, false),
+                (30, '}', true, false),
+                (42, '\\', false, false),
+                (42, '|', true, false),
+                (50, '~', true, false),
+            ],
+            vec![],
+        )
+        .with_option_layer(vec![
+            (37, '¬', false, false),
+            (23, '∞', false, false),
+            (45, '~', false, true),
+        ]);
+        assert!(!us.option_types_ascii_punctuation());
+    }
+
+    #[test]
+    fn the_option_layer_never_resolves_a_shortcut_s_key() {
+        // `@` is typed only with Option on German QWERTZ; a binding on `@` still needs a key
+        // that types it plainly or shifted.
+        assert_eq!(
+            german().resolve(LogicalKey::Character('@')),
+            Err(ResolveError::MissingCharacter('@'))
+        );
     }
 
     #[test]

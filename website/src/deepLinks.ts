@@ -2,7 +2,7 @@
 // for https://anoma.ly/spaceman/open/, /labs/<slug>, /features/<slug>, and /settings/<pane>.
 //
 // Used by:
-// - website/worker.ts (dynamic Cloudflare Worker responses with per-slug OG metadata)
+// - website/src/worker.ts (dynamic Cloudflare Worker responses with per-slug OG metadata)
 // - website/scripts/prerender.mjs (static HTML pages emitted into dist/)
 // - website/vite.config.ts (local dev server middleware)
 
@@ -43,12 +43,20 @@ const MAX_SLUG_LEN = 64;
 const MAX_INPUT_LEN = 200;
 
 const KNOWN_LABS: Record<string, BounceMeta> = {
+  "swipe-scrub": {
+    badge: "Labs",
+    heading: "Swipe Scrub",
+    ogTitle: "Swipe Scrub — Spaceman Labs",
+    description:
+      "Glide across workspaces with smooth trackpad momentum while the Workspace HUD tracks your gesture. Open directly in Spaceman Settings › Labs.",
+    demo: "scrolling-strip",
+  },
   "scrolling-strip": {
     badge: "Labs",
-    heading: "Scrolling Strip",
-    ogTitle: "Scrolling Strip — Spaceman Labs",
+    heading: "Swipe Scrub",
+    ogTitle: "Swipe Scrub — Spaceman Labs",
     description:
-      "A horizontal strip of windows you glide across with smooth trackpad momentum. Open directly in Spaceman Settings › Labs.",
+      "Glide across workspaces with smooth trackpad momentum while the Workspace HUD tracks your gesture. Open directly in Spaceman Settings › Labs.",
     demo: "scrolling-strip",
   },
   playground: {
@@ -62,6 +70,7 @@ const KNOWN_LABS: Record<string, BounceMeta> = {
 };
 
 const KNOWN_FEATURES: Record<string, BounceMeta> = {
+  "swipe-scrub": KNOWN_LABS["swipe-scrub"],
   "scrolling-strip": KNOWN_LABS["scrolling-strip"],
   playground: KNOWN_LABS.playground,
   workspaces: {
@@ -120,7 +129,7 @@ const KNOWN_SETTINGS: Record<string, BounceMeta> = {
     heading: "General Settings",
     ogTitle: "General Settings — Spaceman",
     description:
-      "Automatic tiling, Workspace HUD style, Launch at Login, update channel, and your config.toml file.",
+      "Automatic tiling, Workspace HUD style, Launch at login, update channel, and your config.toml file.",
     demo: "hud",
   },
   rules: {

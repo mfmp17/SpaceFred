@@ -2,10 +2,10 @@
 //! same flow and view as the live overlay, so their motion can be tried without switching a
 //! real workspace.
 
-use rune::{El, Play, Playground, col, el};
+use rune::{Cursor, El, Play, Playground, col, el};
 use spaceman::{
     Rect, WorkspaceId,
-    app::{UiHudDisplay, UiHudTile, UiHudWorkspace},
+    app::{UiHudDisplay, UiHudTile, UiHudToast, UiHudWorkspace},
     config::{HudPosition, HudStyle},
 };
 
@@ -47,6 +47,9 @@ pub struct HudPreview {
     icons: Icons,
     workspaces: Vec<DemoWorkspace>,
     visible: u8,
+    /// A status toast showing in place of the capsules, on its own flow (boxed: only the toast
+    /// scenes have one).
+    toast: Option<Box<HudFlow>>,
 }
 
 impl HudPreview {
@@ -62,6 +65,7 @@ impl HudPreview {
             icons,
             workspaces,
             visible,
+            toast: None,
         };
         let row = preview.row(None);
         preview.flow.trigger(row, 0);
@@ -69,6 +73,22 @@ impl HudPreview {
         preview.flow.mark_drawn();
         preview.flow.tick(FRESH_MS);
         preview
+    }
+
+    /// The demo desktop on its first workspace with `toast` up, at rest.
+    fn toasting(toast: UiHudToast) -> Self {
+        let mut preview = Self::showing(1, demo());
+        let mut flow = HudFlow::new(true);
+        flow.trigger_toast(toast, 0);
+        flow.mark_drawn();
+        flow.tick(FRESH_MS);
+        preview.toast = Some(Box::new(flow));
+        preview
+    }
+
+    /// The demo desktop for Settings' Customize sheet, on its first workspace.
+    pub(crate) fn sample() -> Self {
+        Self::showing(1, demo())
     }
 
     /// The row the runtime would send: every occupied workspace and the visible one.
@@ -85,6 +105,7 @@ impl HudPreview {
                 .filter_map(|(workspace, number)| hud_workspace(number, workspace))
                 .collect(),
             order: Vec::new(),
+            portrait: false,
         }
     }
 
@@ -96,7 +117,7 @@ impl HudPreview {
 
 fn hud_workspace(number: u8, workspace: &DemoWorkspace) -> Option<UiHudWorkspace> {
     let count = workspace.apps.len() as i32;
-    let tiles = workspace
+    let tiles: Vec<UiHudTile> = workspace
         .apps
         .iter()
         .zip(0..)
@@ -106,9 +127,14 @@ fn hud_workspace(number: u8, workspace: &DemoWorkspace) -> Option<UiHudWorkspace
             bundle: Some((*bundle).to_owned()),
         })
         .collect();
+    let fullscreen = workspace.shape == Shape::Fullscreen;
+    let front_tile = fullscreen
+        .then(|| tiles.first().map(|tile| tile.key))
+        .flatten();
     Some(UiHudWorkspace {
         workspace: WorkspaceId::new(number).ok()?,
-        fullscreen: workspace.shape == Shape::Fullscreen,
+        fullscreen,
+        front_tile,
         tiles,
         floating: Vec::new(),
     })
@@ -173,12 +199,7 @@ pub fn stage(preview: &HudPreview, p: Paint, reduce_motion: bool) -> El {
             .find(|entry| entry.workspace == visible)
     });
     if let Some(entry) = visible {
-        let tiles = if entry.fullscreen {
-            &entry.tiles[..entry.tiles.len().min(1)]
-        } else {
-            &entry.tiles[..]
-        };
-        for tile in tiles {
+        for tile in shown_tiles(entry) {
             let frame = grow::scale_tile(tile.rect, PAD, inner_w, inner_h, 4.0, 12.0);
             windows = windows.child(stage_window(tile.key, frame, p));
         }
@@ -189,6 +210,23 @@ pub fn stage(preview: &HudPreview, p: Paint, reduce_motion: bool) -> El {
                 pill::slot(view, HudPosition::Bottom, style, &preview.icons, STAGE_W, p)
             }))
         };
+    let toast = preview.toast.as_ref().and_then(|flow| {
+        flow.mark_drawn();
+        let view = flow.toast_view(reduce_motion)?;
+        Some(
+            el().key("toast")
+                .w_full()
+                .child(pill::toast_slot(&view, HudPosition::Bottom, p)),
+        )
+    });
+    let capsules = if toast.is_some() {
+        vec![]
+    } else {
+        vec![
+            capsule("icons", HudStyle::Icons),
+            capsule("layouts", HudStyle::Layouts),
+        ]
+    };
     let mock = col()
         .key("desktop-mock")
         .w(STAGE_W)
@@ -201,8 +239,8 @@ pub fn stage(preview: &HudPreview, p: Paint, reduce_motion: bool) -> El {
         .center_y()
         .child(windows)
         .child(el().key("screen-spacer").grow(1.0))
-        .child(capsule("icons", HudStyle::Icons))
-        .child(capsule("layouts", HudStyle::Layouts));
+        .children(toast)
+        .children(capsules);
 
     col()
         .key("hud-stage")
@@ -211,6 +249,107 @@ pub fn stage(preview: &HudPreview, p: Paint, reduce_motion: bool) -> El {
         .padding(32.0)
         .center()
         .child(mock)
+}
+
+fn shown_tiles(entry: &UiHudWorkspace) -> Vec<&UiHudTile> {
+    if entry.fullscreen {
+        entry.front().into_iter().collect()
+    } else {
+        entry.tiles.iter().collect()
+    }
+}
+
+/// From the miniature's edge to the capsule resting on it.
+const MINIATURE_EDGE: f32 = 16.0;
+/// Around and between the miniature's windows: half on the display, half on each window.
+const MINIATURE_GAP: f32 = 2.0;
+
+/// The Customize sheet's miniature: a display `size` big showing the demo workspace's windows
+/// and the real capsule at full size, in `style`, resting `MINIATURE_EDGE` from the edge
+/// `position` names. It is also the control: pressing its top or bottom half moves the capsule
+/// there, on the row's own spring.
+pub fn miniature(
+    preview: &HudPreview,
+    position: HudPosition,
+    style: HudStyle,
+    (width, height): (f32, f32),
+    p: Paint,
+    reduce_motion: bool,
+) -> El {
+    preview.flow.mark_drawn();
+    let view = preview.flow.view(reduce_motion);
+    let mut display = el()
+        .key("hud-miniature")
+        .role("group")
+        .label("Workspace HUD preview")
+        .size(width, height)
+        .radius(p.k.radius.lg)
+        .clip_rounded(p.k.radius.lg)
+        .fill(p.k.c.bg_deep)
+        .border(p.hair, p.k.c.border_weak);
+    let visible = view.as_ref().and_then(|view| {
+        let visible = view.row.visible?;
+        view.row
+            .workspaces
+            .iter()
+            .find(|entry| entry.workspace == visible)
+    });
+    for tile in visible.map(shown_tiles).into_iter().flatten() {
+        let (x, y, w, h) = grow::scale_tile(
+            tile.rect,
+            MINIATURE_GAP,
+            width - 2.0 * MINIATURE_GAP,
+            height - 2.0 * MINIATURE_GAP,
+            MINIATURE_GAP,
+            12.0,
+        );
+        // Windows sit 4 pt inside the display's 8 pt corner, so theirs is 4.
+        display = display.child(
+            el().key(format!("window{}", tile.key))
+                .absolute(x, y)
+                .size(w, h)
+                .radius(p.k.radius.sm)
+                .fill(p.k.c.layer_01)
+                .border(p.hair, p.k.c.border_weak)
+                .a11y_hidden(),
+        );
+    }
+    let half = |key: &str, label: &str, top: bool, to: HudPosition| {
+        el().key(key)
+            .role("button")
+            .label(label)
+            .pin(
+                Some(0.0),
+                top.then_some(0.0),
+                Some(0.0),
+                (!top).then_some(0.0),
+            )
+            .h(height / 2.0)
+            .cursor(Cursor::Pointer)
+            .on_press(move |ui: &mut Ui| ui.set_hud_position(to))
+    };
+    let rest = match position {
+        HudPosition::Bottom => height - MINIATURE_EDGE - pill::PILL_HEIGHT,
+        HudPosition::Top => MINIATURE_EDGE,
+    };
+    display
+        .child(half("show-top", "Show at the top", true, HudPosition::Top))
+        .child(half(
+            "show-bottom",
+            "Show at the bottom",
+            false,
+            HudPosition::Bottom,
+        ))
+        .child(
+            el().key("capsule")
+                .absolute(0.0, rest)
+                .w(width)
+                .motion(pill::ROW)
+                .children(
+                    view.as_ref()
+                        .map(|view| pill::slot(view, position, style, &preview.icons, width, p)),
+                ),
+        )
 }
 
 fn stage_window(key: u64, (x, y, w, h): (f32, f32, f32, f32), p: Paint) -> El {
@@ -385,4 +524,66 @@ pub(crate) const SCENES: &[Scene] = &[
     ("hud-empty", |ui| hud_scene(ui, 4, demo())),
     ("hud-fullscreen", |ui| hud_scene(ui, 3, demo())),
     ("hud-many", |ui| hud_scene(ui, 7, many())),
+    ("hud-toast-paused", |ui| {
+        toast_scene(ui, UiHudToast::paused("Tiling paused — built-in display"));
+    }),
+    ("hud-toast-secure-input", |ui| {
+        toast_scene(
+            ui,
+            UiHudToast::paused("⌥ shortcuts paused — Secure Input active (1Password)"),
+        );
+    }),
 ];
+
+fn toast_scene(ui: &mut Ui, toast: UiHudToast) {
+    reset_fixture(ui, Pane::Rules);
+    ui.hud_preview = Some(HudPreview::toasting(toast));
+}
+
+#[cfg(test)]
+mod miniature_tests {
+    use super::*;
+
+    #[test]
+    fn shown_tiles_draws_only_front_tile_in_fullscreen_layout() {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let mut entry = UiHudWorkspace {
+            workspace: WorkspaceId::ONE,
+            tiles: vec![
+                UiHudTile {
+                    key: 1,
+                    rect,
+                    bundle: None,
+                },
+                UiHudTile {
+                    key: 2,
+                    rect,
+                    bundle: None,
+                },
+            ],
+            front_tile: Some(2),
+            fullscreen: false,
+            floating: Vec::new(),
+        };
+        assert_eq!(
+            shown_tiles(&entry)
+                .iter()
+                .map(|t| t.key)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        entry.fullscreen = true;
+        assert_eq!(
+            shown_tiles(&entry)
+                .iter()
+                .map(|t| t.key)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+    }
+}

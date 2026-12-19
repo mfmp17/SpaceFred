@@ -17,8 +17,10 @@ use block2::RcBlock;
 use objc2::{rc::Retained, rc::autoreleasepool, runtime::ProtocolObject};
 use objc2_app_kit::{
     NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace,
-    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
-    NSWorkspaceDidTerminateApplicationNotification,
+    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceDidHideApplicationNotification, NSWorkspaceDidLaunchApplicationNotification,
+    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceDidUnhideApplicationNotification,
+    NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_application_services::{AXError, AXObserver, AXUIElement};
 use objc2_core_foundation::{
@@ -75,6 +77,17 @@ struct EventInvalidation {
 }
 
 impl EventInvalidation {
+    /// Marks window state dirty so the next tick observes at once.
+    fn invalidate(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// An application was hidden or unhidden: its windows left or rejoined the
+    /// screen, so the next tick observes at once.
+    fn app_visibility_changed(&self) {
+        self.invalidate();
+    }
+
     fn take_dirty(&self, last_title_refresh: &Cell<Option<Instant>>, now: Instant) -> bool {
         let dirty = self.dirty.swap(false, Ordering::AcqRel);
         let titles = !dirty
@@ -147,6 +160,21 @@ impl WindowEventMonitor {
         }
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub fn inert() -> Self {
+        Self {
+            invalidation: Arc::new(EventInvalidation::default()),
+            waker: Arc::new(Waker {
+                writer: Mutex::new(None),
+            }),
+            stopped: Arc::new(AtomicBool::new(true)),
+            thread: None,
+            workspace_observers: Vec::new(),
+            last_title_refresh: Cell::new(None),
+        }
+    }
+
     /// Whether windows changed since the last call. Title-only changes count
     /// at most once per `TITLE_REFRESH_INTERVAL`; the rest stay pending.
     pub fn take_dirty(&self) -> bool {
@@ -168,7 +196,7 @@ impl WindowEventMonitor {
     }
 
     pub fn invalidate(&self) {
-        self.invalidation.dirty.store(true, Ordering::Release);
+        self.invalidation.invalidate();
     }
 
     /// Asks the AX thread to re-read the running applications. Launches and
@@ -189,10 +217,12 @@ impl Default for WindowEventMonitor {
 
 impl Drop for WindowEventMonitor {
     fn drop(&mut self) {
-        let center = NSWorkspace::sharedWorkspace().notificationCenter();
-        for observer in self.workspace_observers.drain(..) {
-            // SAFETY: `observer` is a token returned by `addObserverForName:...` on this center.
-            unsafe { center.removeObserver(observer.as_ref()) };
+        if !self.workspace_observers.is_empty() {
+            let center = NSWorkspace::sharedWorkspace().notificationCenter();
+            for observer in self.workspace_observers.drain(..) {
+                // SAFETY: `observer` is a token returned by `addObserverForName:...` on this center.
+                unsafe { center.removeObserver(observer.as_ref()) };
+            }
         }
         self.stopped.store(true, Ordering::Release);
         // Closing the write end wakes `CFFileDescriptor` immediately with EOF.
@@ -207,9 +237,10 @@ fn title_refresh_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.saturating_duration_since(last) >= TITLE_REFRESH_INTERVAL)
 }
 
-/// Subscribes to application activation, launch, and termination. `NSWorkspace`
-/// posts these on the main thread; each block only sets a flag and, for launch
-/// and termination, wakes the AX thread to re-read the running applications.
+/// Subscribes to application activation, hiding, launch, termination, Space
+/// changes, and display wake. `NSWorkspace` posts these on the main thread;
+/// each block only sets a flag and, for launch and termination, wakes the AX
+/// thread to re-read the running applications.
 fn observe_workspace(
     invalidation: &Arc<EventInvalidation>,
     waker: &Arc<Waker>,
@@ -228,12 +259,53 @@ fn observe_workspace(
         let activate = RcBlock::new(move |_: NonNull<NSNotification>| {
             activated.frontmost_changed.store(true, Ordering::Release);
         });
-        let mut observers = Vec::with_capacity(3);
+        let mut observers = Vec::with_capacity(7);
         // SAFETY: AppKit's notification name constants are immutable statics.
         observers.push(observe(
             unsafe { NSWorkspaceDidActivateApplicationNotification },
             activate,
         ));
+        // A Space slide shows both Spaces' windows at once; the worker holds
+        // layout until it settles (#334, #329).
+        let space_changed = RcBlock::new(|_: NonNull<NSNotification>| {
+            super::spaces::note_active_space_change();
+        });
+        // SAFETY: Same as above.
+        observers.push(observe(
+            unsafe { NSWorkspaceActiveSpaceDidChangeNotification },
+            space_changed,
+        ));
+        // Periodic fallback refreshes pause while displays sleep; wake marks
+        // `dirty` so the next tick retiles immediately without waiting for the
+        // next fallback interval.
+        let screens_woke_invalidation = Arc::clone(invalidation);
+        let screens_woke = RcBlock::new(move |_: NonNull<NSNotification>| {
+            screens_woke_invalidation.invalidate();
+        });
+        // SAFETY: Same as above.
+        observers.push(observe(
+            unsafe { NSWorkspaceScreensDidWakeNotification },
+            screens_woke,
+        ));
+        // ⌘H posts no window notification (unlike ⌘M's `AXWindowMiniaturized`), so without
+        // these the siblings waited for the fallback refresh before re-filling the hole.
+        // SAFETY: Same as above.
+        let visibility = unsafe {
+            [
+                (NSWorkspaceDidHideApplicationNotification, false),
+                (NSWorkspaceDidUnhideApplicationNotification, true),
+            ]
+        };
+        for (name, unhidden) in visibility {
+            let invalidation = Arc::clone(invalidation);
+            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+                if unhidden {
+                    super::spaces::note_application_unhidden();
+                }
+                invalidation.app_visibility_changed();
+            });
+            observers.push(observe(name, block));
+        }
         // SAFETY: Same as above.
         let lifecycle = unsafe {
             [
@@ -565,6 +637,19 @@ impl EventRegistration {
     }
 }
 
+thread_local! {
+    static AX_WINDOW_CREATED: CFRetained<CFString> = CFString::from_static_str("AXWindowCreated");
+    static AX_TITLE_CHANGED: CFRetained<CFString> = CFString::from_static_str("AXTitleChanged");
+    static AX_WINDOW_NOTIFICATIONS: [CFRetained<CFString>; 6] = [
+        CFString::from_static_str("AXUIElementDestroyed"),
+        CFString::from_static_str("AXMoved"),
+        CFString::from_static_str("AXResized"),
+        CFString::from_static_str("AXWindowMiniaturized"),
+        CFString::from_static_str("AXWindowDeminiaturized"),
+        CFString::from_static_str("AXTitleChanged"),
+    ];
+}
+
 unsafe extern "C-unwind" fn window_event_callback(
     observer: NonNull<AXObserver>,
     element: NonNull<AXUIElement>,
@@ -573,8 +658,8 @@ unsafe extern "C-unwind" fn window_event_callback(
 ) {
     // SAFETY: Core Foundation guarantees `notification` is a valid `CFString` for the callback.
     let notification = unsafe { notification.as_ref() };
-    let window_created = notification == &*CFString::from_static_str("AXWindowCreated");
-    let title_changed = notification == &*CFString::from_static_str("AXTitleChanged");
+    let window_created = AX_WINDOW_CREATED.with(|created| notification == &**created);
+    let title_changed = AX_TITLE_CHANGED.with(|changed| notification == &**changed);
     // SAFETY: `refcon` was created from `Arc::as_ptr(&invalidation)` and stays valid until the
     // event thread removes all sources before `WindowEventMonitor` drops the `Arc`.
     if let Some(invalidation) = unsafe { refcon.cast::<EventInvalidation>().as_ref() } {
@@ -614,19 +699,12 @@ fn subscribe_window_notifications(
 
 fn subscribe_one_window(observer: &AXObserver, window: &AXUIElement, refcon: *mut c_void) {
     set_ax_timeout(window);
-    for notification in [
-        "AXUIElementDestroyed",
-        "AXMoved",
-        "AXResized",
-        "AXWindowMiniaturized",
-        "AXWindowDeminiaturized",
-        "AXTitleChanged",
-    ] {
-        // SAFETY: `observer` and `window` are live AX objects and `refcon` outlives the observer.
-        let _: AXError = unsafe {
-            observer.add_notification(window, &CFString::from_static_str(notification), refcon)
-        };
-    }
+    AX_WINDOW_NOTIFICATIONS.with(|notifications| {
+        for notification in notifications {
+            // SAFETY: `observer` and `window` are live AX objects and `refcon` outlives the observer.
+            let _: AXError = unsafe { observer.add_notification(window, notification, refcon) };
+        }
+    });
 }
 
 pub(super) fn running_application_instances() -> Vec<AppInstanceId> {
@@ -746,6 +824,18 @@ mod schedule_tests {
         let soon = due + Duration::from_millis(1);
         assert!(invalidation.take_dirty(&last, soon));
         assert!(!invalidation.take_dirty(&last, soon + TITLE_REFRESH_INTERVAL));
+    }
+
+    #[test]
+    fn hiding_an_app_refreshes_on_the_next_tick() {
+        let invalidation = EventInvalidation::default();
+        let last = Cell::new(None);
+        let now = Instant::now();
+        assert!(!invalidation.take_dirty(&last, now));
+        invalidation.app_visibility_changed();
+        // Not held back like a title change: the next tick refreshes.
+        assert!(invalidation.take_dirty(&last, now + Duration::from_millis(1)));
+        assert!(!invalidation.take_dirty(&last, now + Duration::from_millis(2)));
     }
 
     #[test]

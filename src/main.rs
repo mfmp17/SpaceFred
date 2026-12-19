@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     env, fs,
     io::{self, Write},
     process::ExitCode,
@@ -14,6 +14,8 @@ use std::{
 mod cli;
 
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
+use spaceman::live::window_scope::WindowScope;
 use spaceman::{
     Engine, Model, NativeObservation, Reconciliation, ReconciliationEvidence, Settings, reconcile,
 };
@@ -81,6 +83,8 @@ fn main() -> ExitCode {
             .and_then(|hours| run_doctor(Some(hours))),
         ("config-check", [path]) => spaceman::config::load_path(std::path::Path::new(path))
             .map(|_| "configuration is valid".into()),
+        #[cfg(target_os = "macos")]
+        ("ctl", ["restore-command-tab"]) => restore_command_tab(&arguments),
         #[cfg(target_os = "macos")]
         ("ctl", _) => spaceman::control::send(&arguments),
         #[cfg(target_os = "macos")]
@@ -160,15 +164,64 @@ fn print_usage(executable: &str) {
 fn run_doctor(hours: Option<u64>) -> Result<String, String> {
     let (live, rotated) = spaceman::journal::default_paths().ok_or("HOME is unavailable")?;
     let (lines, skipped) = spaceman::journal::read(&[&rotated, &live])?;
+    let now = spaceman::journal::unix_millis();
+    let since = doctor_since(now, hours);
+    #[cfg(target_os = "macos")]
+    let report =
+        spaceman::journal::summarize_with_input(&lines, since, now, skipped, &live_input());
+    #[cfg(not(target_os = "macos"))]
+    let report = spaceman::journal::summarize(&lines, since, now, skipped);
     if lines.is_empty() && skipped == 0 {
+        // The live Input & Shortcuts state still helps before the agent ever ran.
+        let rest = report
+            .strip_prefix("No journal events in this period.")
+            .unwrap_or_default();
         return Ok(format!(
-            "No arrangement journal at {} yet. It is written by a running SpaceFred agent.",
+            "No arrangement journal at {} yet. It is written by a running SpaceFred agent.{rest}",
             live.display()
         ));
     }
-    let now = spaceman::journal::unix_millis();
-    let since = doctor_since(now, hours);
-    Ok(spaceman::journal::summarize(&lines, since, now, skipped))
+    Ok(report)
+}
+
+/// Secure Event Input as this process reads it now, and whether the configured shortcuts
+/// pause under it. Names the holding app only, never a window.
+#[cfg(target_os = "macos")]
+fn live_input() -> spaceman::journal::LiveInput {
+    use spaceman::macos::secure_input;
+    let secure_input = if secure_input::enabled() {
+        match secure_input::holder() {
+            Some(holder) => format!(
+                "active (pid {}, {})",
+                holder.pid,
+                holder.name.as_deref().unwrap_or("unknown app")
+            ),
+            None => "active (macOS reports no holder)".to_owned(),
+        }
+    } else {
+        "off".to_owned()
+    };
+    let config = spaceman::config::Config::load().ok();
+    let shortcuts = config.as_ref().map(spaceman::config::Config::shortcuts);
+    spaceman::journal::LiveInput {
+        secure_input,
+        command_tab: spaceman::macos::symbolic_hotkeys::override_status(),
+        modifier_immune: shortcuts.map(|shortcuts| shortcuts.modifier.works_during_secure_input()),
+        paused_bindings: shortcuts.map_or(
+            0,
+            spaceman::shortcuts::Shortcuts::bindings_paused_by_secure_input,
+        ),
+    }
+}
+
+/// `spaceman ctl restore-command-tab`: a running agent lets go of `⌘Tab` and turns it back on;
+/// with no agent (or one that does not answer), this process turns it back on itself.
+#[cfg(target_os = "macos")]
+fn restore_command_tab(arguments: &[String]) -> Result<String, String> {
+    match spaceman::control::send(arguments) {
+        Ok(message) => Ok(message),
+        Err(_) => spaceman::macos::symbolic_hotkeys::restore_command_tab(),
+    }
 }
 
 fn doctor_since(now: u64, hours: Option<u64>) -> u64 {
@@ -292,10 +345,19 @@ fn configured_spacing() -> spaceman::spacing::Spacing {
 }
 
 #[cfg(target_os = "macos")]
+fn configured_layout() -> spaceman::config::LayoutMode {
+    spaceman::config::Config::load()
+        .map(|config| config.layout())
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
 fn run_retile(should_apply: bool) -> Result<SnapshotOutput, String> {
     let (observation, settings) =
         spaceman::macos::snapshot(1).map_err(|error| error.to_string())?;
-    let settings = settings.spaced(configured_spacing());
+    let settings = settings
+        .spaced(configured_spacing())
+        .with_layout(configured_layout());
     if should_apply
         && observation
             .applications
@@ -304,12 +366,12 @@ fn run_retile(should_apply: bool) -> Result<SnapshotOutput, String> {
     {
         return Err("refusing to apply an incomplete window observation".into());
     }
-    let reconciliation = reconcile(
-        &Model::default(),
-        &observation,
-        &ReconciliationEvidence::default(),
-        &settings,
-    );
+    let mut engine = spaceman::Engine::default();
+    let ticket = engine.begin_cycle();
+    let mut reconciliation = engine
+        .accept(ticket, &observation, &settings)
+        .map_err(|error| format!("reconciliation rejected stale cycle: {error:?}"))?;
+    reconciliation.placements = engine.placements(&settings);
     let apply_results =
         should_apply.then(|| spaceman::macos::apply(&reconciliation.placements, &settings));
     Ok(SnapshotOutput {
@@ -344,6 +406,7 @@ fn run_watch(
         }
         .map_err(|error| error.to_string())?;
         settings.spacing = configured_spacing();
+        settings.layout = configured_layout();
         if let Some(initial_window_id) = initial_window_id {
             let active_scope = match &mut scope {
                 Some(scope) => scope,
@@ -388,6 +451,7 @@ fn run_persistent(should_apply: bool) -> Result<String, String> {
     let mut engine = Engine::default();
     let mut known_apps = HashMap::new();
     let spacing = configured_spacing();
+    let layout = configured_layout();
     let mut output = io::BufWriter::new(io::stdout().lock());
     let mut completed_cycles = 0_u64;
 
@@ -397,9 +461,10 @@ fn run_persistent(should_apply: bool) -> Result<String, String> {
         let (mut observation, mut settings) = match spaceman::macos::snapshot(ticket.cycle) {
             Ok(snapshot) => snapshot,
             Err(spaceman::macos::SnapshotError::AccessibilityPermissionRequired) => {
-                return Err(
-                    "Accessibility permission is required for the persistent runtime".into(),
-                );
+                return Err(format!(
+                    "{} permission is required for the persistent runtime",
+                    spaceman::permission_guide::list_name()
+                ));
             }
             Err(error) => {
                 eprintln!(
@@ -420,6 +485,7 @@ fn run_persistent(should_apply: bool) -> Result<String, String> {
         }
         spaceman::live::add_absent_applications(&mut observation, &mut known_apps);
         settings.spacing = spacing;
+        settings.layout = layout;
         let reconciliation = engine
             .accept(ticket, &observation, &settings)
             .map_err(|error| format!("stale synchronous cycle: {error:?}"))?;
@@ -460,102 +526,6 @@ fn run_persistent(should_apply: bool) -> Result<String, String> {
     .to_string())
 }
 
-#[cfg(target_os = "macos")]
-struct WindowScope {
-    app: spaceman::AppInstanceId,
-    bundle_id: String,
-    frame: spaceman::Rect,
-    output: spaceman::Rect,
-    excluded_window_ids: HashSet<u32>,
-    authorized_window_ids: HashSet<u32>,
-    missing_cycles: u8,
-}
-
-#[cfg(target_os = "macos")]
-impl WindowScope {
-    fn discover(
-        observation: &NativeObservation,
-        window_id: u32,
-        output: spaceman::Rect,
-    ) -> Result<Self, String> {
-        observation
-            .applications
-            .iter()
-            .find_map(|app| match app {
-                spaceman::AppObservation::Complete { app, windows, .. } => windows
-                    .iter()
-                    .find(|window| window.id.window_id == window_id)
-                    .map(|window| Self {
-                        app: app.id.clone(),
-                        bundle_id: app.bundle_id.clone(),
-                        frame: window.frame,
-                        output,
-                        excluded_window_ids: windows
-                            .iter()
-                            .filter(|existing| existing.id.window_id != window_id)
-                            .map(|existing| existing.id.window_id)
-                            .collect(),
-                        authorized_window_ids: HashSet::from([window_id]),
-                        missing_cycles: 0,
-                    }),
-                _ => None,
-            })
-            .ok_or_else(|| format!("window {window_id} is not currently eligible"))
-    }
-
-    fn filter(&mut self, observation: &mut NativeObservation) {
-        let mut scoped = observation
-            .applications
-            .drain(..)
-            .find(|app| app.app_id() == &self.app);
-        if let Some(spaceman::AppObservation::Complete {
-            focused, windows, ..
-        }) = &mut scoped
-        {
-            windows.retain(|window| {
-                !self.excluded_window_ids.contains(&window.id.window_id)
-                    && window.frame.approximately_equals(self.frame, 100)
-            });
-            let selected = focused
-                .as_ref()
-                .and_then(|focused| windows.iter().find(|window| window.id == *focused))
-                .or_else(|| {
-                    windows
-                        .iter()
-                        .find(|window| self.authorized_window_ids.contains(&window.id.window_id))
-                })
-                .or_else(|| (windows.len() == 1).then(|| &windows[0]))
-                .map(|window| window.id.clone());
-            windows.retain(|window| selected.as_ref() == Some(&window.id));
-            if let Some(selected) = selected {
-                self.authorized_window_ids.insert(selected.window_id);
-                *focused = focused.take().filter(|focused| focused == &selected);
-                self.missing_cycles = 0;
-                if let Some(scoped) = scoped {
-                    observation.applications = vec![scoped];
-                }
-                return;
-            }
-        }
-        self.missing_cycles = self.missing_cycles.saturating_add(1);
-        observation.applications = vec![if self.missing_cycles <= 8 {
-            spaceman::AppObservation::Unavailable {
-                app: self.app.clone(),
-                error: "scoped window is settling or absent".into(),
-            }
-        } else {
-            spaceman::AppObservation::Complete {
-                app: spaceman::ObservedApplication {
-                    id: self.app.clone(),
-                    bundle_id: self.bundle_id.clone(),
-                },
-                focused: None,
-                windows: Vec::new(),
-            }
-        }];
-    }
-}
-
 fn run_replay(path: &str) -> Result<ReplayOutput, String> {
     let input =
         fs::read_to_string(path).map_err(|error| format!("failed to read {path}: {error}"))?;
@@ -577,11 +547,7 @@ fn run_replay(path: &str) -> Result<ReplayOutput, String> {
 
     for observation in replay.observations {
         let result = reconcile(&model, &observation, &evidence, &replay.settings);
-        evidence.previous_placements = result
-            .placements
-            .iter()
-            .map(|placement| (placement.slot, placement.frame))
-            .collect();
+        evidence.record(&observation, &result);
         model = result.model.clone();
         steps.push(result);
     }

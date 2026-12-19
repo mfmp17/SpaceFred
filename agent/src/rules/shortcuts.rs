@@ -10,21 +10,27 @@ use toml_edit::{Item, Table, TableLike, value};
 
 use super::{
     Doc,
-    comments::{merge_detached_comments, prepend_key_comment, remove_table_key},
+    comments::{
+        explicit_table_position, merge_detached_comments, prepend_key_comment, remove_table_key,
+    },
 };
 
 impl Doc {
     /// `[shortcuts]` as Spaceman reads it, or the built-ins while the file has an error.
+    /// Cached on `Doc` and invalidated automatically on any document mutation.
     pub fn shortcuts(&self) -> Shortcuts {
-        spaceman::config::Config::parse(&self.source())
-            .map(|config| config.shortcuts().clone())
-            .unwrap_or_default()
+        self.doc.shortcuts()
     }
 
-    /// Whether `[shortcuts]` changes anything from the built-in shortcuts.
+    /// Whether `[shortcuts]` customizes any shortcut shown in Settings › Shortcuts.
+    /// `option_click_keep_visible` is a `config.toml`-only preference and does not count as
+    /// custom shortcuts.
     pub fn has_custom_shortcuts(&self) -> bool {
-        self.shortcuts_table()
-            .is_some_and(|table| !table.is_empty())
+        self.shortcuts_table().is_some_and(|table| {
+            table
+                .iter()
+                .any(|(key, _)| key != "option_click_keep_visible")
+        })
     }
 
     /// Gives `command` (in `spaceman ctl` syntax) the one chord `chord`, or none at all.
@@ -36,8 +42,13 @@ impl Doc {
         let shortcuts = self.shortcuts();
         let named = self.named_workspaces();
         let default = default.filter(|_| shortcuts.defaults);
+        let shortcuts_header = self
+            .doc
+            .get("shortcuts")
+            .and_then(Item::as_table)
+            .and_then(explicit_table_position);
         let bindings = self.bindings_mut();
-        let bindings_pos = bindings.position();
+        let bindings_pos = explicit_table_position(bindings).or(shortcuts_header);
         let ours = bound_keys(bindings, |bound| bound == Some(&target));
         let mut vacated_built_ins = Vec::new();
         let mut detached = None;
@@ -113,8 +124,13 @@ impl Doc {
         }
         if shortcuts.defaults {
             let named = self.named_workspaces();
+            let shortcuts_header = self
+                .doc
+                .get("shortcuts")
+                .and_then(Item::as_table)
+                .and_then(explicit_table_position);
             let bindings = self.bindings_mut();
-            let bindings_pos = bindings.position();
+            let bindings_pos = explicit_table_position(bindings).or(shortcuts_header);
             let unbound = bound_keys(bindings, |bound| bound.is_none());
             let overridden = bound_keys(bindings, |bound| bound.is_some());
             let mut suppress_moved = Vec::new();
@@ -153,7 +169,7 @@ impl Doc {
         }
         if modifier == Modifiers::OPTION {
             self.shortcuts_table_mut();
-            self.remove_key_in_table("shortcuts", "modifier");
+            self.remove_key_in_table(&["shortcuts"], "modifier");
         } else {
             let table = self.shortcuts_table_mut();
             super::set_table_item(table, "modifier", value(modifier.source()));
@@ -161,9 +177,20 @@ impl Doc {
         self.tidy_shortcuts();
     }
 
-    /// Back to the built-in shortcuts: `[shortcuts]` leaves the file.
+    /// Back to the built-in shortcuts: `[shortcuts]` leaves the file, keeping
+    /// `option_click_keep_visible` if configured in `config.toml`.
     pub fn reset_shortcuts(&mut self) {
-        self.remove_table("shortcuts");
+        if self
+            .shortcuts_table()
+            .is_some_and(|table| table.contains_key("option_click_keep_visible"))
+        {
+            self.remove_key_in_table(&["shortcuts"], "defaults");
+            self.remove_key_in_table(&["shortcuts"], "modifier");
+            self.remove_subtable("shortcuts", "bindings");
+            self.tidy_shortcuts();
+        } else {
+            self.remove_table("shortcuts");
+        }
     }
 
     /// Puts Switch to space 1–10 back on their built-in chords and leaves every other shortcut.
@@ -183,15 +210,11 @@ impl Doc {
     }
 
     fn shortcuts_table_mut(&mut self) -> &mut Table {
-        table_at(self.doc.entry("shortcuts").or_insert_with(implicit_table))
+        promote_table_at(self.doc.as_table_mut(), "shortcuts", true)
     }
 
     fn bindings_mut(&mut self) -> &mut Table {
-        table_at(
-            self.shortcuts_table_mut()
-                .entry("bindings")
-                .or_insert(Item::Table(Table::new())),
-        )
+        promote_table_at(self.shortcuts_table_mut(), "bindings", false)
     }
 
     /// Drops a `[shortcuts.bindings]` or `[shortcuts]` table an edit emptied.
@@ -217,14 +240,60 @@ impl Doc {
     }
 }
 
-/// `item` as a standard table: an inline one becomes a table section, anything else a new one.
-fn table_at(item: &mut Item) -> &mut Table {
-    if let Item::Value(toml_edit::Value::InlineTable(inline)) = item {
-        *item = Item::Table(std::mem::take(inline).into_table());
+/// Returns `parent[name]` as a standard `Table`, promoting an inline table cleanly:
+/// any leading comments/blank lines on `Key::leaf_decor()` move onto the new table's own
+/// `decor` (and `leaf_decor` is cleared so `toml_edit` never emits them inside `[...]`).
+fn promote_table_at<'a>(
+    parent: &'a mut Table,
+    name: &str,
+    implicit_if_missing: bool,
+) -> &'a mut Table {
+    if matches!(
+        parent.get(name),
+        Some(Item::Value(toml_edit::Value::InlineTable(_)))
+    ) {
+        let prefix = parent
+            .key(name)
+            .and_then(|key| key.leaf_decor().prefix())
+            .and_then(toml_edit::RawString::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(mut key) = parent.key_mut(name) {
+            key.leaf_decor_mut().clear();
+        }
+        if let Some(Item::Value(toml_edit::Value::InlineTable(inline))) = parent.get_mut(name) {
+            let suffix = inline
+                .decor()
+                .suffix()
+                .and_then(toml_edit::RawString::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            let mut promoted = std::mem::take(inline).into_table();
+            if let Some(prefix) = prefix {
+                promoted.decor_mut().set_prefix(prefix);
+            }
+            if let Some(suffix) = suffix {
+                promoted.decor_mut().set_suffix(suffix);
+            }
+            if let Some(slot) = parent.get_mut(name) {
+                *slot = Item::Table(promoted);
+            }
+        }
+    } else if parent.get(name).is_some_and(|item| !item.is_table()) {
+        if let Some(mut key) = parent.key_mut(name) {
+            key.leaf_decor_mut().clear();
+        }
+        if let Some(slot) = parent.get_mut(name) {
+            *slot = Item::Table(Table::new());
+        }
     }
-    if !item.is_table() {
-        *item = Item::Table(Table::new());
-    }
+    let item = parent.entry(name).or_insert_with(|| {
+        if implicit_if_missing {
+            implicit_table()
+        } else {
+            Item::Table(Table::new())
+        }
+    });
     let Item::Table(table) = item else {
         unreachable!("just made a table")
     };

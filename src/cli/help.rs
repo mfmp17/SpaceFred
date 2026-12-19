@@ -12,9 +12,9 @@ pub(crate) fn root_usage(executable: &str) -> String {
         format!("       {executable} --help | --version"),
         String::new(),
         "Configuration commands:".into(),
-        format!("  {executable} config <path|show|get|set|check> ..."),
+        format!("  {executable} config <path|show|get|set|reset|check> ..."),
         format!("  {executable} rules <list|add|remove> ..."),
-        format!("  {executable} workspaces <list|assign|clear> ..."),
+        format!("  {executable} workspaces <list|assign|launch|clear> ..."),
         format!("  {executable} config-check <config.toml>"),
     ];
     #[cfg(target_os = "macos")]
@@ -58,7 +58,7 @@ pub(crate) fn root(executable: &str) -> String {
         "Configuration:".into(),
         "  config <subcommand>        Inspect, validate, and edit config.toml atomically".into(),
         "  rules <subcommand>         List, add, and remove ordered window rules".into(),
-        "  workspaces <subcommand>    List, assign, and clear workspace monitor routes".into(),
+        "  workspaces <subcommand>    List, assign, launch, and clear workspace settings".into(),
         "  config-check <path>        Validate a config.toml file".into(),
     ];
     #[cfg(target_os = "macos")]
@@ -104,7 +104,7 @@ pub(crate) fn subcommand(executable: &str, name: &str) -> Option<String> {
         "ctl" => ctl_help(executable),
         #[cfg(target_os = "macos")]
         "open" => format!(
-            "Open Spaceman Settings on a specific pane, feature, or Lab via control.sock.\n\nUsage:\n  {executable} open <url-or-target>\n\nExamples:\n  {executable} open spaceman://settings/workspaces\n  {executable} open spaceman://labs/scrolling-strip\n  {executable} open spaceman://features/gaps\n  {executable} open rules\n\nNotes:\n  - Deep links only open Settings and highlight a target; they never mutate config.toml."
+            "Open Spaceman Settings on a specific pane, feature, or Lab via control.sock.\n\nUsage:\n  {executable} open <url-or-target>\n\nExamples:\n  {executable} open spaceman://settings/workspaces\n  {executable} open spaceman://labs/swipe-scrub\n  {executable} open spaceman://features/gaps\n  {executable} open rules\n\nNotes:\n  - Deep links only open Settings and highlight a target; they never mutate config.toml."
         ),
         "config-check" => format!(
             "Validate a Spaceman configuration file.\n\nUsage:\n  {executable} config-check <config.toml>"
@@ -164,8 +164,17 @@ pub(crate) fn config_help(executable: &str) -> String {
         "  hud             true | false      Show the Workspace HUD overlay (default: true)",
         "  hud_style       icons | layouts   Workspace HUD drawing style (default: icons)",
         "  hud_position    bottom | top      Workspace HUD screen edge (default: bottom)",
+        "  layout          dwindle | columns How new windows split the layout (default: dwindle)",
         "  update_channel  stable | dev      In-app updater release channel (default: stable)",
         "  mouse_follows_focus  off | display | window  Move pointer on focus changes (default: off)",
+        "  trackpad_swipe  true | false      Horizontal trackpad swipe switches workspaces (default: true)",
+        "  trackpad_swipe_fingers  3 | 4     Fingers for the workspace swipe (default: 3)",
+        "  trackpad_swipe_threshold  3-40    Horizontal swipe travel as % of trackpad width (default: 15)",
+        "  trackpad_swipe_suppress_scroll  true | false  Suppress app scrolling during workspace swipes (default: true)",
+        "  menu_bar_icon   full | compact | off  Menu bar icon: a glyph per display, one glyph, or none (default: full)",
+        "  pause_on_builtin_display  true | false  Auto-pause on built-in display, resume on external (default: false)",
+        "  per_display_workspaces    true | false  Separate workspaces 1-10 on each display (default: false)",
+        "  float_new_windows         true | false  Open unrecognized new windows floating (default: false)",
         "  gaps.inner      0-48              Points between tiled windows (default: 0)",
         "  gaps.outer      0-128             Outer padding at every edge without its own (default: 0)",
         "  gaps.top        0-128             Outer padding at the screen's top edge (default:",
@@ -173,11 +182,23 @@ pub(crate) fn config_help(executable: &str) -> String {
         "  gaps.left       0-128",
         "  gaps.right      0-128",
         "  single_window_max_width  0 | 320-16384  Center a lone window at this width (default: 0, off)",
+        "  single_window_max_height 0 | 320-16384  Center a lone window at this height (default: 0, off)",
+        "",
+        "Labs keys (experimental, off by default):",
+        "  labs.scratchpad             true | false  The i3/sway-style Scratchpad and its two shortcuts",
+        "  labs.activity               true | false  Settings › Activity: arrangement log and diagnostics",
+        "  labs.focus_follows_mouse    true | false  The tile the pointer rests on takes focus",
+        "  labs.window_overlay         true | false  Hold Option+Shift for a card on the window under the pointer",
+        "  labs.command_tab            true | false  Command+Tab switches windows across workspaces",
+        "  labs.swipe_scrub            true | false  Interactive finger-tracked swipe picker in the HUD",
+        "  labs.focus_border           true | false  Highlight ring around the focused window",
+        "  labs.dim_inactive_displays  true | false  Subtle dark wash over inactive displays",
         "",
         "Notes:",
         "  - Respects SPACEMAN_CONFIG and SPACEMAN_APPLICATION_SUPPORT.",
         "  - Every write is validated against version-1 schema and replaced atomically.",
         "  - 'reset' removes a key, and any table it empties, back to its default.",
+        "  - settings.workspace_order is file-only (edit in config.toml; visible in 'config show').",
     ]
     .join("\n")
 }
@@ -189,17 +210,22 @@ pub(crate) fn rules_help(executable: &str) -> String {
         "Usage:",
         &format!("  {executable} rules list [--json]"),
         &format!(
-            "  {executable} rules add --app <bundle-id> (--workspace <ws> | --float | --tile | --ignore)"
+            "  {executable} rules add --app <bundle-id> (--workspace <ws> | --float | --pin | --tile | --ignore)"
         ),
-        "                         [--title <title>] [--position <index>] [--json]",
+        "                         [--title <title> | --title-contains <text>] [--windows first|all]",
+        "                         [--position <index>] [--json]",
         &format!("  {executable} rules remove <index-or-bundle-id> [--json]"),
         &format!("  {executable} rules remove --app <bundle-id> [--json]"),
         "",
         "Options for 'add':",
         "  --app <bundle-id>          Match windows by macOS bundle identifier (alias: --bundle-id)",
         "  --title <title>            Require an exact window title match",
+        "  --title-contains <text>    Require the window title to contain <text>, ignoring case",
         "  --workspace <ws>           Route matching windows to workspace 1-10 or A-Z",
+        "  --windows first|all        Which new windows a --workspace rule takes: the app's first (default)",
+        "                             or all of them",
         "  --float                    Float matching windows without tiling",
+        "  --pin                      Float matching windows and show them on every workspace of their display",
         "  --tile                     Tile matching windows even if they look like dialogs",
         "  --ignore                   Ignore matching windows completely",
         "  --position <index>         Insert at 1-based rule index (default: append)",
@@ -210,18 +236,20 @@ pub(crate) fn rules_help(executable: &str) -> String {
 
 pub(crate) fn workspaces_help(executable: &str) -> String {
     [
-        "Manage workspace-to-display monitor assignments in config.toml.",
+        "Manage workspace monitor assignments and launch apps in config.toml.",
         "",
         "Usage:",
         &format!("  {executable} workspaces list [--json]"),
         &format!(
             "  {executable} workspaces assign <ws> <main|secondary|display-name-or-uuid> [--json]"
         ),
+        &format!("  {executable} workspaces launch <ws> (<bundle-id>... | --clear) [--json]"),
         &format!("  {executable} workspaces clear <ws> [--json]"),
         "",
         "Notes:",
         "  - Workspaces 1-5 default to 'main'; workspaces 6-10 default to 'secondary'.",
         "  - Named workspaces A-Z are opt-in and default to 'main'.",
+        "  - 'launch' opens one or more <bundle-id>s when switching to <ws> if closed.",
         "  - Use 'spaceman displays' to inspect display names and UUIDs.",
     ]
     .join("\n")
@@ -241,21 +269,28 @@ pub(crate) fn ctl_help(executable: &str) -> String {
         "  settings                   Print agent-only settings state JSON",
         "",
         "Workspaces:",
-        "  switch <workspace>         Switch to workspace 1-10 or A-Z",
+        "  switch <workspace|next|prev>",
+        "                             Switch to workspace 1-10 or A-Z, or step along the focused display",
+        "  switch-target <workspace> [--slot <id> | --window <id>]",
+        "                             Switch to a workspace and focus that tile or window on it",
         "  back-and-forth             Toggle between the current and previous workspace",
         "  move-workspace [next|prev|<display>]",
         "                             Move the focused workspace to another display (default: next)",
-        "  move <workspace> [--follow] Move the focused window to a workspace (and switch with --follow)",
+        "  move <workspace|next|prev> [--follow]",
+        "                             Move the focused window to a workspace or step along its display",
+        "  move-tab <workspace> [--follow]",
+        "                             Send the focused window's active tab to a workspace as its own window",
         "  move-app <bundle-id> <ws>  Move an application's windows to a workspace",
         "",
         "Windows & layout:",
-        "  focus <left|down|up|right|next|prev>",
+        "  focus <left|down|up|right|next|prev|recent>",
         "                             Move focus by direction or cycle through the workspace's windows",
         "  move-direction <left|down|up|right>",
         "                             Reorder the focused window in a direction",
         "  layout                     Toggle the workspace split axis",
         "  fullscreen                 Toggle Fullscreen Layout on the active workspace",
         "  float                      Float the focused window above the tiles, or tile it again",
+        "  pin                        Float the focused window and show it on every workspace of its display, or unpin it",
         "  resize <shrink|grow>       Adjust the focused window's layout weight",
         "  resize <width|height> <points>",
         "                             Resize the focused window to that width or height",
@@ -268,6 +303,7 @@ pub(crate) fn ctl_help(executable: &str) -> String {
         "",
         "Agent & UI:",
         "  pause | resume             Pause (and restore windows) or resume tiling",
+        "  restore-command-tab        Turn native Command+Tab back on (works with no agent running)",
         "  wrong                      Record an anomaly marker in the arrangement journal",
         "  open <url-or-target>       Open Settings on a spaceman:// link, pane, feature, or Lab",
         "  open-settings              Open the Spaceman Settings window",
@@ -277,4 +313,16 @@ pub(crate) fn ctl_help(executable: &str) -> String {
         "  restart | quit             Restore parked windows and exit the agent (does not relaunch)",
     ]
     .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_lists_focus_recent_and_file_only_workspace_order() {
+        #[cfg(target_os = "macos")]
+        assert!(ctl_help("spaceman").contains("focus <left|down|up|right|next|prev|recent>"));
+        assert!(config_help("spaceman").contains("settings.workspace_order"));
+    }
 }

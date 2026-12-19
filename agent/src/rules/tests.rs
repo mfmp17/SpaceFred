@@ -1,6 +1,10 @@
 use super::*;
 
+mod comments;
+mod spacing;
+
 const SOURCE: &str = r#"# SpaceFred configuration.
+
 version = 1
 
 [[rules]]
@@ -184,7 +188,7 @@ fn hud_style_round_trips_and_leaves_the_default_out() {
 
 #[test]
 fn hud_position_round_trips_and_leaves_bottom_out() {
-    use spaceman::config::{Config, HudPosition};
+    use spaceman::config::{Config, HudPosition, HudStyle};
     let mut doc = Doc::parse(SOURCE);
     assert_eq!(doc.hud_position(), HudPosition::Bottom);
     doc.set_hud_position(HudPosition::Top);
@@ -550,640 +554,280 @@ fn choosing_main_in_settings_retains_solely_declared_named_workspace() {
 }
 
 #[test]
-fn doc_edit_and_save_preserves_external_edits_symlinks_and_detects_conflicts() {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "spaceman-agent-doc-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let target = dir.join("dotfiles.toml");
-    let link = dir.join("config.toml");
-    std::fs::write(
-        &target,
-        concat!(
-            "version = 1\n\n",
-            "[settings]\n",
-            "hud = true\n\n",
-            "[[rules]]\n",
-            "bundle_id = \"com.apple.TextEdit\"\n",
-            "action = \"route\"\n",
-            "workspace = 1\n",
-        ),
-    )
-    .unwrap();
-    std::os::unix::fs::symlink("dotfiles.toml", &link).unwrap();
+fn workspace_launch_round_trips_and_coexists_with_monitor_in_tables_and_inline_arrays() {
+    for source in [
+        "version = 1\n",
+        "version = 1\nworkspaces = [{ workspace = 9, monitor = \"main\" }]\n",
+    ] {
+        let mut doc = Doc::parse(source);
+        doc.set_launch(ws("2"), Some("com.tinyspeck.slackmacgap"));
+        doc.set_launch(ws("M"), Some("com.apple.Music"));
+        let saved = doc.source();
+        let parsed = spaceman::config::Config::parse(&saved)
+            .unwrap_or_else(|err| panic!("invalid TOML ({err}):\n{saved}"));
+        assert_eq!(
+            parsed.workspace_launch(ws("2")),
+            Some("com.tinyspeck.slackmacgap")
+        );
+        assert_eq!(parsed.workspace_launch(ws("M")), Some("com.apple.Music"));
+        assert!(doc.named_workspaces().contains(&ws("M")));
 
-    let mut doc = Doc::load_from(link.clone());
-    let dragged = doc.rules()[0].clone();
+        // Setting and clearing monitor on workspace 2 preserves launch.
+        doc.set_monitor(ws("2"), Some("secondary"));
+        doc.set_monitor(ws("2"), None);
+        assert_eq!(
+            doc.launch(ws("2")).as_deref(),
+            Some("com.tinyspeck.slackmacgap")
+        );
+        assert_eq!(doc.monitor(ws("2")), None);
 
-    // Simulate an external save changing hud = true -> hud = false while the user holds the card.
-    std::fs::write(
-        &target,
-        concat!(
-            "version = 1\n\n",
-            "[settings]\n",
-            "hud = false\n\n",
-            "[[rules]]\n",
-            "bundle_id = \"com.apple.TextEdit\"\n",
-            "action = \"route\"\n",
-            "workspace = 1\n",
-        ),
-    )
-    .unwrap();
-
-    doc.edit_and_save(|fresh| fresh.place_matching(&dragged, Place::Workspace(ws("2"))))
-        .unwrap();
-
-    // Symlink stays intact and both the external HUD edit and workspace move survive.
-    assert!(
-        std::fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
-    let on_disk = std::fs::read_to_string(&target).unwrap();
-    let parsed = spaceman::config::Config::parse(&on_disk).unwrap();
-    assert!(
-        !parsed.hud(),
-        "external hud = false must survive:\n{on_disk}"
-    );
-    assert!(!doc.hud());
-    assert_eq!(doc.rules()[0].place, Place::Workspace(ws("2")));
-
-    // Shifted index: external edit inserts a new rule above TextEdit before another move.
-    let dragged_again = doc.rules()[0].clone();
-    std::fs::write(
-        &target,
-        concat!(
-            "version = 1\n\n",
-            "[settings]\n",
-            "hud = false\n\n",
-            "[[rules]]\n",
-            "bundle_id = \"com.apple.Safari\"\n",
-            "action = \"float\"\n\n",
-            "[[rules]]\n",
-            "bundle_id = \"com.apple.TextEdit\"\n",
-            "action = \"route\"\n",
-            "workspace = 2\n",
-        ),
-    )
-    .unwrap();
-    doc.edit_and_save(|fresh| fresh.place_matching(&dragged_again, Place::Workspace(ws("3"))))
-        .unwrap();
-    assert_eq!(doc.rules().len(), 2);
-    assert_eq!(
-        doc.rules()[0].bundle_id.as_deref(),
-        Some("com.apple.Safari")
-    );
-    assert_eq!(doc.rules()[0].place, Place::Float);
-    assert_eq!(
-        doc.rules()[1].bundle_id.as_deref(),
-        Some("com.apple.TextEdit")
-    );
-    assert_eq!(doc.rules()[1].place, Place::Workspace(ws("3")));
-
-    // Conflict: external edit deletes TextEdit's rule and changes hud back to true.
-    let stale_rule = doc.rules()[1].clone();
-    std::fs::write(
-        &target,
-        concat!(
-            "version = 1\n\n",
-            "[settings]\n",
-            "hud = true\n\n",
-            "[[rules]]\n",
-            "bundle_id = \"com.apple.Safari\"\n",
-            "action = \"float\"\n",
-        ),
-    )
-    .unwrap();
-    let err = doc
-        .edit_and_save(|fresh| fresh.place_matching(&stale_rule, Place::Workspace(ws("4"))))
-        .unwrap_err();
-    assert!(err.contains("changed externally"), "{err}");
-    // External file survives untouched and doc refreshes to match disk so the user can retry.
-    assert!(doc.hud());
-    assert_eq!(doc.rules().len(), 1);
-    assert_eq!(
-        doc.rules()[0].bundle_id.as_deref(),
-        Some("com.apple.Safari")
-    );
-    let disk_after_conflict = std::fs::read_to_string(&target).unwrap();
-    assert!(
-        spaceman::config::Config::parse(&disk_after_conflict)
-            .unwrap()
-            .hud()
-    );
-    assert!(!disk_after_conflict.contains("TextEdit"));
-
-    drop(std::fs::remove_dir_all(dir));
+        // Clearing launch on M keeps solely declared M enabled on main.
+        doc.set_launch(ws("M"), None);
+        assert_eq!(doc.launch(ws("M")), None);
+        assert_eq!(doc.monitor(ws("M")).as_deref(), Some("main"));
+        assert!(spaceman::config::Config::parse(&doc.source()).is_ok());
+    }
 }
 
 #[test]
-fn empty_inline_workspaces_array_supports_assigning_a_display() {
-    let mut doc = Doc::parse("version = 1\nworkspaces = []\n");
-    assert_eq!(doc.error, None);
-    assert_eq!(doc.monitor(ws("2")), None);
-    doc.set_monitor(ws("2"), Some("secondary"));
+fn keep_named_on_main_preserves_monitor_comments_in_tables_and_inline_arrays() {
+    let table_src = concat!(
+        "version = 1\n\n",
+        "[[workspaces]]\n",
+        "workspace = \"D\"\n",
+        "# Docked display note.\n",
+        "monitor = \"secondary\" # trailing monitor note\n",
+    );
+    let mut doc = Doc::parse(table_src);
+    doc.set_monitor(ws("D"), None);
+    let saved = doc.source();
+    assert_eq!(doc.monitor(ws("D")).as_deref(), Some("main"));
+    assert!(saved.contains("# Docked display note."), "{saved}");
+    assert!(saved.contains("# trailing monitor note"), "{saved}");
+    assert!(spaceman::config::Config::parse(&saved).is_ok(), "{saved}");
+
+    let inline_src = concat!(
+        "version = 1\n",
+        "workspaces = [\n",
+        "  # Keep D enabled.\n",
+        "  { workspace = \"D\", monitor = \"secondary\" },\n",
+        "]\n",
+    );
+    let mut inline_doc = Doc::parse(inline_src);
+    inline_doc.set_monitor(ws("D"), None);
+    let inline_saved = inline_doc.source();
+    assert_eq!(inline_doc.monitor(ws("D")).as_deref(), Some("main"));
+    assert!(inline_saved.contains("# Keep D enabled."), "{inline_saved}");
+    assert!(
+        spaceman::config::Config::parse(&inline_saved).is_ok(),
+        "{inline_saved}"
+    );
+}
+
+#[test]
+fn dotted_and_inline_subtable_edits_keep_detached_comments_in_section_order() {
+    // 1. Dotted bindings under [shortcuts] with [labs] above and [settings] below:
+    // clearing the binding must keep "# Custom bindings" after [shortcuts] (onto [settings]),
+    // never teleporting it above [labs].
+    let dotted_shortcuts = concat!(
+        "version = 1\n\n",
+        "[labs]\n",
+        "activity = true\n\n",
+        "[shortcuts]\n",
+        "modifier = \"control\"\n\n",
+        "# Custom bindings\n\n",
+        "bindings.\"alt+b\" = \"balance\"\n\n",
+        "[settings]\n",
+        "hud = false\n",
+    );
+    let mut doc = Doc::parse(dotted_shortcuts);
+    doc.set_shortcut("balance", None, None);
+    let saved = doc.source();
+    let labs_pos = saved.find("[labs]").unwrap();
+    let shortcuts_pos = saved.find("[shortcuts]").unwrap();
+    let note_pos = saved.find("# Custom bindings").unwrap();
+    let settings_pos = saved.find("[settings]").unwrap();
+    assert!(
+        labs_pos < shortcuts_pos && shortcuts_pos < note_pos && note_pos < settings_pos,
+        "detached shortcut comment teleported out of order:\n{saved}"
+    );
+    assert!(spaceman::config::Config::parse(&saved).is_ok(), "{saved}");
+
+    // 2. Inline subtable inside [settings] with a detached heading above it:
+    // clearing spacing removes gaps = { inner = 6 } while keeping "# Gap notes" before [shortcuts].
+    let inline_gaps = concat!(
+        "version = 1\n\n",
+        "[settings]\n",
+        "hud = false\n\n",
+        "# Gap notes\n\n",
+        "gaps = { inner = 6 }\n\n",
+        "[shortcuts]\n",
+        "modifier = \"control\"\n",
+    );
+    let mut doc = Doc::parse(inline_gaps);
+    doc.set_spacing(spaceman::spacing::Spacing::default());
+    let saved = doc.source();
+    let settings_pos = saved.find("[settings]").unwrap();
+    let note_pos = saved.find("# Gap notes").unwrap();
+    let shortcuts_pos = saved.find("[shortcuts]").unwrap();
+    assert!(
+        settings_pos < note_pos && note_pos < shortcuts_pos,
+        "inline subtable comment was lost or misplaced:\n{saved}"
+    );
+    assert!(spaceman::config::Config::parse(&saved).is_ok(), "{saved}");
+
+    // 3. Root dotted key settings.gaps.inner = 6 before [shortcuts]:
+    // clearing spacing keeps "# Root gap note" above [shortcuts], not at EOF.
+    let root_dotted = concat!(
+        "version = 1\n\n",
+        "# Root gap note\n\n",
+        "settings.gaps.inner = 6\n\n",
+        "[shortcuts]\n",
+        "modifier = \"control\"\n",
+    );
+    let mut doc = Doc::parse(root_dotted);
+    doc.set_spacing(spaceman::spacing::Spacing::default());
+    let saved = doc.source();
+    let note_pos = saved.find("# Root gap note").unwrap();
+    let shortcuts_pos = saved.find("[shortcuts]").unwrap();
+    assert!(
+        note_pos < shortcuts_pos,
+        "root dotted comment teleported past [shortcuts]:\n{saved}"
+    );
+    assert!(spaceman::config::Config::parse(&saved).is_ok(), "{saved}");
+
+    // 4. Inline bindings inside [shortcuts] that stays non-empty after set_shortcut:
+    // promoting the inline table must emit valid TOML and keep "# Custom bindings" above it.
+    let inline_bindings_non_empty = concat!(
+        "version = 1\n\n",
+        "[shortcuts]\n",
+        "modifier = \"control\"\n\n",
+        "# Custom bindings\n\n",
+        "bindings = { \"alt+b\" = \"balance\", \"alt+x\" = \"float\" }\n\n",
+        "[settings]\n",
+        "hud = false\n",
+    );
+    let mut doc = Doc::parse(inline_bindings_non_empty);
+    doc.set_shortcut("balance", None, None);
     let saved = doc.source();
     assert!(
         spaceman::config::Config::parse(&saved).is_ok(),
-        "invalid TOML:\n{saved}"
+        "promoted inline bindings emitted invalid TOML:\n{saved}"
     );
-    assert_eq!(
-        Doc::parse(&saved).monitor(ws("2")).as_deref(),
-        Some("secondary")
-    );
-}
-
-const COMMENTED: &str = "version = 1\n\n# My window rules.\n\n[[rules]]\nbundle_id = \"com.example.A\"\naction = \"float\"\n\n# Disabled for now:\n# [[rules]]\n# bundle_id = \"com.example.B\"\n# action = \"ignore\"\n\n[[rules]]\nbundle_id = \"com.example.C\"\naction = \"float\"\n";
-
-#[test]
-fn removing_a_rule_keeps_a_commented_out_rule() {
-    let mut doc = Doc::parse(COMMENTED);
-    doc.remove(1);
-    let source = doc.source();
-    assert!(source.contains("Disabled for now"), "{source}");
-    assert!(source.contains("My window rules"), "{source}");
     assert!(
-        spaceman::config::Config::parse(&source).is_ok(),
-        "invalid TOML:\n{source}"
+        saved.find("[shortcuts]") < saved.find("# Custom bindings")
+            && saved.find("# Custom bindings") < saved.find("[shortcuts.bindings]")
+            && saved.find("[shortcuts.bindings]") < saved.find("[settings]"),
+        "promoted inline bindings misplaced comment:\n{saved}"
     );
-    assert_eq!(Doc::parse(&source).rules().len(), 1);
-}
 
-#[test]
-fn removing_the_first_rule_keeps_the_heading_comment() {
-    let mut doc = Doc::parse(COMMENTED);
-    doc.remove(0);
-    let source = doc.source();
-    assert!(source.contains("My window rules"), "{source}");
-    assert!(source.contains("Disabled for now"), "{source}");
-    assert!(
-        spaceman::config::Config::parse(&source).is_ok(),
-        "invalid TOML:\n{source}"
-    );
-    let rules = Doc::parse(&source).rules();
-    assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].bundle_id.as_deref(), Some("com.example.C"));
-}
-
-#[test]
-fn control_changing_a_rule_keeps_both_comments() {
-    let mut doc = Doc::parse(COMMENTED);
-    doc.place(1, Place::Ignore);
-    assert!(doc.source().contains("Disabled for now") && doc.source().contains("My window rules"));
-}
-
-#[test]
-fn removing_all_rules_or_rules_before_another_section_keeps_detached_comments_in_place() {
-    // Removing both rules in either order preserves both comments.
-    for order in [[0, 0], [1, 0]] {
-        let mut doc = Doc::parse(COMMENTED);
-        for index in order {
-            doc.remove(index);
-        }
-        let source = doc.source();
-        assert!(doc.rules().is_empty(), "{source}");
-        assert!(source.contains("My window rules"), "{source}");
-        assert!(source.contains("Disabled for now"), "{source}");
-        assert!(
-            spaceman::config::Config::parse(&source).is_ok(),
-            "invalid TOML:\n{source}"
-        );
-    }
-
-    // With another section following [[rules]], preserved comments stay before that section.
-    let with_following = format!("{COMMENTED}\n[shortcuts.bindings]\n\"alt+h\" = \"none\"\n");
-    let mut doc = Doc::parse(&with_following);
-    doc.remove(1);
-    let source = doc.source();
-    assert!(
-        source.find("Disabled for now").unwrap() < source.find("[shortcuts.bindings]").unwrap(),
-        "comment should stay before following section:\n{source}"
-    );
-    assert!(spaceman::config::Config::parse(&source).is_ok());
-
-    // A comment directly above a removed rule (no blank line) goes with it, while a heading
-    // separated by a blank line above it survives.
-    let attached = concat!(
+    // 5. Inline bindings inside [shortcuts] that becomes empty after set_shortcut:
+    // detached "# Custom bindings" must survive between [shortcuts] and [settings].
+    let inline_bindings_empty = concat!(
         "version = 1\n\n",
-        "# Section heading.\n\n",
-        "# Float app A.\n",
-        "[[rules]]\n",
-        "bundle_id = \"com.example.A\"\n",
-        "action = \"float\"\n\n",
-        "[[rules]]\n",
-        "bundle_id = \"com.example.C\"\n",
-        "action = \"float\"\n",
+        "[labs]\n",
+        "activity = true\n\n",
+        "[shortcuts]\n",
+        "modifier = \"control\"\n\n",
+        "# Custom bindings\n\n",
+        "bindings = { \"alt+b\" = \"balance\" }\n\n",
+        "[settings]\n",
+        "hud = false\n",
     );
-    let mut doc = Doc::parse(attached);
-    doc.remove(0);
-    let source = doc.source();
-    assert!(source.contains("Section heading"), "{source}");
-    assert!(!source.contains("Float app A"), "{source}");
-    assert!(spaceman::config::Config::parse(&source).is_ok());
-
-    // A trailing comment at EOF after the only rule survives removing that rule.
-    let eof_comment = concat!(
-        "version = 1\n\n",
-        "# Heading.\n\n",
-        "[[rules]]\n",
-        "bundle_id = \"com.example.A\"\n",
-        "action = \"float\"\n\n",
-        "# Footer at EOF.\n",
-    );
-    let mut doc = Doc::parse(eof_comment);
-    doc.remove(0);
-    let source = doc.source();
-    assert!(source.contains("Heading."), "{source}");
-    assert!(source.contains("Footer at EOF."), "{source}");
-    assert!(
-        source.find("Heading.").unwrap() < source.find("Footer at EOF.").unwrap(),
-        "{source}"
-    );
-    assert!(spaceman::config::Config::parse(&source).is_ok());
-
-    // Detached comments around and inside an inline rules array also survive rule removal.
-    let inline = concat!(
-        "version = 1\n\n",
-        "# Inline rules heading.\n\n",
-        "rules = [\n",
-        "  # First block.\n\n",
-        "  { bundle_id = \"com.example.A\", action = \"float\" },\n\n",
-        "  # Disabled inline rule:\n",
-        "  # { bundle_id = \"com.example.B\", action = \"ignore\" },\n\n",
-        "  { bundle_id = \"com.example.C\", action = \"float\" },\n",
-        "]\n",
-    );
-    let mut doc = Doc::parse(inline);
-    doc.remove(1);
-    let source = doc.source();
-    assert!(source.contains("Inline rules heading."), "{source}");
-    assert!(source.contains("First block."), "{source}");
-    assert!(source.contains("Disabled inline rule:"), "{source}");
-    assert!(spaceman::config::Config::parse(&source).is_ok());
-    doc.remove(0);
-    let empty_inline = doc.source();
-    assert!(
-        empty_inline.contains("Inline rules heading."),
-        "{empty_inline}"
-    );
-    assert!(empty_inline.contains("First block."), "{empty_inline}");
-    assert!(
-        empty_inline.contains("Disabled inline rule:"),
-        "{empty_inline}"
-    );
-    assert!(spaceman::config::Config::parse(&empty_inline).is_ok());
-}
-
-#[test]
-fn workspace_display_edits_preserve_key_and_detached_comments() {
-    let nine = WorkspaceId::new(9).unwrap();
-
-    // 1. Updating monitor in a [[workspaces]] table preserves the comment above monitor.
-    let mut doc = Doc::parse(
-        "version = 1\n\n[[workspaces]]\n# Unchanged workspace key.\nworkspace = 9\n# Display note.\nmonitor = \"Studio Display\"\n",
-    );
-    doc.set_monitor(nine, Some("main"));
-    assert!(doc.source().contains("# Unchanged workspace key."));
-    assert!(doc.source().contains("# Display note."));
-    assert_eq!(doc.monitor(nine).as_deref(), Some("main"));
-    assert!(spaceman::config::Config::parse(&doc.source()).is_ok());
-
-    // 2. Clearing a [[workspaces]] table preserves detached heading comments above it.
-    let mut doc = Doc::parse(
-        "version = 1\n\n# Display note.\n\n[[workspaces]]\nworkspace = 9\nmonitor = \"Studio Display\"\n\n[[workspaces]]\nworkspace = 4\nmonitor = \"secondary\"\n",
-    );
-    doc.set_monitor(nine, None);
-    assert!(doc.source().contains("# Display note."));
-    assert_eq!(doc.monitor(nine), None);
-    assert!(spaceman::config::Config::parse(&doc.source()).is_ok());
-
-    // 3. Clearing the last entry of an inline workspaces array preserves detached comments.
-    let mut doc = Doc::parse(
-        "version = 1\n\n# Display note.\n\nworkspaces = [\n  { workspace = 9, monitor = \"Studio Display\" },\n]\n",
-    );
-    doc.set_monitor(nine, None);
-    assert!(doc.source().contains("# Display note."));
-    assert_eq!(doc.monitor(nine), None);
-    assert!(spaceman::config::Config::parse(&doc.source()).is_ok());
-
-    // 4. Control: an attached comment with no blank line above a removed entry still goes with it.
-    let mut doc = Doc::parse(
-        "version = 1\n\n# Display note.\n[[workspaces]]\nworkspace = 9\nmonitor = \"Studio Display\"\n",
-    );
-    doc.set_monitor(nine, None);
-    assert!(!doc.source().contains("# Display note."));
-    assert!(spaceman::config::Config::parse(&doc.source()).is_ok());
-}
-
-#[test]
-fn rule_placement_and_settings_edits_preserve_retained_key_comments() {
-    const SOURCE: &str = "version = 1\n\n# Detached rules heading.\n\n[[rules]]\n# Bundle note.\nbundle_id = \"com.example.App\"\n# Action note.\naction = \"route\"\n# Workspace note.\nworkspace = 2\n";
-
-    // Route -> route keeps comments above both retained action and workspace keys.
-    let mut doc = Doc::parse(SOURCE);
-    doc.place(0, Place::Workspace(WorkspaceId::new(3).unwrap()));
-    let saved = doc.source();
-    assert!(spaceman::config::Config::parse(&saved).is_ok());
-    assert!(saved.contains("# Detached rules heading."));
-    assert!(saved.contains("# Bundle note."));
-    assert!(saved.contains("# Action note."));
-    assert!(saved.contains("# Workspace note."));
-    assert_eq!(
-        doc.rules()[0].place,
-        Place::Workspace(WorkspaceId::new(3).unwrap())
-    );
-
-    // Route -> float removes workspace and keeps the comment above retained action.
-    let mut doc = Doc::parse(SOURCE);
-    doc.place(0, Place::Float);
-    let saved = doc.source();
-    assert!(spaceman::config::Config::parse(&saved).is_ok());
-    assert!(!saved.contains("workspace ="));
-    assert!(saved.contains("# Bundle note."));
-    assert!(saved.contains("# Action note."));
-    assert_eq!(doc.rules()[0].place, Place::Float);
-
-    // Settings / gaps / shortcut modifier updates also preserve comments above retained keys.
-    let mut doc = Doc::parse(
-        "version = 1\n\n[settings]\n# Mode note.\nmouse_follows_focus = \"display\"\n\n[settings.gaps]\n# Gap note.\ninner = 8\n\n[shortcuts]\n# Modifier note.\nmodifier = \"control\"\n",
-    );
-    doc.set_mouse_follows_focus(spaceman::config::MouseFollowsFocus::Window);
-    let mut spacing = doc.spacing();
-    spaceman::spacing::SpacingKey::Inner.set(&mut spacing, 12);
-    doc.set_spacing(spacing);
-    doc.set_shortcut_modifier(spaceman::shortcuts::Modifiers {
-        control: true,
-        option: true,
-        command: false,
-        shift: false,
-    });
-    let saved = doc.source();
-    assert!(spaceman::config::Config::parse(&saved).is_ok());
-    assert!(saved.contains("# Mode note."));
-    assert!(saved.contains("# Gap note."));
-    assert!(saved.contains("# Modifier note."));
-}
-
-#[test]
-fn clearing_last_layout_spacing_preserves_detached_section_headings() {
-    use spaceman::spacing::Spacing;
-    let width_source =
-        "version = 1\n\n# Layout notes.\n\n[settings]\nsingle_window_max_width = 1680\n";
-    let mut doc = Doc::parse(width_source);
-    doc.set_spacing(Spacing::NONE);
+    let mut doc = Doc::parse(inline_bindings_empty);
+    doc.set_shortcut("balance", None, None);
     let saved = doc.source();
     assert!(spaceman::config::Config::parse(&saved).is_ok(), "{saved}");
-    assert!(saved.contains("# Layout notes."), "{saved}");
-    assert!(!saved.contains("[settings]"), "{saved}");
-
-    let gaps_source = "version = 1\n\n# Gap notes.\n\n[settings.gaps]\ninner = 6\n";
-    let mut doc = Doc::parse(gaps_source);
-    doc.set_spacing(Spacing::NONE);
-    let saved = doc.source();
-    assert!(spaceman::config::Config::parse(&saved).is_ok(), "{saved}");
-    assert!(saved.contains("# Gap notes."), "{saved}");
-    assert!(!saved.contains("[settings.gaps]"), "{saved}");
-}
-
-/// Settings › Layout's view of `[settings.gaps]` with `gaps` inside it.
-fn gaps(gaps: &str) -> Doc {
-    let doc = Doc::parse(&format!("# Mine.\nversion = 1\n\n[settings.gaps]\n{gaps}"));
-    assert_eq!(doc.error, None);
-    doc
-}
-
-/// What the running agent would tile with once `doc` is saved.
-fn saved_spacing(doc: &Doc) -> spaceman::spacing::Spacing {
-    spaceman::config::Config::parse(&doc.source())
-        .unwrap()
-        .spacing()
-}
-
-#[test]
-fn spacing_shows_the_edges_outer_resolves_to() {
-    use spaceman::spacing::Spacing;
-    let doc = gaps("inner = 6\nouter = 8\ntop = 0\n");
-    assert_eq!(
-        doc.spacing(),
-        Spacing {
-            inner: 6,
-            top: 0,
-            ..Spacing::NONE.with_edges(8)
-        }
+    assert!(
+        saved.find("[labs]") < saved.find("[shortcuts]")
+            && saved.find("[shortcuts]") < saved.find("# Custom bindings")
+            && saved.find("# Custom bindings") < saved.find("[settings]"),
+        "emptied inline bindings lost or teleported comment:\n{saved}"
     );
-    assert_eq!(doc.spacing(), saved_spacing(&doc));
-}
 
-#[test]
-fn unrelated_edits_keep_outer_and_its_explicit_edges() {
-    use spaceman::spacing::Spacing;
-    for source in [
-        "inner = 6\nouter = 8 # Everywhere.\ntop = 0\nleft = 8\n",
-        "inner = 6\nouter = 0\ntop = 0\nleft = 8\n",
-    ] {
-        let mut doc = gaps(source);
-        let before = doc.spacing();
-        doc.set_spacing(before);
-        doc.set_hud(false);
-        doc.set_hud(true);
-        doc.set_monitor(ws("2"), Some("secondary"));
-        doc.set_monitor(ws("2"), None);
-        assert_eq!(doc.source(), gaps(source).source());
-
-        doc.set_spacing(Spacing {
-            inner: 10,
-            ..before
-        });
-        assert_eq!(
-            doc.source(),
-            gaps(&source.replace("inner = 6", "inner = 10")).source()
-        );
-        doc.set_spacing(Spacing {
-            single_window_max_width: 1680,
-            ..doc.spacing()
-        });
-        assert!(
-            doc.source()
-                .contains(&source.replace("inner = 6", "inner = 10"))
-        );
-        assert_eq!(
-            saved_spacing(&doc),
-            Spacing {
-                inner: 10,
-                single_window_max_width: 1680,
-                ..before
-            }
-        );
-    }
-}
-
-#[test]
-fn an_edge_set_to_zero_does_not_fall_back_to_outer() {
-    use spaceman::spacing::{Spacing, SpacingKey};
-    for key in SpacingKey::EDGES {
-        let mut doc = gaps("outer = 8\n");
-        let mut spacing = doc.spacing();
-        key.set(&mut spacing, 0);
-        doc.set_spacing(spacing);
-        assert_eq!(
-            doc.source(),
-            gaps(&format!("outer = 8\n{} = 0\n", key.gap_name().unwrap())).source()
-        );
-        assert_eq!(saved_spacing(&doc), spacing);
-
-        // Another slider's save leaves it at zero, and it can be raised again.
-        let inner = Spacing {
-            inner: 4,
-            ..doc.spacing()
-        };
-        doc.set_spacing(inner);
-        assert_eq!(saved_spacing(&doc), inner);
-        doc.set_spacing(Spacing::NONE.with_edges(8));
-        assert_eq!(saved_spacing(&doc), Spacing::NONE.with_edges(8));
-    }
-
-    let mut doc = gaps("inner = 6\nouter = 8\n");
-    doc.set_spacing(Spacing::NONE);
-    assert_eq!(
-        doc.source(),
-        gaps("outer = 8\ntop = 0\nbottom = 0\nleft = 0\nright = 0\n").source()
+    // 6. Root inline shortcuts = { modifier = "control" } kept non-empty and emptied:
+    let root_inline_shortcuts = concat!(
+        "version = 1\n\n",
+        "# Shortcut section\n\n",
+        "shortcuts = { modifier = \"control\" }\n\n",
+        "[settings]\n",
+        "hud = false\n",
     );
-    assert_eq!(saved_spacing(&doc), Spacing::NONE);
-}
-
-#[test]
-fn editing_one_edge_leaves_the_others_following_outer() {
-    use spaceman::spacing::Spacing;
-    let mut doc = gaps("inner = 6\nouter = 8\n");
-    doc.set_spacing(Spacing {
-        top: 30,
-        ..doc.spacing()
-    });
-    assert_eq!(
-        doc.source(),
-        gaps("inner = 6\nouter = 8\ntop = 30\n").source()
+    let mut doc_non_empty = Doc::parse(root_inline_shortcuts);
+    doc_non_empty.set_shortcut(
+        "balance",
+        None,
+        Some(spaceman::shortcuts::parse_chord("alt+b").unwrap()),
     );
-    // Every edge together still overrides, and the shorthand is there once they go.
-    doc.set_spacing(doc.spacing().with_edges(12));
-    assert_eq!(saved_spacing(&doc).uniform_edges(), Some(12));
-    assert!(doc.source().contains("outer = 8\n"), "{}", doc.source());
+    let saved_non_empty = doc_non_empty.source();
+    assert!(
+        spaceman::config::Config::parse(&saved_non_empty).is_ok(),
+        "promoted root inline shortcuts emitted invalid TOML:\n{saved_non_empty}"
+    );
+    assert!(
+        saved_non_empty.find("# Shortcut section") < saved_non_empty.find("[shortcuts]")
+            && saved_non_empty.find("[shortcuts]") < saved_non_empty.find("[settings]"),
+        "promoted root inline shortcuts misplaced comment:\n{saved_non_empty}"
+    );
+
+    let mut doc_empty = Doc::parse(root_inline_shortcuts);
+    doc_empty.set_shortcut_modifier(spaceman::shortcuts::Modifiers::OPTION);
+    let saved_empty = doc_empty.source();
+    assert!(
+        spaceman::config::Config::parse(&saved_empty).is_ok(),
+        "{saved_empty}"
+    );
+    assert!(
+        saved_empty.find("# Shortcut section") < saved_empty.find("[settings]"),
+        "emptied root inline shortcuts lost or teleported comment:\n{saved_empty}"
+    );
 }
 
 #[test]
-fn inline_settings_keep_outer_when_something_else_changes() {
-    use spaceman::spacing::Spacing;
-    for source in [
-        "version = 1\n[settings]\nhud = true\ngaps = { inner = 6, outer = 8, top = 0 }\n",
-        "version = 1\nsettings = { hud = true, gaps = { inner = 6, outer = 8, top = 0 } }\n",
-        "version = 1\n[settings]\nhud = true\ngaps.inner = 6\ngaps.outer = 8\ngaps.top = 0\n",
-        "version = 1\nsettings.hud = true\nsettings.gaps.inner = 6\nsettings.gaps.outer = 8\nsettings.gaps.top = 0\n",
-    ] {
-        let mut doc = Doc::parse(source);
-        assert_eq!(doc.error, None);
-        let before = doc.spacing();
-        assert_eq!(before, saved_spacing(&doc));
-        let wider = Spacing {
-            inner: 10,
-            ..before
-        };
-        doc.set_spacing(wider);
-        assert_eq!(doc.source(), source.replace("inner = 6", "inner = 10"));
-        doc.set_hud(false);
-        assert_eq!(saved_spacing(&doc), wider, "{}", doc.source());
-        assert!(
-            !spaceman::config::Config::parse(&doc.source())
-                .unwrap()
-                .hud()
-        );
-        doc.set_spacing(Spacing { left: 0, ..wider });
-        assert_eq!(saved_spacing(&doc), Spacing { left: 0, ..wider });
-        doc.set_spacing(Spacing::NONE);
-        assert_eq!(saved_spacing(&doc), Spacing::NONE, "{}", doc.source());
-        assert!(doc.source().contains("outer = 8"), "{}", doc.source());
-    }
-
-    let mut doc = Doc::parse("version = 1\nsettings = { hud = false }\n");
-    let spacing = Spacing::NONE.with_edges(8);
-    doc.set_spacing(spacing);
-    assert_eq!(saved_spacing(&doc), spacing, "{}", doc.source());
-    assert!(!doc.hud());
-    doc.set_spacing(Spacing::NONE);
-    doc.set_hud(true);
-    assert_eq!(doc.source(), "version = 1\n");
-}
-
-#[test]
-fn spacing_without_outer_still_drops_an_edge_set_to_zero() {
-    use spaceman::spacing::Spacing;
-    let mut doc = gaps("inner = 6\nleft = 20\n");
-    doc.set_spacing(Spacing {
-        left: 0,
-        ..doc.spacing()
-    });
-    assert_eq!(doc.source(), gaps("inner = 6\n").source());
-    doc.set_spacing(Spacing::NONE);
-    assert_eq!(doc.source(), "# Mine.\nversion = 1\n");
-}
-
-#[test]
-fn unrelated_edits_leave_an_explicit_zero_for_a_later_outer() {
-    use spaceman::spacing::Spacing;
-    for source in [
-        "version = 1\n\n[settings] # Displays.\n\n[settings.gaps]\ninner = 6\ntop = 0\n",
-        "version = 1\n\n[settings] # Displays.\ngaps = { inner = 6, top = 0 } # Flush.\n",
-        "version = 1\n\n[settings] # Displays.\ngaps = { top = 0 } # Flush.\n",
-    ] {
-        let mut doc = Doc::parse(source);
-        doc.set_spacing(Spacing {
-            single_window_max_width: 1680,
-            ..doc.spacing()
-        });
-        let saved = doc.source();
-        assert_eq!(
-            saved.replace("single_window_max_width = 1680\n", ""),
-            source
-        );
-        let padded = Doc::parse(&saved.replace("top = 0", "outer = 8, top = 0").replace(
-            "inner = 6\nouter = 8, top = 0",
-            "inner = 6\nouter = 8\ntop = 0",
-        ));
-        assert_eq!(padded.error, None);
-        assert_eq!((padded.spacing().top, padded.spacing().left), (0, 8));
-    }
-}
-
-#[test]
-fn edits_keep_the_comments_around_outer() {
-    use spaceman::spacing::Spacing;
-    for source in [
-        "version = 1\n[settings.gaps]\nouter = 8 # Around.\n# Between.\ninner = 6 # Tight.\ntop = 0\n",
-        "version = 1\n[settings]\ngaps = {\n  outer = 8, # Around.\n  inner = 6, # Tight.\n  top = 0,\n}\n",
-    ] {
-        let mut doc = Doc::parse(source);
-        assert_eq!(doc.error, None);
-        // `toml_edit` reflows a multiline inline table even unedited.
-        let unedited = doc.source();
-        assert!(unedited.contains("outer = 8"), "{unedited}");
-        doc.set_spacing(Spacing {
-            inner: 10,
-            ..doc.spacing()
-        });
-        assert_eq!(doc.source(), unedited.replace("inner = 6", "inner = 10"));
-    }
-
-    let source = "version = 1\nsettings = {\n  gaps = { outer = 8 }, # Around.\n  single_window_max_width = 1440, # Wide.\n}\n";
+fn multi_app_workspace_launch_survives_monitor_edits_in_settings_doc() {
+    let source = concat!(
+        "version = 1\n\n",
+        "[[workspaces]]\n",
+        "workspace = 3\n",
+        "monitor = \"secondary\"\n",
+        "launch = [\"com.mitchellh.ghostty\", \"com.apple.Notes\"]\n",
+    );
     let mut doc = Doc::parse(source);
-    assert_eq!(doc.error, None);
-    let unedited = doc.source();
-    assert!(unedited.contains("1440"), "{unedited}");
-    doc.set_spacing(Spacing {
-        single_window_max_width: 1680,
-        ..doc.spacing()
-    });
-    assert_eq!(doc.source(), unedited.replace("1440", "1680"));
+    assert_eq!(
+        doc.launches(ws("3")),
+        vec![
+            "com.mitchellh.ghostty".to_owned(),
+            "com.apple.Notes".to_owned()
+        ]
+    );
+    doc.set_monitor(ws("3"), None);
+    assert_eq!(doc.monitor(ws("3")), None);
+    assert_eq!(
+        doc.launches(ws("3")),
+        vec![
+            "com.mitchellh.ghostty".to_owned(),
+            "com.apple.Notes".to_owned()
+        ]
+    );
+    assert!(spaceman::config::Config::parse(&doc.source()).is_ok());
+
+    // Dropping back to one app serializes as a plain TOML string; adding a second writes an array.
+    doc.set_launches(ws("3"), &["com.apple.Notes".to_owned()]);
+    assert!(
+        doc.source().contains(r#"launch = "com.apple.Notes""#),
+        "{}",
+        doc.source()
+    );
+    doc.set_launches(
+        ws("3"),
+        &["com.apple.Notes".to_owned(), "com.brave.Browser".to_owned()],
+    );
+    assert_eq!(
+        doc.launches(ws("3")),
+        vec!["com.apple.Notes".to_owned(), "com.brave.Browser".to_owned()]
+    );
+    assert!(spaceman::config::Config::parse(&doc.source()).is_ok());
+    doc.set_launches(ws("3"), &[]);
+    assert!(doc.launches(ws("3")).is_empty());
+    assert!(spaceman::config::Config::parse(&doc.source()).is_ok());
 }
