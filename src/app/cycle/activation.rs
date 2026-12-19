@@ -23,6 +23,10 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         if self.focus.guard().and_then(|guard| guard.app.as_ref()) == Some(app) {
             return None;
         }
+        // A float or tile already on screen means this app is already here.
+        if self.app_has_visible_window(app, visible) {
+            return None;
+        }
         let workspace = self.workspaces.workspace_for_live_app(app, alive)?;
         visible
             .iter()
@@ -112,6 +116,55 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
             }
             _ => true,
         }
+    }
+
+    /// Whether rules ignore this focused window. Title rules need a probe when
+    /// observation has not listed the window yet.
+    pub(in crate::app) fn focused_unowned_window_is_ignored(
+        &mut self,
+        window: &crate::PhysicalWindowId,
+        server_snapshot: Option<&HashMap<u32, crate::Rect>>,
+    ) -> bool {
+        let frame = server_snapshot
+            .and_then(|frames| frames.get(&window.window_id).copied())
+            .or_else(|| self.backend.frame(window).ok());
+        if let Some(bundle_id) = self.bundle_id(&window.app).map(str::to_owned) {
+            let title = self.memory.last_title(window).map(std::sync::Arc::from);
+            let probe = crate::ObservedWindow {
+                id: window.clone(),
+                frame: frame.unwrap_or(crate::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                }),
+                resizable: true,
+                title,
+                document: None,
+            };
+            if self.config.patch(&bundle_id, &probe).is_ignored() {
+                return true;
+            }
+        }
+        let Some(probe) = self.backend.window_rule_probe(window) else {
+            return false;
+        };
+        if !probe.resolved && self.config.has_title_rules(&probe.bundle_id) {
+            return false;
+        }
+        let observed = crate::ObservedWindow {
+            id: window.clone(),
+            frame: frame.unwrap_or(crate::Rect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }),
+            resizable: true,
+            title: probe.title,
+            document: None,
+        };
+        self.config.patch(&probe.bundle_id, &observed).is_ignored()
     }
 
     fn app_has_visible_window(&self, app: &AppInstanceId, visible: &[ResolvedWorkspace]) -> bool {

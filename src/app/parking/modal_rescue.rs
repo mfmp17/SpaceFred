@@ -159,6 +159,11 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
                     self.workspaces.workspace_of_any(focused).or_else(|| {
                         // Dock and Cmd-Tab can focus a window this app just created
                         // while the windows it already owns live on another workspace.
+                        // An ignored window already on screen is this app being here,
+                        // not a request to jump to a parked sibling.
+                        if self.focused_unowned_window_is_ignored(focused, server_snapshot) {
+                            return None;
+                        }
                         let app = frontmost?;
                         self.unowned_activation_workspace(app, visible, |window| {
                             !self.stays_on_screen(window)
