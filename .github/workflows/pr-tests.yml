@@ -1,22 +1,59 @@
 name: PR tests
 
 # The macOS job in ci.yml runs only for version tags and manual dispatch.
-# Public repositories get macOS minutes at no charge, so pull requests run
-# the package tests here, plus the file-size and clippy checks from scripts/check.
+# Pull requests run the portable host suite on Linux, which GitHub-hosted
+# Ubuntu runners acquire reliably, plus the full macOS package tests,
+# file-size and clippy checks.
+#
+# macos-latest currently maps to macos-26-arm64. Since November 2026 that
+# hosted pool has cancelled queued jobs after about 15 minutes with
+# "The job was not acquired by Runner of type hosted even after multiple
+# attempts". timeout-minutes does not apply while a job is waiting for a
+# runner, and concurrency cancel-in-progress is unrelated. The Intel
+# macos-15 pool is a separate capacity class and still compiles this
+# crate's tests and clippy.
 on:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: pr-tests-${{ github.workflow }}-${{ github.ref }}
+  group: pr-tests-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  linux:
+    name: Linux host tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: clippy,rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-audit
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: File size
+        run: scripts/file-size.sh
+      - name: Folder shape
+        run: scripts/folder-shape.sh
+      - name: Test
+        run: cargo test --locked -p spaceman
+      - name: Audit dependencies
+        run: cargo audit
+      - name: Replay fixture
+        run: cargo run --locked -- replay fixtures/ghostty-tab-replacement.json
+      - name: Check example configuration
+        run: cargo run --locked -- config-check config.example.toml
+
   macos:
     name: macOS tests
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
