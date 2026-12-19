@@ -138,6 +138,17 @@ impl<B: WorkspaceBackend> WorkspaceRuntime<B> {
         } else if focused_is_frontmost {
             focused
                 .filter(|focused| !self.stays_on_screen(focused))
+                .filter(|focused| !self.backend.confirms_set_aside(focused))
+                .filter(|focused| {
+                    server_snapshot
+                        .and_then(|frames| frames.get(&focused.window_id).copied())
+                        .or_else(|| self.backend.frame(focused).ok())
+                        .is_none_or(|frame| {
+                            visible
+                                .iter()
+                                .any(|resolved| resolved.output.contains_center(frame))
+                        })
+                })
                 .and_then(|focused| {
                     self.workspaces.workspace_of_any(focused).or_else(|| {
                         // Dock and Cmd-Tab can focus a window this app just created

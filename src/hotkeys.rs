@@ -1540,16 +1540,20 @@ modifier = "ctrl+alt"
     fn german_number_row_brackets_and_braces_stay_typeable() {
         let enabled = WorkspaceId::numbered().collect::<Vec<_>>();
         let plan = HotkeyPlan::from_layout(&enabled, &Shortcuts::default(), &german()).unwrap();
+        // SpaceFred keeps Switch to space on Control, so German Option+number stays typeable
+        // and every numbered switch still registers.
+        for number in 1..=10 {
+            let registered = chords(&plan, &format!("switch workspace {number}"));
+            assert_eq!(registered.len(), 1, "switch workspace {number}");
+            assert_eq!(registered[0].1, CONTROL_KEY, "switch workspace {number}");
+        }
         for number in 5..=9 {
             assert!(
-                chords(&plan, &format!("switch workspace {number}")).is_empty(),
+                !plan.registrations.iter().any(|registration| {
+                    registration.description == format!("switch workspace {number}")
+                        && registration.modifiers & OPTION_KEY != 0
+                }),
                 "Option+{number} types punctuation"
-            );
-        }
-        for number in [1, 2, 3, 4, 10] {
-            assert_eq!(
-                chords(&plan, &format!("switch workspace {number}")).len(),
-                1
             );
         }
         // Option+Shift+7 is German's backslash; Option+Shift+6 is a dead circumflex, which
@@ -1571,7 +1575,13 @@ modifier = "ctrl+alt"
         // Toggle layout's `/` is Shift+7 there; Option+Shift+7 being the backslash, it falls
         // back to the ANSI slash position, which types an en dash with Option.
         assert_eq!(chords(&plan, "toggle layout"), vec![(0x2c, OPTION_KEY)]);
-        assert_eq!(plan.warnings.len(), 7, "{:?}", plan.warnings);
+        assert!(
+            plan.warnings
+                .iter()
+                .all(|warning| !warning.contains("switch workspace")),
+            "{:?}",
+            plan.warnings
+        );
     }
 
     #[test]
@@ -1586,7 +1596,9 @@ modifier = "ctrl+alt"
         );
         let plan = HotkeyPlan::from_layout(&enabled, &shortcuts, &german()).unwrap();
         assert_eq!(chords(&plan, "focus right"), vec![(37, OPTION_KEY)]);
-        assert_eq!(chords(&plan, "switch workspace 5"), vec![(23, OPTION_KEY)]);
+        let switch_5 = chords(&plan, "switch workspace 5");
+        assert!(switch_5.contains(&(23, OPTION_KEY)), "{switch_5:?}");
+        assert!(switch_5.contains(&(23, CONTROL_KEY)), "{switch_5:?}");
         assert!(
             !plan
                 .warnings

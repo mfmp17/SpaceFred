@@ -132,6 +132,7 @@ fn a_popup_closing_with_no_focused_window_follows_the_pick_reported_later() {
     bind(&mut rt, WorkspaceId::ONE, &editor);
     bind(&mut rt, WorkspaceId::TWO, &personal);
     let cancelled = AtomicBool::new(false);
+    rt.guard_departure(Some(menu.clone()), Some(menu.app.clone()));
     retile(&mut rt, &cancelled);
     assert_eq!(
         rt.focus.shown_focus(),

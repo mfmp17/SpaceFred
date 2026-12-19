@@ -256,6 +256,7 @@ fn link_opening_little_ardia_from_another_workspace_stays_floating_where_opened(
     );
 
     // User clicks a link in Slack on workspace 1 -> Little Ardia opens and takes focus.
+    runtime.guard_departure(Some(main.clone()), Some(main.app.clone()));
     runtime.backend.focused = Some(little.clone());
     runtime.backend.frontmost = Some(little.app.clone());
     if let Some(obs) = runtime.backend.observation.as_mut()

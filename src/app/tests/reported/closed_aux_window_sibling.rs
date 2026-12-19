@@ -108,6 +108,7 @@ fn closing_aux_window_stays_on_its_workspace(action: &str, floats: bool) {
     );
     bind(&mut rt, ws1, &other);
     bind(&mut rt, ws2, &main);
+    rt.guard_departure(Some(aux.clone()), Some(aux.app.clone()));
     let cancelled = AtomicBool::new(false);
 
     for _ in 0..2 {

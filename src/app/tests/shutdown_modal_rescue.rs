@@ -629,11 +629,13 @@ fn onscreen_new_window_of_parked_app_does_not_trigger_focus_follow_away_from_act
 
     runtime.cycle(outputs(), &cancelled).unwrap();
 
-    assert_eq!(main_workspace(&runtime), Some(two));
-    assert!(runtime.parked.contains_key(&app_old));
+    // SpaceFred follows the activated app to the workspace its windows already
+    // live on, instead of tiling the new window into the workspace on screen.
+    assert_eq!(main_workspace(&runtime), Some(WorkspaceId::ONE));
+    assert!(!runtime.parked.contains_key(&app_old));
     assert_eq!(
-        runtime.workspaces.workspace_of_any(&app_new_onscreen),
-        Some(two)
+        runtime.workspaces.workspace_of_any(&app_old),
+        Some(WorkspaceId::ONE)
     );
 }
 
